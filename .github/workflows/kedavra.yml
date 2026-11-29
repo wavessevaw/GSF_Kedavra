@@ -152,7 +152,7 @@ jobs:
           nm -C /tmp/gamescope/build/src/gamescope | grep -c 'kfg::'
       - name: Bundle with its libraries
         run: |
-          sh kedavra/gamescope/bundle.sh /tmp/gamescope/build gamescope-runtime "kedavra-1.9.0-sr.8.1-${GITHUB_SHA::7}"
+          sh kedavra/gamescope/bundle.sh /tmp/gamescope/build gamescope-runtime "kedavra-4.0.1-pre.1-${GITHUB_SHA::7}"
           cat gamescope-runtime/LIBS
       - name: Bundled runtime resolves from its install location
         run: |
