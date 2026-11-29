@@ -5,7 +5,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "kfg_common.glsl"
 #include "kfg_sr.glsl"
-layout(local_size_x=8,local_size_y=8) in;
+layout(local_size_x=16,local_size_y=16) in;
 const vec3 LUMA709=vec3(0.2126,0.7152,0.0722);
 bool inside(vec2 q) { return all(greaterThanEqual(q,vec2(0)))&&all(lessThanEqual(q,vec2(u_srcSize)-1.0)); }
 float residual(vec4 e) { return (e.r*255.0-128.0)/635.0; }
@@ -16,7 +16,7 @@ vec4 selection(vec2 p) {
     vec2 grid=vec2(textureSize(s_samplers[3],0));
     return textureLod(s_samplers[3],(p+0.5)/grid,0.0);
 }
-void main() {
+void legacyMerge() {
     ivec2 p=ivec2(gl_GlobalInvocationID.xy);
     if(any(greaterThanEqual(p,u_dstSize))) return;
     vec2 q=(vec2(p)+0.5)*0.8-0.5;
@@ -53,4 +53,140 @@ void main() {
         }
     }
     imageStore(dst,p,vec4(clamp(prior.rgb+vec3(clamp(corr,-0.18,0.18)),0.0,1.0),prior.a));
+}
+
+// SR.7: spatial single-frame cascade. Aligned tile: 16x16 source -> 20x20 output.
+// Two true back-projection updates with piecewise-linear aperture D and 1.25 D^T.
+// Use 32-bit shared data; no FP16 device feature requirement. Packed input is RGBA8.
+// One output image, no history, no intermediate global images.
+shared uint cySrc[24*24];
+shared vec4 cyX[26*26];
+shared float cyR[20*20];
+shared float cyTmp[26*20];
+const int cyDo[4]=int[4](-1,0,2,3);
+const vec3 cyDw[4]=vec3[4](vec3(.100,.675,.225),vec3(.025,.575,.400),vec3(.400,.575,.025),vec3(.225,.675,.100));
+const int cyBo[5]=int[5](-1,0,1,2,2);
+const vec3 cyBw[5]=vec3[5](vec3(.125,.84375,.03125),vec3(.28125,.71875,0),vec3(.5,.5,0),vec3(.71875,.28125,0),vec3(.03125,.84375,.125));
+int cyDiv(int n,int d) { return n<0?(n-d+1)/d:n/d; }
+int cyDStart(int i) { int k=cyDiv(i,4);return 5*k+cyDo[i-4*k]; }
+vec3 cyDWeight(int i) { return cyDw[i-4*cyDiv(i,4)]; }
+int cyBStart(int i) { int k=cyDiv(i,5);return 4*k+cyBo[i-5*k]; }
+vec3 cyBWeight(int i) { return cyBw[i-5*cyDiv(i,5)]; }
+ivec2 cySrcOrigin() { return ivec2(gl_WorkGroupID.xy)*16; }
+ivec2 cyDstOrigin() { return ivec2(gl_WorkGroupID.xy)*20; }
+ivec2 cyClampHR(ivec2 p) { return clamp(p+cyDstOrigin(),ivec2(0),u_dstSize-1)-cyDstOrigin(); }
+ivec2 cyClampLR(ivec2 p) { return clamp(p+cySrcOrigin(),ivec2(0),u_srcSize-1)-cySrcOrigin(); }
+vec4 cyY(ivec2 p) { ivec2 q=clamp(p+4,ivec2(0),ivec2(23));return unpackUnorm4x8(cySrc[q.y*24+q.x]); }
+int cyIndex(ivec2 p) { ivec2 q=clamp(p+3,ivec2(0),ivec2(25));return q.y*26+q.x; }
+float cyL(vec4 c) { return dot(c.rgb,LUMA709); }
+float cyXL(ivec2 p) { return cyL(cyX[cyIndex(p)]); }
+void cyCell(ivec2 p,out ivec2 i,out vec2 f,out vec4 a,out vec4 b,out vec4 c,out vec4 d) {
+    // Use local coordinates so that exact phases never drift with global position.
+    vec2 q=(vec2(cyClampHR(p))+0.5)*0.8-0.5;
+    i=ivec2(floor(q)); f=fract(q);
+    a=cyY(i);b=cyY(i+ivec2(1,0));c=cyY(i+ivec2(0,1));d=cyY(i+ivec2(1,1));
+}
+vec3 cyMix(vec3 a,vec3 b,vec3 c,vec3 d,vec2 f) {return mix(mix(a,b,f.x),mix(c,d,f.x),f.y);}
+vec4 cyPrior(ivec2 p) {
+    ivec2 i;vec2 f;vec4 a,b,c,d;cyCell(p,i,f,a,b,c,d);
+    vec4 base=mix(mix(a,b,f.x),mix(c,d,f.x),f.y);
+    vec3 lo=min(min(a.rgb,b.rgb),min(c.rgb,d.rgb)),hi=max(max(a.rgb,b.rgb),max(c.rgb,d.rgb));
+    if(all(equal(lo,hi))||min(min(a.a,b.a),min(c.a,d.a))<.999) return base;
+    const ivec2 X=ivec2(1,0),Y=ivec2(0,1);
+    vec3 la=cyY(i-X).rgb,rb=cyY(i+2*X).rgb,lc=cyY(i+Y-X).rgb,rd=cyY(i+Y+2*X).rgb;
+    vec3 ua=cyY(i-Y).rgb,dc=cyY(i+2*Y).rgb,ub=cyY(i+X-Y).rgb,dd=cyY(i+X+2*Y).rgb;
+    vec3 cx=cyMix(2*a.rgb-la-b.rgb,2*b.rgb-a.rgb-rb,2*c.rgb-lc-d.rgb,2*d.rgb-c.rgb-rd,f);
+    vec3 cy=cyMix(2*a.rgb-ua-c.rgb,2*b.rgb-ub-d.rgb,2*c.rgb-a.rgb-dc,2*d.rgb-b.rgb-dd,f);
+    vec2 phase=f*(1-f);
+    vec3 hxhy=.5*(phase.x*cx+phase.y*cy);
+    const vec3 w=vec3(.25,.5,.25);
+    float ad=dot(abs(a.rgb-d.rgb),w),bc=dot(abs(b.rgb-c.rgb),w);
+    float trust=abs(ad-bc)/(ad+bc+.015);
+    float joint=ad<bc?min(f.x,f.y):max(f.x+f.y-1,0);
+    vec3 diag=(joint-f.x*f.y)*(a.rgb-b.rgb-c.rgb+d.rgb);
+    vec3 bound=.168153*(hi-lo);
+    vec3 res=.022116*(cx+cy)+.699988*(phase.x*cx+phase.y*cy);
+    return vec4(clamp(base.rgb+mix(.342317*hxhy,diag,.915944*trust*trust)+clamp(res,-bound,bound),lo,hi),base.a);
+}
+float cyResidual(int x,int y,int start,int n) {
+    int a=clamp(x-start,0,n-1),b=clamp(y-start,0,n-1);return cyR[b*n+a];
+}
+void cyForward(int start,int n,int xs,int xn) {
+    uint lid=gl_LocalInvocationIndex;
+    // Horizontal D on the full required HR row halo.
+    for(uint z=lid;z<uint(n*xn);z+=256u) {
+        int i=int(z)%n+start,j=int(z)/n+xs;
+        int ic=cyClampLR(ivec2(i,0)).x, a=cyDStart(ic);vec3 w=cyDWeight(ic);
+        cyTmp[z]=dot(w,vec3(cyXL(ivec2(a,j)),cyXL(ivec2(a+1,j)),cyXL(ivec2(a+2,j))));
+    }
+    barrier();
+    for(uint z=lid;z<uint(n*n);z+=256u) {
+        ivec2 p=ivec2(int(z)%n,int(z)/n)+start;
+        int jc=cyClampLR(p).y, a=cyDStart(jc)-xs;vec3 w=cyDWeight(jc);
+        int i=int(z)%n;
+        vec4 y=cyY(p);
+        float pred=dot(w,vec3(cyTmp[clamp(a,0,xn-1)*n+i],cyTmp[clamp(a+1,0,xn-1)*n+i],cyTmp[clamp(a+2,0,xn-1)*n+i]));
+        cyR[z]=y.a>=.999?cyL(y)-pred:0;
+    }
+    barrier();
+}
+vec4 cyUpdate(ivec2 p,float delta,float cap,float rangeScale) {
+    vec4 x=cyX[cyIndex(p)];
+    ivec2 i;vec2 f;vec4 a,b,c,d;cyCell(p,i,f,a,b,c,d);
+    if(min(min(a.a,b.a),min(c.a,d.a))<.999) return x;
+    vec3 lo=min(min(a.rgb,b.rgb),min(c.rgb,d.rgb)),hi=max(max(a.rgb,b.rgb),max(c.rgb,d.rgb));
+    vec3 eps=min(vec3(cap),rangeScale*(hi-lo));
+    return vec4(clamp(x.rgb+vec3(delta),max(vec3(0),lo-eps),min(vec3(1),hi+eps)),x.a);
+}
+void cyBack(int start,int n,int xs,int xn,float gain,float cap,float rangeScale,bool finalPass) {
+    uint lid=gl_LocalInvocationIndex;
+    // Horizontal B maps residual rows into the HR core/halo. Reuse scratch.
+    for(uint z=lid;z<uint(n*xn);z+=256u) {
+        int i=int(z)%xn+xs,j=int(z)/xn+start;
+        int ic=cyClampHR(ivec2(i,0)).x,a=cyBStart(ic);vec3 w=cyBWeight(ic);
+        cyTmp[z]=dot(w,vec3(cyResidual(a,j,start,n),cyResidual(a+1,j,start,n),cyResidual(a+2,j,start,n)));
+    }
+    barrier();
+    for(uint z=lid;z<uint(xn*xn);z+=256u) {
+        ivec2 p=ivec2(int(z)%xn,int(z)/xn)+xs;
+        int jc=cyClampHR(p).y,a=cyBStart(jc)-start;vec3 w=cyBWeight(jc);
+        int i=int(z)%xn;
+        float delta=gain*dot(w,vec3(cyTmp[clamp(a,0,n-1)*xn+i],cyTmp[clamp(a+1,0,n-1)*xn+i],cyTmp[clamp(a+2,0,n-1)*xn+i]));
+        vec4 result=cyUpdate(p,delta,cap,rangeScale);
+        if(finalPass) imageStore(dst,p+cyDstOrigin(),result);
+        else cyX[cyIndex(p)]=result;
+    }
+    barrier();
+}
+void cyCascade() {
+    uint lid=gl_LocalInvocationIndex;
+    // Only the exact aligned tile geometry is dispatched by the host.
+    for(uint z=lid;z<576u;z+=256u) {
+        ivec2 p=ivec2(int(z)%24,int(z)/24)-4;
+        cySrc[z]=packUnorm4x8(texelFetch(s_samplers[0],clamp(p+cySrcOrigin(),ivec2(0),u_srcSize-1),0));
+    }
+    barrier();
+    for(uint z=lid;z<676u;z+=256u) {
+        ivec2 p=ivec2(int(z)%26,int(z)/26)-3;
+        cyX[z]=cyPrior(p);
+    }
+    barrier();
+    if(u_flags>=1) {
+        cyForward(-2,20,-3,26);
+        cyBack(-2,20,-2,24,.65,.035,.18,false);
+    }
+    if(u_flags>=2) {
+        cyForward(-1,18,-2,24);
+        cyBack(-1,18,0,20,.45,.025,.14,true);
+    } else {
+        for(uint z=lid;z<400u;z+=256u) {
+            ivec2 p=ivec2(int(z)%20,int(z)/20);
+            imageStore(dst,p+cyDstOrigin(),cyX[cyIndex(p)]);
+        }
+    }
+}
+
+void main() {
+    if(u_level==7) cyCascade();
+    else legacyMerge();
 }
