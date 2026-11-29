@@ -963,7 +963,7 @@ namespace kfg
         kfg_params p={};
         p.dst_size[0]=1280;p.dst_size[1]=800;
         p.src_size[0]=1024;p.src_size[1]=640;
-        p.level=7;p.flags=2;
+        p.level=8;p.flags=3;
         pCmd->bindPipeline(g_device.pipeline(SHADER_TYPE_KFG_SR_MERGE));
         SrBind(pCmd,0,layer.tex,true);
         for(uint32_t k=1;k<KFG_MAX_SLOTS;k++) pCmd->bindTexture(k,nullptr);

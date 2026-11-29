@@ -17,7 +17,7 @@ vec4 selection(vec2 p) {
     return textureLod(s_samplers[3],(p+0.5)/grid,0.0);
 }
 void legacyMerge() {
-    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 p=ivec2(gl_WorkGroupID.xy)*8+ivec2(int(gl_LocalInvocationIndex)%8,int(gl_LocalInvocationIndex)/8);
     if(any(greaterThanEqual(p,u_dstSize))) return;
     vec2 q=(vec2(p)+0.5)*0.8-0.5;
     vec4 prior=kfgReconstruct(s_samplers[0],q+0.5,u_srcSize,true);
@@ -55,138 +55,228 @@ void legacyMerge() {
     imageStore(dst,p,vec4(clamp(prior.rgb+vec3(clamp(corr,-0.18,0.18)),0.0,1.0),prior.a));
 }
 
-// SR.7: spatial single-frame cascade. Aligned tile: 16x16 source -> 20x20 output.
-// Two true back-projection updates with piecewise-linear aperture D and 1.25 D^T.
-// Use 32-bit shared data; no FP16 device feature requirement. Packed input is RGBA8.
-// One output image, no history, no intermediate global images.
-shared uint cySrc[24*24];
-shared vec4 cyX[26*26];
-shared float cyR[20*20];
-shared float cyTmp[26*20];
-const int cyDo[4]=int[4](-1,0,2,3);
-const vec3 cyDw[4]=vec3[4](vec3(.100,.675,.225),vec3(.025,.575,.400),vec3(.400,.575,.025),vec3(.225,.675,.100));
-const int cyBo[5]=int[5](-1,0,1,2,2);
-const vec3 cyBw[5]=vec3[5](vec3(.125,.84375,.03125),vec3(.28125,.71875,0),vec3(.5,.5,0),vec3(.71875,.28125,0),vec3(.03125,.84375,.125));
-int cyDiv(int n,int d) { return n<0?(n-d+1)/d:n/d; }
-int cyDStart(int i) { int k=cyDiv(i,4);return 5*k+cyDo[i-4*k]; }
-vec3 cyDWeight(int i) { return cyDw[i-4*cyDiv(i,4)]; }
-int cyBStart(int i) { int k=cyDiv(i,5);return 4*k+cyBo[i-5*k]; }
-vec3 cyBWeight(int i) { return cyBw[i-5*cyDiv(i,5)]; }
-ivec2 cySrcOrigin() { return ivec2(gl_WorkGroupID.xy)*16; }
-ivec2 cyDstOrigin() { return ivec2(gl_WorkGroupID.xy)*20; }
-ivec2 cyClampHR(ivec2 p) { return clamp(p+cyDstOrigin(),ivec2(0),u_dstSize-1)-cyDstOrigin(); }
-ivec2 cyClampLR(ivec2 p) { return clamp(p+cySrcOrigin(),ivec2(0),u_srcSize-1)-cySrcOrigin(); }
-vec4 cyY(ivec2 p) { ivec2 q=clamp(p+4,ivec2(0),ivec2(23));return unpackUnorm4x8(cySrc[q.y*24+q.x]); }
-int cyIndex(ivec2 p) { ivec2 q=clamp(p+3,ivec2(0),ivec2(25));return q.y*26+q.x; }
-float cyL(vec4 c) { return dot(c.rgb,LUMA709); }
-float cyXL(ivec2 p) { return cyL(cyX[cyIndex(p)]); }
-void cyCell(ivec2 p,out ivec2 i,out vec2 f,out vec4 a,out vec4 b,out vec4 c,out vec4 d) {
-    // Use local coordinates so that exact phases never drift with global position.
-    vec2 q=(vec2(cyClampHR(p))+0.5)*0.8-0.5;
-    i=ivec2(floor(q)); f=fract(q);
-    a=cyY(i);b=cyY(i+ivec2(1,0));c=cyY(i+ivec2(0,1));d=cyY(i+ivec2(1,1));
+
+// SR.8 ND-SSR: three distinct single-frame operations. 16x16 LR -> 20x20 HR.
+// Soft high-pass projection I-BD, NOT an exact nullspace projector.
+// 36x36 HR with a full halo for all D/B/3x3 stages. 32,000 bytes LDS.
+// No FP16 feature requirement, no extra temporal state or global intermediates.
+shared uint s8Src[32*32];
+shared uint s8Base[36*36];
+shared uint s8Guide[36*36]; // 8-bit min/max, 6-bit activity, 5-bit coherence/normal
+shared float s8Field[36*36],s8Next[36*36];
+shared float s8Tmp[36*28],s8R[28*28];
+const int s8Do[4]=int[4](-1,0,2,3);
+const vec3 s8Dw[4]=vec3[4](vec3(.100,.675,.225),vec3(.025,.575,.400),vec3(.400,.575,.025),vec3(.225,.675,.100));
+const int s8Bo[5]=int[5](-1,0,1,2,2);
+const vec3 s8Bw[5]=vec3[5](vec3(.125,.84375,.03125),vec3(.28125,.71875,0),vec3(.5,.5,0),vec3(.71875,.28125,0),vec3(.03125,.84375,.125));
+int s8Div(int n,int d){return n<0?(n-d+1)/d:n/d;}
+int s8DStart(int i){int k=s8Div(i,4);return 5*k+s8Do[i-4*k];}
+vec3 s8DWeight(int i){return s8Dw[i-4*s8Div(i,4)];}
+int s8BStart(int i){int k=s8Div(i,5);return 4*k+s8Bo[i-5*k];}
+vec3 s8BWeight(int i){return s8Bw[i-5*s8Div(i,5)];}
+ivec2 s8SrcOrigin(){return ivec2(gl_WorkGroupID.xy)*16;}
+ivec2 s8DstOrigin(){return ivec2(gl_WorkGroupID.xy)*20;}
+ivec2 s8ClampHR(ivec2 p){return clamp(p+s8DstOrigin(),ivec2(0),u_dstSize-1)-s8DstOrigin();}
+ivec2 s8ClampLR(ivec2 p){return clamp(p+s8SrcOrigin(),ivec2(0),u_srcSize-1)-s8SrcOrigin();}
+int s8Index(ivec2 p){ivec2 q=p+8;return q.y*36+q.x;}
+vec4 s8Y(ivec2 p){ivec2 q=p+8;return unpackUnorm4x8(s8Src[q.y*32+q.x]);}
+float s8L(vec4 c){return dot(c.rgb,LUMA709);}
+float s8BaseL(ivec2 p){return s8L(unpackUnorm4x8(s8Base[s8Index(p)]));}
+float s8Bilerp(float a,float b,float c,float d,vec2 f){return mix(mix(a,b,f.x),mix(c,d,f.x),f.y);}
+vec3 s8Mix(vec3 a,vec3 b,vec3 c,vec3 d,vec2 f){return mix(mix(a,b,f.x),mix(c,d,f.x),f.y);}
+uint s8Pack(float lo,float hi,float activity,float coherence,float wx) {
+    return uint(round(clamp(lo,0,1)*255)) | (uint(round(clamp(hi,0,1)*255))<<8)
+        | (uint(round(clamp(activity,0,1)*63))<<16)
+        | (uint(round(clamp(coherence,0,1)*31))<<22)
+        | (uint(round(clamp(wx,0,1)*31))<<27);
 }
-vec3 cyMix(vec3 a,vec3 b,vec3 c,vec3 d,vec2 f) {return mix(mix(a,b,f.x),mix(c,d,f.x),f.y);}
-vec4 cyPrior(ivec2 p) {
-    ivec2 i;vec2 f;vec4 a,b,c,d;cyCell(p,i,f,a,b,c,d);
+vec3 s8Guidance(int j) {
+    uint g=s8Guide[j];
+    return vec3(float((g>>16)&63u)/63.0,float((g>>22)&31u)/31.0,float(g>>27)/31.0);
+}
+float s8Limit(int j,float v,float cap,float rangeScale) {
+    uint g=s8Guide[j];float x=s8L(unpackUnorm4x8(s8Base[j]));
+    float act=float((g>>16)&63u)/63.0;
+    if(act==0.0)return x;
+    float lo=float(g&255u)/255.0,hi=float((g>>8)&255u)/255.0;
+    float e=min(cap,rangeScale*(hi-lo))*act;
+    return clamp(v,max(0.0,min(lo,x)-e),min(1.0,max(hi,x)+e));
+}
+void s8Init(ivec2 p,int j) {
+    vec2 q=(vec2(s8ClampHR(p))+0.5)*.8-.5;
+    ivec2 i=ivec2(floor(q));vec2 f=fract(q);
+    const ivec2 X=ivec2(1,0),Y=ivec2(0,1);
+    vec4 a=s8Y(i),b=s8Y(i+X),c=s8Y(i+Y),d=s8Y(i+X+Y);
     vec4 base=mix(mix(a,b,f.x),mix(c,d,f.x),f.y);
     vec3 lo=min(min(a.rgb,b.rgb),min(c.rgb,d.rgb)),hi=max(max(a.rgb,b.rgb),max(c.rgb,d.rgb));
-    if(all(equal(lo,hi))||min(min(a.a,b.a),min(c.a,d.a))<.999) return base;
-    const ivec2 X=ivec2(1,0),Y=ivec2(0,1);
-    vec3 la=cyY(i-X).rgb,rb=cyY(i+2*X).rgb,lc=cyY(i+Y-X).rgb,rd=cyY(i+Y+2*X).rgb;
-    vec3 ua=cyY(i-Y).rgb,dc=cyY(i+2*Y).rgb,ub=cyY(i+X-Y).rgb,dd=cyY(i+X+2*Y).rgb;
-    vec3 cx=cyMix(2*a.rgb-la-b.rgb,2*b.rgb-a.rgb-rb,2*c.rgb-lc-d.rgb,2*d.rgb-c.rgb-rd,f);
-    vec3 cy=cyMix(2*a.rgb-ua-c.rgb,2*b.rgb-ub-d.rgb,2*c.rgb-a.rgb-dc,2*d.rgb-b.rgb-dd,f);
+    float al=s8L(a),bl=s8L(b),cl=s8L(c),dl=s8L(d);
+    float llo=min(min(al,bl),min(cl,dl)),lhi=max(max(al,bl),max(cl,dl));
+    if(all(equal(lo,hi))||min(min(a.a,b.a),min(c.a,d.a))<.999) {
+        s8Base[j]=packUnorm4x8(base);s8Guide[j]=s8Pack(llo,lhi,0,0,.5);s8Field[j]=0;return;
+    }
+    vec4 la=s8Y(i-X),rb=s8Y(i+2*X),lc=s8Y(i+Y-X),rd=s8Y(i+Y+2*X);
+    vec4 ua=s8Y(i-Y),dc=s8Y(i+2*Y),ub=s8Y(i+X-Y),dd=s8Y(i+X+2*Y);
+    vec3 cx=s8Mix(2*a.rgb-la.rgb-b.rgb,2*b.rgb-a.rgb-rb.rgb,2*c.rgb-lc.rgb-d.rgb,2*d.rgb-c.rgb-rd.rgb,f);
+    vec3 cy=s8Mix(2*a.rgb-ua.rgb-c.rgb,2*b.rgb-ub.rgb-d.rgb,2*c.rgb-a.rgb-dc.rgb,2*d.rgb-b.rgb-dd.rgb,f);
     vec2 phase=f*(1-f);
-    vec3 hxhy=.5*(phase.x*cx+phase.y*cy);
+    vec3 h=.5*(phase.x*cx+phase.y*cy);
     const vec3 w=vec3(.25,.5,.25);
-    float ad=dot(abs(a.rgb-d.rgb),w),bc=dot(abs(b.rgb-c.rgb),w);
-    float trust=abs(ad-bc)/(ad+bc+.015);
+    float ad=dot(abs(a.rgb-d.rgb),w),bc=dot(abs(b.rgb-c.rgb),w),trust=abs(ad-bc)/(ad+bc+.015);
     float joint=ad<bc?min(f.x,f.y):max(f.x+f.y-1,0);
     vec3 diag=(joint-f.x*f.y)*(a.rgb-b.rgb-c.rgb+d.rgb);
     vec3 bound=.168153*(hi-lo);
     vec3 res=.022116*(cx+cy)+.699988*(phase.x*cx+phase.y*cy);
-    return vec4(clamp(base.rgb+mix(.342317*hxhy,diag,.915944*trust*trust)+clamp(res,-bound,bound),lo,hi),base.a);
+    // Exact SR.2 algebraic prior; keep it instead of the softer geometric-only prior.
+    base.rgb=clamp(base.rgb+mix(.342317*h,diag,.915944*trust*trust)+clamp(res,-bound,bound),lo,hi);
+    uint packed=packUnorm4x8(base);s8Base[j]=packed;
+    float x=s8L(unpackUnorm4x8(packed));
+    float lla=s8L(la),lrb=s8L(rb),llc=s8L(lc),lrd=s8L(rd),lua=s8L(ua),luc=s8L(dc),lub=s8L(ub),ldd=s8L(dd);
+    vec4 gxv=.5*vec4(bl-lla,lrb-al,dl-llc,lrd-cl);
+    vec4 gyv=.5*vec4(cl-lua,dl-lub,luc-al,ldd-bl);
+    float gx=s8Bilerp(gxv.x,gxv.y,gxv.z,gxv.w,f),gy=s8Bilerp(gyv.x,gyv.y,gyv.z,gyv.w,f);
+    vec4 ax=abs(gxv),ay=abs(gyv);
+    float activityX=s8Bilerp(ax.x,ax.y,ax.z,ax.w,f),activityY=s8Bilerp(ay.x,ay.y,ay.z,ay.w,f);
+    float coherence=clamp((abs(gx)+abs(gy))/max(activityX+activityY,1e-5),0,1);
+    float norm=gx*gx+gy*gy,wx=norm<1e-6?.5:gx*gx/norm;
+    float mn=min(llo,min(min(min(lla,lrb),min(llc,lrd)),min(min(lua,luc),min(lub,ldd))));
+    float mx=max(lhi,max(max(max(lla,lrb),max(llc,lrd)),max(max(lua,luc),max(lub,ldd))));
+    float rr=lhi-llo;
+    float hud=smoothstep(.72,.97,rr/max(mx-mn,1e-5))*smoothstep(.22,.55,rr);
+    float act=smoothstep(.004,.045,length(vec2(dot(cx,LUMA709),dot(cy,LUMA709))))*(1-.9*hud)*smoothstep(.006,.035,rr);
+    s8Guide[j]=s8Pack(llo,lhi,act,coherence,wx);
+    // Smooth deterministic feature-space perturbation (not a screen-space hash).
+    // No claim of scene-locked temporal stability or exact zero mean.
+    if(act<=0 || (u_flags&8)!=0){s8Field[j]=0;return;}
+    float mu=.25*(al+bl+cl+dl);
+    vec4 dmu=vec4(al,bl,cl,dl)-mu;
+    vec3 u=vec3(x-mu,gx,gy)*inversesqrt(.25*dot(dmu,dmu)+.002);
+    float n=(sin(dot(u,vec3(3.1,2.3,-1.7))+.4)+sin(dot(u,vec3(-1.9,3.7,2.9))+2.1)+sin(dot(u,vec3(2.7,-2.1,3.4))+4.3))/3.0;
+    s8Field[j]=.025*act*n;
 }
-float cyResidual(int x,int y,int start,int n) {
-    int a=clamp(x-start,0,n-1),b=clamp(y-start,0,n-1);return cyR[b*n+a];
+float s8Input(ivec2 p,int mode) {
+    int j=s8Index(s8ClampHR(p));
+    if(mode==0)return s8Field[j]; // raw seed
+    if(mode==1)return s8Next[j];  // z0
+    return .65*s8Field[j]+.85*s8Next[j]; // .65*z1 + .85*d_fine
 }
-void cyForward(int start,int n,int xs,int xn) {
+void s8Forward(int mode,int ls,int n,int hs,int hn) {
     uint lid=gl_LocalInvocationIndex;
-    // Horizontal D on the full required HR row halo.
-    for(uint z=lid;z<uint(n*xn);z+=256u) {
-        int i=int(z)%n+start,j=int(z)/n+xs;
-        int ic=cyClampLR(ivec2(i,0)).x, a=cyDStart(ic);vec3 w=cyDWeight(ic);
-        cyTmp[z]=dot(w,vec3(cyXL(ivec2(a,j)),cyXL(ivec2(a+1,j)),cyXL(ivec2(a+2,j))));
+    for(uint z=lid;z<uint(n*hn);z+=256u) {
+        int i=int(z)%n+ls,j=int(z)/n+hs;
+        int ic=s8ClampLR(ivec2(i,0)).x,a=s8DStart(ic);vec3 w=s8DWeight(ic);
+        s8Tmp[z]=dot(w,vec3(s8Input(ivec2(a,j),mode),s8Input(ivec2(a+1,j),mode),s8Input(ivec2(a+2,j),mode)));
     }
     barrier();
     for(uint z=lid;z<uint(n*n);z+=256u) {
-        ivec2 p=ivec2(int(z)%n,int(z)/n)+start;
-        int jc=cyClampLR(p).y, a=cyDStart(jc)-xs;vec3 w=cyDWeight(jc);
+        ivec2 p=ivec2(int(z)%n,int(z)/n)+ls;
+        int jc=s8ClampLR(p).y,a=s8DStart(jc)-hs;vec3 w=s8DWeight(jc);
         int i=int(z)%n;
-        vec4 y=cyY(p);
-        float pred=dot(w,vec3(cyTmp[clamp(a,0,xn-1)*n+i],cyTmp[clamp(a+1,0,xn-1)*n+i],cyTmp[clamp(a+2,0,xn-1)*n+i]));
-        cyR[z]=y.a>=.999?cyL(y)-pred:0;
+        float pred=dot(w,vec3(s8Tmp[a*n+i],s8Tmp[(a+1)*n+i],s8Tmp[(a+2)*n+i]));
+        vec4 y=s8Y(p);
+        s8R[z]=y.a>=.999 ? (mode==0?0.0:mode==1?s8L(y):.65*s8L(y))-pred : 0.0;
     }
     barrier();
 }
-vec4 cyUpdate(ivec2 p,float delta,float cap,float rangeScale) {
-    vec4 x=cyX[cyIndex(p)];
-    ivec2 i;vec2 f;vec4 a,b,c,d;cyCell(p,i,f,a,b,c,d);
-    if(min(min(a.a,b.a),min(c.a,d.a))<.999) return x;
-    vec3 lo=min(min(a.rgb,b.rgb),min(c.rgb,d.rgb)),hi=max(max(a.rgb,b.rgb),max(c.rgb,d.rgb));
-    vec3 eps=min(vec3(cap),rangeScale*(hi-lo));
-    return vec4(clamp(x.rgb+vec3(delta),max(vec3(0),lo-eps),min(vec3(1),hi+eps)),x.a);
+float s8Residual(int x,int y,int start,int n) {
+    // All nonzero taps lie in the declared halo; the zero third weight
+    // of p=1,2,3 may refer to a dummy edge element.
+    int a=clamp(x-start,0,n-1),b=clamp(y-start,0,n-1);return s8R[b*n+a];
 }
-void cyBack(int start,int n,int xs,int xn,float gain,float cap,float rangeScale,bool finalPass) {
-    uint lid=gl_LocalInvocationIndex;
-    // Horizontal B maps residual rows into the HR core/halo. Reuse scratch.
-    for(uint z=lid;z<uint(n*xn);z+=256u) {
-        int i=int(z)%xn+xs,j=int(z)/xn+start;
-        int ic=cyClampHR(ivec2(i,0)).x,a=cyBStart(ic);vec3 w=cyBWeight(ic);
-        cyTmp[z]=dot(w,vec3(cyResidual(a,j,start,n),cyResidual(a+1,j,start,n),cyResidual(a+2,j,start,n)));
-    }
-    barrier();
-    for(uint z=lid;z<uint(xn*xn);z+=256u) {
-        ivec2 p=ivec2(int(z)%xn,int(z)/xn)+xs;
-        int jc=cyClampHR(p).y,a=cyBStart(jc)-start;vec3 w=cyBWeight(jc);
-        int i=int(z)%xn;
-        float delta=gain*dot(w,vec3(cyTmp[clamp(a,0,n-1)*xn+i],cyTmp[clamp(a+1,0,n-1)*xn+i],cyTmp[clamp(a+2,0,n-1)*xn+i]));
-        vec4 result=cyUpdate(p,delta,cap,rangeScale);
-        if(finalPass) imageStore(dst,p+cyDstOrigin(),result);
-        else cyX[cyIndex(p)]=result;
+void s8BackPrepare(int ls,int n,int hs,int hn) {
+    for(uint z=gl_LocalInvocationIndex;z<uint(n*hn);z+=256u) {
+        int i=int(z)%hn+hs,j=int(z)/hn+ls;
+        int ic=s8ClampHR(ivec2(i,0)).x,a=s8BStart(ic);vec3 w=s8BWeight(ic);
+        s8Tmp[z]=dot(w,vec3(s8Residual(a,j,ls,n),s8Residual(a+1,j,ls,n),s8Residual(a+2,j,ls,n)));
     }
     barrier();
 }
-void cyCascade() {
-    uint lid=gl_LocalInvocationIndex;
-    // Only the exact aligned tile geometry is dispatched by the host.
-    for(uint z=lid;z<576u;z+=256u) {
-        ivec2 p=ivec2(int(z)%24,int(z)/24)-4;
-        cySrc[z]=packUnorm4x8(texelFetch(s_samplers[0],clamp(p+cySrcOrigin(),ivec2(0),u_srcSize-1),0));
+float s8Back(ivec2 p,int ls,int n,int hs,int hn) {
+    int jc=s8ClampHR(p).y,a=s8BStart(jc)-ls;vec3 w=s8BWeight(jc);
+    int i=p.x-hs;
+    return dot(w,vec3(s8Tmp[clamp(a,0,n-1)*hn+i],s8Tmp[clamp(a+1,0,n-1)*hn+i],s8Tmp[clamp(a+2,0,n-1)*hn+i]));
+}
+float s8Z0(ivec2 p){return s8Next[s8Index(s8ClampHR(p))];}
+float s8Seed(ivec2 p){ivec2 q=s8ClampHR(p);return s8Next[s8Index(q)]-s8BaseL(q);}
+float s8Z1(ivec2 p){return s8Field[s8Index(s8ClampHR(p))];}
+void s8Store(ivec2 p,float y) {
+    vec4 base=unpackUnorm4x8(s8Base[s8Index(p)]);
+    imageStore(dst,p+s8DstOrigin(),vec4(clamp(base.rgb+vec3(y-s8L(base)),0,1),base.a));
+}
+void s8Cascade() {
+    uint lid=gl_LocalInvocationIndex;int stage=u_flags&3;
+    const ivec2 X=ivec2(1,0),Y=ivec2(0,1);
+    for(uint z=lid;z<1024u;z+=256u) {
+        ivec2 p=ivec2(int(z)%32,int(z)/32)-8;
+        s8Src[z]=packUnorm4x8(texelFetch(s_samplers[0],clamp(p+s8SrcOrigin(),ivec2(0),u_srcSize-1),0));
     }
     barrier();
+    for(uint z=lid;z<1296u;z+=256u) {
+        ivec2 p=ivec2(int(z)%36,int(z)/36)-8;s8Init(p,int(z));
+    }
+    barrier();
+    if(stage==0) {
+        for(uint z=lid;z<400u;z+=256u){ivec2 p=ivec2(int(z)%20,int(z)/20);s8Store(p,s8BaseL(p));}
+        return;
+    }
+    // Stage 1: z0 = x0 + (I-BD) seed, using real separable projection.
+    s8Forward(0,-6,28,-8,36);s8BackPrepare(-6,28,-6,32);
+    for(uint z=lid;z<1024u;z+=256u) {
+        ivec2 p=ivec2(int(z)%32,int(z)/32)-6;int j=s8Index(p);
+        s8Next[j]=s8Limit(j,s8BaseL(p)+s8Field[j]+s8Back(p,-6,28,-6,32),.065,.5);
+    }
+    barrier();
+    if(stage==1) {
+        for(uint z=lid;z<400u;z+=256u){ivec2 p=ivec2(int(z)%20,int(z)/20);s8Store(p,s8Next[s8Index(p)]);}
+        return;
+    }
+    // Stage 2: source-guided tangent linking, sign selection, real forward error,
+    // and a bounded normal-profile shock on the already reconstructed z0.
+    s8Forward(1,-4,24,-6,32);s8BackPrepare(-4,24,-4,28);
+    for(uint z=lid;z<784u;z+=256u) {
+        ivec2 p=ivec2(int(z)%28,int(z)/28)-4;int j=s8Index(p);
+        vec3 g=s8Guidance(j);float act=g.x,coh=g.y,wx=g.z;
+        float x=s8BaseL(p),v=s8Next[j],seed=v-x;
+        float tangent=(1-wx)*.5*(s8Seed(p-X)+s8Seed(p+X))+wx*.5*(s8Seed(p-Y)+s8Seed(p+Y));
+        float candidate=seed+.45*coh*(tangent-seed);
+        float b=s8Back(p,-4,24,-4,28);
+        float keep=.65+.35*clamp(.5+candidate*b/.0008,0,1);
+        float l=s8Z0(p-X),r=s8Z0(p+X),u=s8Z0(p-Y),d=s8Z0(p+Y);
+        float curv=wx*(l+r-2*v)+(1-wx)*(u+d-2*v);
+        float grad=.5*(wx*abs(r-l)+(1-wx)*abs(d-u));
+        float shock=-sign(curv)*min(abs(curv)*.24,.65*grad+.012)*(.35+.65*coh)*act;
+        s8Field[j]=s8Limit(j,x+keep*candidate+.90*b+shock,.09,.65);
+    }
+    barrier();
+    if(stage==2) {
+        for(uint z=lid;z<400u;z+=256u){ivec2 p=ivec2(int(z)%20,int(z)/20);s8Store(p,s8Field[s8Index(p)]);}
+        return;
+    }
+    // Stage 3: Hessian of z1, both bright ridges and dark troughs. Source
+    // consistency and soft fine-detail projection share one forward pass.
     for(uint z=lid;z<676u;z+=256u) {
-        ivec2 p=ivec2(int(z)%26,int(z)/26)-3;
-        cyX[z]=cyPrior(p);
+        ivec2 p=ivec2(int(z)%26,int(z)/26)-3;int j=s8Index(p);
+        float v=s8Field[j],l=s8Z1(p-X),r=s8Z1(p+X),u=s8Z1(p-Y),d=s8Z1(p+Y);
+        float hxx=l+r-2*v,hyy=u+d-2*v;
+        float hxy=.25*(s8Z1(p-X-Y)+s8Z1(p+X+Y)-s8Z1(p+X-Y)-s8Z1(p-X+Y));
+        float split=length(vec2(hxx-hyy,2*hxy));
+        float ep=.5*(hxx+hyy+split),em=.5*(hxx+hyy-split);
+        float k=abs(ep)>=abs(em)?ep:em,other=abs(ep)>=abs(em)?em:ep;
+        float support=smoothstep(.004,.045,abs(k)-.8*abs(other));
+        float act=s8Guidance(j).x;
+        s8Next[j]=-clamp(.16*k,-.10,.10)*(.25+.75*support)*act;
     }
     barrier();
-    if(u_flags>=1) {
-        cyForward(-2,20,-3,26);
-        cyBack(-2,20,-2,24,.65,.035,.18,false);
-    }
-    if(u_flags>=2) {
-        cyForward(-1,18,-2,24);
-        cyBack(-1,18,0,20,.45,.025,.14,true);
-    } else {
-        for(uint z=lid;z<400u;z+=256u) {
-            ivec2 p=ivec2(int(z)%20,int(z)/20);
-            imageStore(dst,p+cyDstOrigin(),cyX[cyIndex(p)]);
-        }
+    // D(.65*z1+.85*fine) = .65*D(z1)+.85*D(fine).
+    s8Forward(2,-2,20,-3,26);s8BackPrepare(-2,20,0,20);
+    for(uint z=lid;z<400u;z+=256u) {
+        ivec2 p=ivec2(int(z)%20,int(z)/20);int j=s8Index(p);
+        s8Store(p,s8Limit(j,s8Field[j]+s8Next[j]+s8Back(p,-2,20,0,20),.10,.75));
     }
 }
-
 void main() {
-    if(u_level==7) cyCascade();
-    else legacyMerge();
+    if(u_level==8)s8Cascade();
+    else {
+        // Preserve the original legacy 8x8 dispatch ABI for retained research tests.
+        if(gl_LocalInvocationIndex<64u)legacyMerge();
+    }
 }

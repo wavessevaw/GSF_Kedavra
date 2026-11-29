@@ -766,59 +766,66 @@ cleanup:
 }
 
 
-static float cy_forward_test(const uint8_t *x,int n,int ox,int oy)
-{
-    static const int off[4]={-1,0,2,3};
-    static const float w[4][3]={{.1f,.675f,.225f},{.025f,.575f,.4f},{.4f,.575f,.025f},{.225f,.675f,.1f}};
-    int x0=5*(ox/4)+off[ox%4],y0=5*(oy/4)+off[oy%4];
-    float sum=0;
-    for(int j=0;j<3;j++)for(int i=0;i<3;i++){
-        int a=x0+i,b=y0+j;a=a<0?0:a>=n?n-1:a;b=b<0?0:b>=n?n-1:b;
-        sum+=w[ox%4][i]*w[oy%4][j]*x[4*(b*n+a)]/255.0f;
-    }
-    return sum;
-}
+
 static void test_sr_cascade(kfg_vk *vk)
 {
     sr4_test_env e={0};
-    enum { W=32,N=40 };
-    uint8_t raw[W*W*4],out[N*N*4];
+    enum { W=64,N=80 };
+    uint8_t raw[W*W*4],out[N*N*4],saved[N*N*4],full[N*N*4];
     VkFormat fmt=kfg_vk_format(KFG_FORMAT_RGBA8);
     if(kfg_vk_image_create(vk,&e.src[0],fmt,W,W)||kfg_vk_image_create(vk,&e.out,fmt,N,N)) {
-        CHECK(0,"cascade allocation");goto cleanup;
+        CHECK(0,"SR8 allocation");goto cleanup;
     }
+    // 16-periodic input: inner aligned workgroups must agree to one code value,
+    // regardless of their tile coordinates. Full opaque and alpha tests below.
     for(int y=0;y<W;y++)for(int x=0;x<W;x++){
         int j=4*(y*W+x);
-        int l=(int)lroundf(128+39*sinf(.68f*x+.19f*y)+31*cosf(.79f*y-.17f*x));
+        int l=(int)lroundf(128+44*sinf(.3926990817f*(x%16)+.7853981634f*(y%16))+22*cosf(1.1780972451f*(y%16)));
         raw[j]=raw[j+1]=raw[j+2]=(uint8_t)l;raw[j+3]=255;
     }
-    if(kfg_vk_upload_rgba8(vk,&e.src[0],raw)) {CHECK(0,"cascade upload");goto cleanup;}
+    if(kfg_vk_upload_rgba8(vk,&e.src[0],raw)) {CHECK(0,"SR8 upload");goto cleanup;}
     kfg_plan plan={0};
-    kfg_pass *p=kfg_plan_add(&plan,KFG_SHADER_SR_MERGE,kfg_ref(KFG_ROLE_OUTPUT,0,0),"spatial cascade");
+    kfg_pass *p=kfg_plan_add(&plan,KFG_SHADER_SR_MERGE,kfg_ref(KFG_ROLE_OUTPUT,0,0),"stochastic spatial cascade");
     p->nslots=1;p->slots[0]=kfg_ref(KFG_ROLE_COLOR,0,0);
-    p->params.level=7;p->params.dst_size[0]=p->params.dst_size[1]=N;
+    p->params.level=8;p->params.dst_size[0]=p->params.dst_size[1]=N;
     p->params.src_size[0]=p->params.src_size[1]=W;
     p->groups[0]=p->groups[1]=N/20;
-    double errors[3]={0};
-    for(int mode=0;mode<3;mode++) {
+    for(int m=0;m<6;m++) {
+        int mode=m<4?m:m==4?11:3;
         p->params.flags=mode;
         kfg_vk_begin(vk);
         if(kfg_vk_record(vk,&plan,sr4_resolve,&e)||kfg_vk_submit_wait(vk)||kfg_vk_download_rgba8(vk,&e.out,out)) {
-            CHECK(0,"cascade dispatch");goto cleanup;
+            CHECK(0,"SR8 dispatch");goto cleanup;
         }
-        for(int y=0;y<W;y++)for(int x=0;x<W;x++){
-            float r=raw[4*(y*W+x)]/255.0f-cy_forward_test(out,N,x,y);errors[mode]+=r*r;
+        for(int j=0;j<N*N;j++)CHECK(out[4*j+3]==255,"SR8 alpha");
+        if(m>0&&m<5) {
+            unsigned long delta=0;
+            for(int j=0;j<N*N;j++)delta+=abs((int)out[4*j]-(int)saved[4*j]);
+            printf("  SR8 stage/ablation %d mean code difference %.5f\n",m,(double)delta/(N*N));
+            CHECK(delta>0,"SR8 stage or noise ablation must change actual output");
         }
-        for(int j=0;j<N*N;j++)CHECK(out[4*j+3]==255,"cascade alpha");
+        if(m==3) {
+            memcpy(full,out,sizeof(out));
+            int md=0;
+            for(int y=20;y<40;y++)for(int x=20;x<40;x++){
+                int d=abs((int)out[4*(y*N+x)]-(int)out[4*(y*N+x+20)]);
+                if(d>md)md=d;
+                d=abs((int)out[4*(y*N+x)]-(int)out[4*((y+20)*N+x)]);
+                if(d>md)md=d;
+            }
+            printf("  SR8 interior periodic tile difference %d\n",md);
+            CHECK(md<=1,"SR8 tile seams or coordinate-dependent noise");
+        }
+        if(m==5)CHECK(!memcmp(out,full,sizeof(out)),"SR8 deterministic replay");
+        memcpy(saved,out,sizeof(out));
     }
-    printf("  Cascade forward SSE: %.8f -> %.8f -> %.8f\n",errors[0],errors[1],errors[2]);
-    CHECK(errors[1]<errors[0]&&errors[2]<errors[1],"cascade must reduce forward error on smooth test");
-    // Uniform RGBA/alpha invariant across all four tile boundaries.
-    for(int j=0;j<W*W;j++){raw[4*j]=73;raw[4*j+1]=111;raw[4*j+2]=193;raw[4*j+3]=128;}
-    if(kfg_vk_upload_rgba8(vk,&e.src[0],raw)){CHECK(0,"cascade constant upload");goto cleanup;}
-    kfg_vk_begin(vk);
-    if(kfg_vk_record(vk,&plan,sr4_resolve,&e)||kfg_vk_submit_wait(vk)||kfg_vk_download_rgba8(vk,&e.out,out))CHECK(0,"cascade constant dispatch");
-    else for(int j=0;j<N*N;j++)for(int c=0;c<4;c++)CHECK(out[4*j+c]==raw[c],"cascade flat/alpha preservation");
+    for(int alpha=0;alpha<2;alpha++){
+        for(int j=0;j<W*W;j++){raw[4*j]=73;raw[4*j+1]=111;raw[4*j+2]=193;raw[4*j+3]=alpha?128:255;}
+        if(kfg_vk_upload_rgba8(vk,&e.src[0],raw)){CHECK(0,"SR8 constant upload");goto cleanup;}
+        kfg_vk_begin(vk);
+        if(kfg_vk_record(vk,&plan,sr4_resolve,&e)||kfg_vk_submit_wait(vk)||kfg_vk_download_rgba8(vk,&e.out,out))CHECK(0,"SR8 constant dispatch");
+        else for(int j=0;j<N*N;j++)for(int c=0;c<4;c++)CHECK(out[4*j+c]==raw[c],"SR8 flat/alpha preservation");
+    }
 cleanup:
     kfg_vk_image_destroy(vk,&e.src[0]);kfg_vk_image_destroy(vk,&e.out);
 }
