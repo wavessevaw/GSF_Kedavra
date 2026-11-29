@@ -5,7 +5,7 @@ name: KEDAVRA
 # Steam Deck measurements.
 on:
   push:
-    branches: [research/detail-reconstruction, release/1.6.0, integration/gfg-3.4.1, rework/benchmark-ui, release/1.7.0, test/90hz-response-2, test/courtyard-1, test/courtyard-2, test/courtyard-3, test/courtyard-4, test/focus-dark-detail, release/1.8.0, research/native-sr, experiment/native-sr-2-test, experiment/native-sr-3-test, experiment/native-sr-4-inverse, experiment/native-sr-5-four, experiment/native-sr-6-cached, candidate/4.0.0-rc2, experiment/sr2-enhanced-cascade, experiment/sr8-stochastic, experiment/sr8-intensive]
+    branches: [research/detail-reconstruction, release/1.6.0, integration/gfg-3.4.1, rework/benchmark-ui, release/1.7.0, test/90hz-response-2, test/courtyard-1, test/courtyard-2, test/courtyard-3, test/courtyard-4, test/focus-dark-detail, release/1.8.0, research/native-sr, experiment/native-sr-2-test, experiment/native-sr-3-test, experiment/native-sr-4-inverse, experiment/native-sr-5-four, experiment/native-sr-6-cached, candidate/4.0.0-rc2, experiment/sr2-enhanced-cascade, experiment/sr8-stochastic, experiment/sr8-intensive, experiment/kedavra-relight]
     paths: ['kedavra/**', '.github/workflows/kedavra.yml']
   pull_request:
     paths: ['kedavra/**', '.github/workflows/kedavra.yml']
@@ -29,6 +29,8 @@ jobs:
         run: g++ -std=c++17 -pthread -Ikedavra/gamescope/src/kfg kedavra/tools/test_hud_input.cpp -o /tmp/hud-input-test && /tmp/hud-input-test
       - name: Verify phase-specific reconstruction weights
         run: python3 kedavra/tools/sr_lattice_weights.py --check kedavra/shaders/kfg_sr_inverse.comp
+      - name: Verify Kedavra Relight operator
+        run: python3 kedavra/tools/test_relight.py --check
       - name: Build
         run: make -C kedavra all detail-lab
       - name: Validate compiled SPIR-V
@@ -150,7 +152,7 @@ jobs:
           nm -C /tmp/gamescope/build/src/gamescope | grep -c 'kfg::'
       - name: Bundle with its libraries
         run: |
-          sh kedavra/gamescope/bundle.sh /tmp/gamescope/build gamescope-runtime "kedavra-1.9.0-sr.8.1-${GITHUB_SHA::7}"
+          sh kedavra/gamescope/bundle.sh /tmp/gamescope/build gamescope-runtime "kedavra-4.1.0-pre.1-${GITHUB_SHA::7}"
           cat gamescope-runtime/LIBS
       - name: Bundled runtime resolves from its install location
         run: |

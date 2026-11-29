@@ -59,6 +59,16 @@ static void test_parse(void)
 	hdr = kfg_post_for_transfer(c, KFG_TRANSFER_PQ);
 	CHECK(hdr.grade == 0 && hdr.sharpen == KFG_SHARPEN_CAS && hdr.aa == c.aa && hdr.finish == c.finish,
 	      "legacy PQ effects preserved");
+	CHECK(kfg_post_parse("relight", &c, err, sizeof(err)) == 0 && c.grade == KFG_GRADE_RELIGHT,
+	      "relight sets its own grade bit");
+	CHECK(kfg_post_active(&c) && !kfg_post_after_generation(&c), "relight stays in the grade dispatch");
+	hdr = kfg_post_for_transfer(c, KFG_TRANSFER_PQ);
+	CHECK(hdr.grade == 0 && !kfg_post_active(&hdr), "relight bypasses PQ");
+	hdr = kfg_post_for_transfer(c, KFG_TRANSFER_SCRGB);
+	CHECK(!kfg_post_active(&hdr), "relight bypasses scRGB");
+	CHECK(kfg_post_parse("vibrance,relight", &c, err, sizeof(err)) == 0, "relight with vibrance: %s", err);
+	CHECK((c.grade & KFG_GRADE_RELIGHT) != 0 && (c.grade & KFG_GRADE_VIBRANCE) != 0, "relight stacks with vibrance");
+	CHECK(!kfg_post_after_generation(&c), "relight does not pull legacy effects after generation");
 	char longs[600];
 	memset(longs, 'a', sizeof(longs) - 1);
 	longs[sizeof(longs) - 1] = 0;
@@ -103,6 +113,11 @@ static void test_plan(void)
 	CHECK(kfg_plan_post(&p, 67, 49, &c, 0.0f) == 0 && p.n == 1 && p.pass[0].params.flags == KFG_SHARPEN_DETAIL,
 	      "detail replaces CAS, never stacks");
 	CHECK(p.pass[0].groups[0] == 9 && p.pass[0].groups[1] == 7, "odd dimensions covered");
+	kfg_post_parse("relight", &c, err, sizeof(err));
+	CHECK(kfg_plan_post(&p, 1280, 800, &c, 0.0f) == 0 && p.n == 1, "relight alone is one pass");
+	CHECK(p.pass[0].params.level == KFG_POST_GRADE && p.pass[0].params.flags == (int32_t)KFG_GRADE_RELIGHT,
+	      "relight dispatch is the grade stage");
+	CHECK(p.pass[0].groups[0] == 160 && p.pass[0].groups[1] == 100, "1280x800 grade groups");
 }
 
 // ---- GPU resources ------------------------------------------------------------------------

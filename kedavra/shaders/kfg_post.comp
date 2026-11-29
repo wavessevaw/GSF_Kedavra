@@ -12,7 +12,7 @@
 //   CAS: AMD FidelityFX Contrast Adaptive Sharpening (MIT), as in vkBasalt
 //   DLS: NVIDIA Denoised Luma Sharpening by Suketu J. Shah (BSD-3-Clause), as in vkBasalt
 //   Deband: by Niklas Haas (MIT), as in vkBasalt
-//   Bleach Bypass, Noir, Clarity, Levels Plus: GFG Extreme's own effects (GPL-3.0-or-later)
+//   Bleach Bypass, Noir, Clarity, Levels Plus, Kedavra Relight: GFG Extreme's own effects (GPL-3.0-or-later)
 //   FXAA: an implementation of the published FXAA edge search, written for KEDAVRA
 #version 450
 #extension GL_GOOGLE_include_directive : require
@@ -41,6 +41,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define G_NOIR          (1 << 13)
 #define G_MONOCHROME    (1 << 14)
 #define G_NOSTALGIA     (1 << 15)
+#define G_RELIGHT       (1 << 16)
 
 #define F_CHROMATIC  (1 << 0)
 #define F_VIGNETTE   (1 << 1)
@@ -327,6 +328,97 @@ vec3 nostalgia(vec3 c)
 	return linear_to_srgb(best);
 }
 
+// Kedavra Relight. Gamma-2 stand-in for linear light (a multiply, not a 2.4 pow).
+// L = broad ring + medium ring + fine cross. Corrections depend on the neighborhood,
+// so one luminance value is not one tone-curve output. Integer taps keep the
+// fetches on texel centers. Radii scale with height/800. The broad ring is wider
+// than a 16px start: a 16px window cannot see face-scale shading. tools/test_relight.py
+// must use the same constants. RELIGHT_COEFFS contact=0.10 spec=0.28 hi=0.22 form=0.90 shadow=0.90 fine=0.25 skin=0.65 broad=48
+float rl_luma(vec3 c)
+{
+	c = clamp(c, 0.0, 1.0);
+	return dot(c * c, LUMA709);
+}
+
+float rl_at(ivec2 o)
+{
+	return rl_luma(at(g_uv + vec2(o) * g_rcp).rgb);
+}
+
+void rl_accum(ivec2 o, float y, inout float sum, inout float above)
+{
+	float v = rl_at(o);
+	sum += v;
+	above += v > y + 0.02 ? 1.0 : 0.0;
+}
+
+void rl_ring(int r, float y, inout float sum, inout float above)
+{
+	int q = max((r * 3) / 4, 1);
+	rl_accum(ivec2(r, 0), y, sum, above);
+	rl_accum(ivec2(-r, 0), y, sum, above);
+	rl_accum(ivec2(0, r), y, sum, above);
+	rl_accum(ivec2(0, -r), y, sum, above);
+	rl_accum(ivec2(q, q), y, sum, above);
+	rl_accum(ivec2(-q, q), y, sum, above);
+	rl_accum(ivec2(q, -q), y, sum, above);
+	rl_accum(ivec2(-q, -q), y, sum, above);
+}
+
+int rl_radius(int nominal)
+{
+	return max(int(floor(float(nominal) * float(u_dstSize.y) / 800.0 + 0.5)), 1);
+}
+
+vec3 relight(vec3 color)
+{
+	color = clamp(color, 0.0, 1.0);
+	vec3 lin = color * color;
+	float y = dot(lin, LUMA709);
+	float yL = rl_at(ivec2(-1, 0)), yR = rl_at(ivec2(1, 0));
+	float yU = rl_at(ivec2(0, -1)), yD = rl_at(ivec2(0, 1));
+	float fineMean = 0.25 * (yL + yR + yU + yD);
+	float H = y - fineMean;
+	float slope = max(max(abs(y - yL), abs(y - yR)), max(abs(y - yU), abs(y - yD)));
+	int rm = rl_radius(8), rb = rl_radius(48);
+	float medSum = 0.0, broadSum = 0.0, above = 0.0;
+	rl_ring(rm, y, medSum, above);
+	rl_ring(rb, y, broadSum, above);
+	float med = medSum * 0.125;
+	float broad = broadSum * 0.125;
+	float frac = above * (1.0 / 16.0);
+	float maxN = max(max(yL, yR), max(yU, yD));
+	// A specular bead is above every near neighbour. A rim beside a groove is not.
+	float spec = smoothstep(0.03, 0.10, y - maxN) * smoothstep(0.06, 0.18, y - med);
+	float vary = abs(med - broad) + abs(H);
+	float diffuseHi = smoothstep(0.42, 0.70, broad) * smoothstep(0.50, 0.82, y) * (1.0 - spec) * smoothstep(0.008, 0.03, vary);
+	float dHi = clamp(-0.22 * diffuseHi * (y - 0.48), -0.070, 0.0);
+	float dSpec = 0.28 * spec * clamp(y - maxN, 0.0, 0.16);
+	float crevice = smoothstep(0.62, 0.88, frac) * smoothstep(0.015, 0.08, med - y) * smoothstep(0.06, 0.22, broad);
+	float dContact = -0.10 * crevice;
+	float inShadow = 1.0 - smoothstep(0.05, 0.28, broad);
+	float noisy = smoothstep(0.03, 0.10, abs(H));
+	float micro = smoothstep(0.004, 0.03, abs(H));
+	float dShadow = clamp(inShadow * micro * (1.0 - noisy) * 0.90 * H, -0.040, 0.040);
+	// Form follows existing moderate shading. Flat tile centres and hard edges stay put,
+	// which is what keeps grout from growing a bright rim.
+	float form = smoothstep(0.0008, 0.0035, slope) * (1.0 - smoothstep(0.09, 0.20, slope)) * (1.0 - noisy);
+	float dForm = clamp(0.90 * form * (y - broad), -0.065, 0.065);
+	float shade = smoothstep(0.008, 0.03, slope) * (1.0 - smoothstep(0.10, 0.22, slope));
+	float dFine = clamp(0.25 * shade * (1.0 - noisy) * H, -0.020, 0.020) * (1.0 - 0.70 * inShadow);
+	float chroma = max(color.r, max(color.g, color.b)) - min(color.r, min(color.g, color.b));
+	float hud = smoothstep(0.18, 0.50, slope) * (1.0 - smoothstep(0.04, 0.16, chroma));
+	float mx = max(lin.r, max(lin.g, lin.b));
+	float mn = min(lin.r, min(lin.g, lin.b));
+	float skin = smoothstep(0.02, 0.08, lin.r - lin.g) * smoothstep(0.0, 0.04, lin.g - lin.b) *
+		     (1.0 - smoothstep(0.45, 0.75, mx - mn));
+	float delta = (dHi + dSpec + dContact + dShadow + dForm + dFine) * (1.0 - hud);
+	delta *= mix(1.0, 0.65, skin);
+	float yOut = clamp(y + delta, 0.0, 1.0);
+	float scale = y < 1.0e-4 ? 1.0 : min(yOut / y, 3.0);
+	return sqrt(clamp(lin * scale, 0.0, 1.0));
+}
+
 vec3 grade(ivec2 p, int fx)
 {
 	vec3 c = px(ivec2(0));
@@ -346,6 +438,7 @@ vec3 grade(ivec2 p, int fx)
 	if ((fx & G_NOIR) != 0)          c = clamp(noir(c), 0.0, 1.0);
 	if ((fx & G_MONOCHROME) != 0)    c = clamp(monochrome(c), 0.0, 1.0);
 	if ((fx & G_NOSTALGIA) != 0)     c = clamp(nostalgia(c), 0.0, 1.0);
+	if ((fx & G_RELIGHT) != 0)       c = clamp(relight(c), 0.0, 1.0);
 	return c;
 }
 

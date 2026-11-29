@@ -60,6 +60,7 @@ enum kfg_post_stage {
 #define KFG_GRADE_NOIR           (1u << 13)
 #define KFG_GRADE_MONOCHROME     (1u << 14)
 #define KFG_GRADE_NOSTALGIA      (1u << 15)
+#define KFG_GRADE_RELIGHT        (1u << 16)
 
 #define KFG_FINISH_CHROMATIC     (1u << 0)
 #define KFG_FINISH_VIGNETTE      (1u << 1)
@@ -100,6 +101,7 @@ static const kfg_post_effect KFG_POST_EFFECTS[] = {
 	{ "noir", KFG_POST_GRADE, KFG_GRADE_NOIR },
 	{ "monochrome", KFG_POST_GRADE, KFG_GRADE_MONOCHROME },
 	{ "nostalgia", KFG_POST_GRADE, KFG_GRADE_NOSTALGIA },
+	{ "relight", KFG_POST_GRADE, KFG_GRADE_RELIGHT },
 	{ "chromatic_aberration", KFG_POST_FINISH, KFG_FINISH_CHROMATIC },
 	{ "vignette", KFG_POST_FINISH, KFG_FINISH_VIGNETTE },
 	{ "film_grain", KFG_POST_FINISH, KFG_FINISH_FILM_GRAIN },
