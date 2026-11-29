@@ -87,6 +87,8 @@ namespace kfg
 	gamescope::ConVar<std::string> cv_kfg_trace{ "kfg_trace", "", "CSV trace of every KMS flip while frame generation is on (kedavra/tools/kfg_pacing.py). Empty = off.", CopyTo( g_sTracePath ) };
 	gamescope::ConVar<std::string> cv_kfg_status{ "kfg_status", "", "JSON status file, rewritten once per second. Empty = $XDG_RUNTIME_DIR/kedavra-status.json.", CopyTo( g_sStatusPath ) };
 	gamescope::ConVar<bool> cv_kfg_debug_marker{ "kfg_debug_marker", false, "Mark generated frames with a corner square, for camera checks." };
+	// Experimental 4.0.1-pre.1 prior. Default is the phase-FIR blend. true restores SR.8.1.
+	gamescope::ConVar<bool> cv_kfg_sr81{ "kfg_sr81", false, "Roll the 5:4 spatial cascade back to the SR.8.1 prior." };
 	gamescope::ConVar<int> cv_kfg_budget_us{ "kfg_budget_us", 4000, "GPU time of KEDAVRA passes per composite above which a frame counts as over budget." };
 	gamescope::ConVar<std::string> cv_kfg_post{ "kfg_post", "", "KEDAVRA filters on the frame each vblank shows, after generation (kfg_post.h), e.g. \"vibrance,cas=0.5,smaa\". Empty = off.", CopyTo( g_sPost ) };
 	// A controller sets kfg_multiplier, kfg_base_fps and kfg_post, then kfg_policy to a new
@@ -963,7 +965,7 @@ namespace kfg
         kfg_params p={};
         p.dst_size[0]=1280;p.dst_size[1]=800;
         p.src_size[0]=1024;p.src_size[1]=640;
-        p.level=8;p.flags=3;
+        p.level=8;p.flags=3 | (cv_kfg_sr81 ? 16 : 0);
         pCmd->bindPipeline(g_device.pipeline(SHADER_TYPE_KFG_SR_MERGE));
         SrBind(pCmd,0,layer.tex,true);
         for(uint32_t k=1;k<KFG_MAX_SLOTS;k++) pCmd->bindTexture(k,nullptr);

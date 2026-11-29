@@ -84,6 +84,40 @@ float s8L(vec4 c){return dot(c.rgb,LUMA709);}
 float s8BaseL(ivec2 p){return s8L(unpackUnorm4x8(s8Base[s8Index(p)]));}
 float s8Bilerp(float a,float b,float c,float d,vec2 f){return mix(mix(a,b,f.x),mix(c,d,f.x),f.y);}
 vec3 s8Mix(vec3 a,vec3 b,vec3 c,vec3 d,vec2 f){return mix(mix(a,b,f.x),mix(c,d,f.x),f.y);}
+// Separable 5-tap estimator of the fixed 5:4 box. One row per phase
+// f = 0.1, 0.3, 0.5, 0.7, 0.9. Each row sums to 1 and its first moment is f.
+// Taps are k = -2..2. Not an exact inverse of an underdetermined system.
+const float s8Fw[25] = float[25](
+    -0.198587321, 0.362575821, 0.748350157, 0.109921506, -0.022260163,
+    -0.479993701, 0.719392274, 0.497605793, 0.466586394, -0.203590761,
+    -0.448977587, 0.607881958, 0.486613646, 0.499037180, -0.144555197,
+     0.047964647, 0.069164529, 0.096623924, 0.707399977,  0.078846923,
+     0.025423876, 0.022431753, 0.067991532, 0.795026173,  0.089126666
+);
+vec4 s8Tap(ivec2 p) {
+    ivec2 q = clamp(p, ivec2(-8), ivec2(23)) + 8;
+    return unpackUnorm4x8(s8Src[q.y * 32 + q.x]);
+}
+int s8FirPhase(int hp) { return 4 - int(hp % 5); }
+vec3 s8PhaseFir(ivec2 i, int px, int py, out float overshoot) {
+    vec3 horiz[5];
+    vec3 lo = vec3(1.0), hi = vec3(0.0);
+    for (int row = 0; row < 5; row++) {
+        vec3 acc = vec3(0.0);
+        for (int col = 0; col < 5; col++) {
+            vec3 tex = s8Tap(i + ivec2(col - 2, row - 2)).rgb;
+            lo = min(lo, tex);
+            hi = max(hi, tex);
+            acc += s8Fw[px * 5 + col] * tex;
+        }
+        horiz[row] = acc;
+    }
+    vec3 fir = vec3(0.0);
+    for (int row = 0; row < 5; row++) fir += s8Fw[py * 5 + row] * horiz[row];
+    vec3 over = max(fir - hi, lo - fir);
+    overshoot = (over.r + over.g + over.b) * (1.0 / 3.0);
+    return clamp(fir, lo, hi);
+}
 uint s8Pack(float lo,float hi,float activity,float coherence,float wx) {
     return uint(round(clamp(lo,0,1)*255)) | (uint(round(clamp(hi,0,1)*255))<<8)
         | (uint(round(clamp(activity,0,1)*63))<<16)
@@ -128,8 +162,6 @@ void s8Init(ivec2 p,int j) {
     vec3 res=.022116*(cx+cy)+.699988*(phase.x*cx+phase.y*cy);
     // Exact SR.2 algebraic prior; keep it instead of the softer geometric-only prior.
     base.rgb=clamp(base.rgb+mix(.342317*h,diag,.915944*trust*trust)+clamp(res,-bound,bound),lo,hi);
-    uint packed=packUnorm4x8(base);s8Base[j]=packed;
-    float x=s8L(unpackUnorm4x8(packed));
     float lla=s8L(la),lrb=s8L(rb),llc=s8L(lc),lrd=s8L(rd),lua=s8L(ua),luc=s8L(dc),lub=s8L(ub),ldd=s8L(dd);
     vec4 gxv=.5*vec4(bl-lla,lrb-al,dl-llc,lrd-cl);
     vec4 gyv=.5*vec4(cl-lua,dl-lub,luc-al,ldd-bl);
@@ -143,6 +175,17 @@ void s8Init(ivec2 p,int j) {
     float rr=lhi-llo;
     float hud=smoothstep(.72,.97,rr/max(mx-mn,1e-5))*smoothstep(.22,.55,rr);
     float act=smoothstep(.004,.045,length(vec2(dot(cx,LUMA709),dot(cy,LUMA709))))*(1-.9*hud)*smoothstep(.006,.035,rr);
+    // Variant C: blend the phase FIR into the SR.2 prior. Bit 16 is the SR.8.1 rollback.
+    // CPU measurement of this blend regressed edges, text and area PSNR; the build is for Deck checks.
+    if (act > 0.0 && (u_flags & 16u) == 0u) {
+        ivec2 hp = s8ClampHR(p) + s8DstOrigin();
+        float overshoot;
+        vec3 fir = s8PhaseFir(i, s8FirPhase(hp.x), s8FirPhase(hp.y), overshoot);
+        float firTrust = 1.0 - smoothstep(0.01, 0.06, overshoot);
+        base.rgb = mix(base.rgb, fir, act * firTrust);
+    }
+    uint packed=packUnorm4x8(base);s8Base[j]=packed;
+    float x=s8L(unpackUnorm4x8(packed));
     s8Guide[j]=s8Pack(llo,lhi,act,coherence,wx);
     // Smooth deterministic feature-space perturbation (not a screen-space hash).
     // No claim of scene-locked temporal stability or exact zero mean.

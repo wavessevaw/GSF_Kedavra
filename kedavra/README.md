@@ -32,6 +32,7 @@ Pacing targets are not yet confirmed by a KMS flip trace on Steam Deck hardware 
 | `kfg_hdr` | 1 (default) = generate and filter HDR games too: HDR10 PQ (10-bit or FP16) and scRGB (FP16) frames are kept as float frames in their own encoding and decoded by the composite like the game's own; status `transfer` = `sdr`, `pq` or `scrgb`. 0 = HDR games pass through untouched. |
 | `kfg_policy` | revision number a controller sets after the others; echoed as `policy` in the status file with `req_multiplier` and `req_base_fps`, so the controller can confirm its whole policy arrived |
 | `kfg_trace`, `kfg_status`, `kfg_hud`, `kfg_budget_us`, `kfg_debug_marker` | trace file, status file, HUD bitmap, GPU budget per composite (generation + filters), generated-frame marker |
+| `kfg_sr81` | experimental 4.0.1-pre.1 only. 0 (default) blends the phase FIR into the SR.2 prior. 1 restores the SR.8.1 prior. Frame generation, the governor and resolution management are unchanged |
 
 Filter sources and licences: `shaders/THIRD_PARTY.md`. Filter tests (CPU references for
 the colour looks, flat-image and edge checks for sharpening and antialiasing):
