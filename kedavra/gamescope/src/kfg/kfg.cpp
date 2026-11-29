@@ -934,7 +934,7 @@ namespace kfg
 	}
 
 
-    // SR.5: four real observations and Focus prior remain separate. Only the exact fullscreen
+    // Four real observations and the Focus prior remain separate. Only the exact fullscreen
     // 5:4 SDR path, with no other post effects, is eligible. Allocation failure falls
     // back to the original composite's spatial filter without changing geometry.
     static void SrBind( CVulkanCmdBuffer *cmd, uint32_t slot, gamescope::Rc<CVulkanTexture> tex, bool nearest=false )
@@ -1026,7 +1026,7 @@ namespace kfg
            s.post.grade||s.post.finish||s.post.aa!=KFG_AA_NONE||
            SourceTransfer(layer)!=KFG_TRANSFER_SDR)
             return false;
-        if(get_time_in_nanos()<s.srBudgetUntilNs || (s.bQueryUnsupported&&!s.srCaptureOnly)) return false;
+        if(get_time_in_nanos()<s.srBudgetUntilNs || s.bQueryUnsupported) return false;
         uint32_t asz[2]; kfg_analysis_size(1024,640,asz);
         if(asz[0]!=1024||asz[1]!=640) return false;
         Frame_t *b=FindFrame(s,s.srTargetID);
@@ -1408,6 +1408,9 @@ namespace kfg
         // Keep real observations available even when frame generation is off.
         // This path never runs the FG scheduler or substitutes a generated frame.
         if(uMult==1 && (!s.bInit||s.sched.state==KFG_STATE_OFF) && s.srSelected &&
+           // The FG-off path owns the entire motion-analysis chain. Stop this
+           // work as well as cache generation during an SR budget cooldown.
+           !s.bQueryUnsupported && ulNow>=s.srBudgetUntilNs &&
            s.bPostPending && kfg_post_after_generation(&s.post) &&
            !s.post.grade && !s.post.finish && s.post.aa==KFG_AA_NONE) {
             if(uAppID!=s.uLastAppID || s.uWidth!=1024 || s.uHeight!=640 || s.nTransfer!=KFG_TRANSFER_SDR) {
@@ -1730,7 +1733,7 @@ namespace kfg
 		if ( oQuery )
 		{
 			g_device.vk.CmdWriteTimestamp( pCmd->rawBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queryPool, *oQuery * k_uTimingQueries + 2 );
-			s.srQueryUsed[*oQuery]=s.srInverseActive;
+			s.srQueryUsed[*oQuery]=s.srInverseActive || (s.srCaptureOnly && bGenerate && bSizeOk && s.bNewSource);
             s.srQueryApp[*oQuery]=s.srBudgetApp;
 			s.pendingQueries.push_back( *oQuery );
 		}
