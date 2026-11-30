@@ -892,12 +892,11 @@ namespace kfg
 	// Filters on layer 0. With pInto the result is copied there (a ring frame: the game's own
 	// frame filtered once, before generation) instead of replacing layer 0; false when the
 	// filters are off for this frame.
-	static bool RecordPost( CVulkanCmdBuffer *pCmd, State_t &s, FrameInfo_t::Layer_t &layer0, CVulkanTexture *pInto = nullptr, bool suppressFocus = false )
+	static bool RecordPost( CVulkanCmdBuffer *pCmd, State_t &s, FrameInfo_t::Layer_t &layer0, CVulkanTexture *pInto = nullptr )
 	{
 		const uint32_t uWidth = layer0.tex->width(), uHeight = layer0.tex->height();
 		const int nTransfer = SourceTransfer( layer0 );
 		kfg_post_cfg post = PostFor( s.post, nTransfer );
-        if ( suppressFocus && post.sharpen == KFG_SHARPEN_DETAIL ) post.sharpen = KFG_SHARPEN_NONE;
 		s.bPostLimited = nTransfer != KFG_TRANSFER_SDR &&
 			( post.grade != s.post.grade || post.sharpen != s.post.sharpen || post.aa != s.post.aa || post.finish != s.post.finish );
 		if ( !kfg_post_active( &post ) )
@@ -975,10 +974,7 @@ namespace kfg
         layer.tex=s.pSrInverseOutput.get();
         layer.scale={1.0f,1.0f};layer.filter=GamescopeUpscaleFilter::LINEAR;
         s.srCascadeActive=true;s.srCascadeFrames++;
-        if(kfg_post_after_generation(&s.post)) {
-            s.ulFocusFrames++;
-            s.pszFocusStatus=p.level==9?((p.flags&768)?"pg3_texture_detail":"pg3_spatial_generator"):"spatial_cascade";
-        }
+        // PG.3 texture refinement is not Kedavra Focus; only RecordPost counts Focus.
     }
 
 	// JSON string content: quotes, backslashes and control characters become '?'.
@@ -1624,10 +1620,17 @@ namespace kfg
 			g_device.vk.CmdWriteTimestamp( pCmd->rawBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queryPool, *oQuery * k_uTimingQueries + 1 );
 		s.srCascadeActive=false;
         const bool cascade=bSr && CanSrCascade(s,layer0);
-        if(bPost && !s.bShownFiltered)
-            RecordPost(pCmd,s,layer0,nullptr,cascade);
+        // Keep the genuine Focus chain independent. Run it at output resolution
+        // after dedicated SR when requested; never silently replace it with PG.3.
+        // Other post chains keep their existing placement, and fallback keeps Focus.
+        const bool focusAfterSR = cascade && bPost && !s.bShownFiltered &&
+            kfg_post_after_generation(&s.post);
+        if(bPost && !s.bShownFiltered && !focusAfterSR)
+            RecordPost(pCmd,s,layer0);
         if(cascade)
             RecordSrCascade(pCmd,s,layer0);
+        if(focusAfterSR)
+            RecordPost(pCmd,s,layer0);
 		if ( oQuery )
 		{
 			g_device.vk.CmdWriteTimestamp( pCmd->rawBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queryPool, *oQuery * k_uTimingQueries + 2 );
