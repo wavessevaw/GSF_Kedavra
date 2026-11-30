@@ -356,7 +356,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: wavessevaw/GFG-Extreme
-          ref: b5ecf30a61cd7779e2ac5bb11c0bd9aa2774d1cc
+          ref: 26498fdf8e1b21ebd55f9fa3ba2b654acc23e625
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
