@@ -86,6 +86,7 @@ namespace kfg
 
 	gamescope::ConVar<std::string> cv_kfg_trace{ "kfg_trace", "", "CSV trace of every KMS flip while frame generation is on (kedavra/tools/kfg_pacing.py). Empty = off.", CopyTo( g_sTracePath ) };
 	gamescope::ConVar<std::string> cv_kfg_status{ "kfg_status", "", "JSON status file, rewritten once per second. Empty = $XDG_RUNTIME_DIR/kedavra-status.json.", CopyTo( g_sStatusPath ) };
+	gamescope::ConVar<bool> cv_kfg_sr_pixelgen{ "kfg_sr_pixelgen", true, "Experimental real-frame subpixel residual reconstruction; false = original spatial SR." };
 	gamescope::ConVar<bool> cv_kfg_debug_marker{ "kfg_debug_marker", false, "Mark generated frames with a corner square, for camera checks." };
 	gamescope::ConVar<int> cv_kfg_budget_us{ "kfg_budget_us", 4000, "GPU time of KEDAVRA passes per composite above which a frame counts as over budget." };
 	gamescope::ConVar<std::string> cv_kfg_post{ "kfg_post", "", "KEDAVRA filters on the frame each vblank shows, after generation (kfg_post.h), e.g. \"vibrance,cas=0.5,smaa\". Empty = off.", CopyTo( g_sPost ) };
@@ -967,6 +968,23 @@ namespace kfg
         pCmd->bindPipeline(g_device.pipeline(SHADER_TYPE_KFG_SR_MERGE));
         SrBind(pCmd,0,layer.tex,true);
         for(uint32_t k=1;k<KFG_MAX_SLOTS;k++) pCmd->bindTexture(k,nullptr);
+        // Only a displayed real ring frame with a completed pair can supply observations.
+        // Generated frames, FG-off, post-filtered sources and mismatches stay spatial.
+        if (cv_kfg_sr_pixelgen.Get() && RequestedMultiplier() > 1 &&
+            s.uLastAppID == s.uPaintAppID && s.srTargetPhase == 1.0f &&
+            (!kfg_post_active(&s.post) || kfg_post_after_generation(&s.post))) {
+            Frame_t *cur = FindFrame(s,s.srTargetID);
+            Frame_t *prev = cur && cur->ulPrevID ? FindFrame(s,cur->ulPrevID) : nullptr;
+            if (cur && prev && cur != prev && cur->bAnalysisReady &&
+                cur->pColor.get() == layer.tex.get() && prev->pColor && cur->pFlow[2] && cur->pStats &&
+                prev->pColor->width() == 1024 && prev->pColor->height() == 640 &&
+                cur->pFlow[2]->width() == 256 && cur->pFlow[2]->height() == 160) {
+                SrBind(pCmd,1,prev->pColor,false);
+                SrBind(pCmd,2,cur->pFlow[2],false);
+                SrBind(pCmd,3,cur->pStats,true);
+                p.flags |= 4096;
+            }
+        }
         pCmd->bindTarget(s.pSrInverseOutput.get());
         UploadParams(pCmd,p);pCmd->dispatch(64,40);
         layer.tex=s.pSrInverseOutput.get();

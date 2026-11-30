@@ -232,6 +232,68 @@ vec2 kfgEdgeAA(float a,float b,float c,float d,float e,float f,float g,float h,f
     return vec2(gate,gate*clamp(.55*(.5*(t1+t2)-e),-.12,.12));
 }
 
+// PG.1: one actual earlier sampling-lattice observation, projected onto HR.
+// A bounded residual against the cubic spatial prediction (not a blend of
+// two LR images). The point-sampling forward model is intentionally experimental.
+// Existing SR tile halo suffices; no extra LDS, pass, or history allocation.
+vec4 s8PGCurrent(vec2 q) {
+    vec2 l=q-vec2(s8SrcOrigin());
+    ivec2 i=ivec2(floor(l));vec2 f=fract(l);
+    return mix(mix(s8Y(i),s8Y(i+ivec2(1,0)),f.x),
+               mix(s8Y(i+ivec2(0,1)),s8Y(i+ivec2(1,1)),f.x),f.y);
+}
+vec4 s8PGWeights(float t) {
+    float t2=t*t,t3=t2*t;
+    return vec4(-.5*t+t2-.5*t3,1-2.5*t2+1.5*t3,
+                .5*t+2*t2-1.5*t3,-.5*t2+.5*t3);
+}
+float s8PGPredict(vec2 r) {
+    vec2 h=(r+.5)*1.25-.5-vec2(s8DstOrigin());
+    ivec2 b=ivec2(floor(h));vec2 f=fract(h);
+    vec4 wx=s8PGWeights(f.x),wy=s8PGWeights(f.y),rows;
+    for(int y=0;y<4;y++) {
+        ivec2 a=b+ivec2(-1,y-1);
+        rows[y]=dot(wx,vec4(s8Z1(a),s8Z1(a+ivec2(1,0)),
+                           s8Z1(a+ivec2(2,0)),s8Z1(a+ivec2(3,0))));
+    }
+    return clamp(dot(wy,rows),0.0,1.0);
+}
+float s8PGDelta(ivec2 p,int j) {
+    if((u_flags&4096)==0 || s8Guidance(j).x<=0.0) return 0.0;
+    if(texelFetch(s_samplers[3],ivec2(0),0).x>.5) return 0.0;
+    vec2 q=(vec2(p+s8DstOrigin())+.5)*.8-.5;
+    vec2 size=vec2(u_srcSize);
+    if(any(lessThan(q,vec2(2)))||any(greaterThan(q,size-3)))return 0.0;
+    vec2 uv=(q+.5)/size;
+    vec2 b=textureLod(s_samplers[2],uv,0.0).zw;
+    if(length(b)<.08||length(b)>16.0)return 0.0;
+    vec2 prevPos=q+b;
+    if(!inside(prevPos))return 0.0;
+    ivec2 hp=ivec2(floor(prevPos+.5));
+    vec2 huv=(vec2(hp)+.5)/size;
+    vec2 f=textureLod(s_samplers[2],huv,0.0).xy;
+    float closure=1.0-smoothstep(.2,.8,length(f+b));
+    if(closure<=0.0)return 0.0;
+    vec2 r=vec2(hp)+f;
+    vec2 d=abs(r-q),phase=abs(r-round(r));
+    float gate=closure*smoothstep(.08,.30,max(phase.x,phase.y))
+               *(1.0-smoothstep(.25,.85,max(d.x,d.y)));
+    // This also bounds all subsequent LDS accesses within the existing halo.
+    if(gate<=0.0)return 0.0;
+    vec4 cur=s8PGCurrent(q);
+    vec4 aligned=textureLod(s_samplers[1],(prevPos+.5)/size,0.0);
+    vec4 fixed=textureLod(s_samplers[1],uv,0.0);
+    vec4 actual=texelFetch(s_samplers[1],hp,0);
+    if(min(min(cur.a,aligned.a),min(fixed.a,actual.a))<.999)return 0.0;
+    gate*=1.0-smoothstep(.06,.22,dot(abs(aligned.rgb-cur.rgb),LUMA709));
+    // Screen-fixed strokes and pixels without useful temporal variation are rejected.
+    gate*=smoothstep(.006,.035,dot(abs(fixed.rgb-cur.rgb),LUMA709));
+    if(gate<=0.0)return 0.0;
+    float error=s8L(actual)-s8PGPredict(r);
+    gate*=1.0-smoothstep(.04,.18,abs(error));
+    return .65*gate*clamp(error,-.09,.09);
+}
+
 void s8Cascade() {
     uint lid=gl_LocalInvocationIndex;int stage=u_flags&3;
     const ivec2 X=ivec2(1,0),Y=ivec2(0,1);
@@ -308,7 +370,9 @@ void s8Cascade() {
     s8Forward(2,-2,20,-3,26);s8BackPrepare(-2,20,0,20);
     for(uint z=lid;z<400u;z+=256u) {
         ivec2 p=ivec2(int(z)%20,int(z)/20);int j=s8Index(p);
-        s8Store(p,s8Limit(j,s8Field[j]+s8Next[j]+s8Back(p,-2,20,0,20),.10,.75));
+        float spatial=s8Limit(j,s8Field[j]+s8Next[j]+s8Back(p,-2,20,0,20),.10,.75);
+        float delta=s8PGDelta(p,j);
+        s8Store(p,delta==0.0?spatial:s8Limit(j,spatial+delta,.10,.75));
     }
 }
 void main() {
