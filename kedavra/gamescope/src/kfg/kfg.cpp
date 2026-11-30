@@ -86,6 +86,7 @@ namespace kfg
 
 	gamescope::ConVar<std::string> cv_kfg_trace{ "kfg_trace", "", "CSV trace of every KMS flip while frame generation is on (kedavra/tools/kfg_pacing.py). Empty = off.", CopyTo( g_sTracePath ) };
 	gamescope::ConVar<std::string> cv_kfg_status{ "kfg_status", "", "JSON status file, rewritten once per second. Empty = $XDG_RUNTIME_DIR/kedavra-status.json.", CopyTo( g_sStatusPath ) };
+	gamescope::ConVar<bool> cv_kfg_sr_pg2{ "kfg_sr_pg2", true, "Experimental direct spatial pixel generation. false = original SR.8.1." };
 	gamescope::ConVar<bool> cv_kfg_debug_marker{ "kfg_debug_marker", false, "Mark generated frames with a corner square, for camera checks." };
 	gamescope::ConVar<int> cv_kfg_budget_us{ "kfg_budget_us", 4000, "GPU time of KEDAVRA passes per composite above which a frame counts as over budget." };
 	gamescope::ConVar<std::string> cv_kfg_post{ "kfg_post", "", "KEDAVRA filters on the frame each vblank shows, after generation (kfg_post.h), e.g. \"vibrance,cas=0.5,smaa\". Empty = off.", CopyTo( g_sPost ) };
@@ -963,7 +964,7 @@ namespace kfg
         kfg_params p={};
         p.dst_size[0]=1280;p.dst_size[1]=800;
         p.src_size[0]=1024;p.src_size[1]=640;
-        p.level=8;p.flags=3;
+        p.level=cv_kfg_sr_pg2.Get()?9:8;p.flags=3;
         pCmd->bindPipeline(g_device.pipeline(SHADER_TYPE_KFG_SR_MERGE));
         SrBind(pCmd,0,layer.tex,true);
         for(uint32_t k=1;k<KFG_MAX_SLOTS;k++) pCmd->bindTexture(k,nullptr);
@@ -974,7 +975,7 @@ namespace kfg
         s.srCascadeActive=true;s.srCascadeFrames++;
         if(kfg_post_after_generation(&s.post)) {
             s.ulFocusFrames++;
-            s.pszFocusStatus="spatial_cascade";
+            s.pszFocusStatus=cv_kfg_sr_pg2.Get()?"pg2_spatial_generator":"spatial_cascade";
         }
     }
 
