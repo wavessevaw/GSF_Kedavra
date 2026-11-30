@@ -560,6 +560,22 @@ static void test_detail(post_env *e)
 		src[4*i] = src[4*i+1] = src[4*i+2] = i % e->w < e->w/2 ? 0 : 255;
 	memcpy(out, src, n*4);
 	CHECK(!run_post(e, "detail=1", 0, out, NULL) && !memcmp(src, out, n*4), "hard black/white edge unchanged");
+    // A hard 2:1 diagonal must acquire bounded fractional coverage, while
+    // the constant blue channel and alpha remain untouched.
+    for(uint32_t y=0;y<e->h;y++)for(uint32_t x=0;x<e->w;x++){
+        size_t j=(size_t)y*e->w+x;
+        uint8_t v=(2*(int)x+(int)y >= (int)e->w+(int)e->h/2)?255:0;
+        src[4*j]=src[4*j+1]=v;src[4*j+2]=73;src[4*j+3]=255;
+    }
+    memcpy(out,src,n*4);
+    CHECK(!run_post(e,"detail=1",0,out,NULL),"detail diagonal dispatch");
+    size_t coverage=0;
+    for(size_t j=0;j<n;j++){
+        coverage+=out[4*j]>0 && out[4*j]<255;
+        CHECK(out[4*j+2]==73 && out[4*j+3]==255,"detail diagonal constant channel/alpha");
+    }
+    printf("  Focus diagonal fractional coverage pixels %zu\n",coverage);
+    CHECK(coverage>0,"Focus diagonal operator must create fractional coverage");
 	free(src); free(out);
 }
 
@@ -790,8 +806,8 @@ static void test_sr_cascade(kfg_vk *vk)
     p->params.level=8;p->params.dst_size[0]=p->params.dst_size[1]=N;
     p->params.src_size[0]=p->params.src_size[1]=W;
     p->groups[0]=p->groups[1]=N/20;
-    for(int m=0;m<6;m++) {
-        int mode=m<4?m:m==4?11:3;
+    for(int m=0;m<7;m++) {
+        int mode=m<4?m:m==4?11:m==5?3:19;
         p->params.flags=mode;
         kfg_vk_begin(vk);
         if(kfg_vk_record(vk,&plan,sr4_resolve,&e)||kfg_vk_submit_wait(vk)||kfg_vk_download_rgba8(vk,&e.out,out)) {
@@ -817,6 +833,7 @@ static void test_sr_cascade(kfg_vk *vk)
             CHECK(md<=1,"SR8 tile seams or coordinate-dependent noise");
         }
         if(m==5)CHECK(!memcmp(out,full,sizeof(out)),"SR8 deterministic replay");
+        if(m==6)CHECK(memcmp(out,full,sizeof(out))!=0,"SR8 edge AA ablation must change actual output");
         memcpy(saved,out,sizeof(out));
     }
     for(int alpha=0;alpha<2;alpha++){

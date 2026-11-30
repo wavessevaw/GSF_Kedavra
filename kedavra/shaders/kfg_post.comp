@@ -403,6 +403,36 @@ vec3 dls(float sharpen, float denoise)
 // Bounded CAS-derived edge enhancement, SDR only. Nine local samples, two conditional flank samples, one dispatch.
 // CAS-derived per-channel correction with direction weighting, smooth protection
 // and a small bounded excursion. No history, external upscaler detection or extra pass.
+// Bounded tangent reconstruction using the existing 3x3 stencil. A Sobel
+// normal supplies the tangent; two off-axis positions are interpolated from
+// adjacent taps, not extra texture reads. Coherence is a confidence weight,
+// not an alias detector. Return (local gate, bounded luma correction).
+vec2 kfgEdgeAA(float a,float b,float c,float d,float e,float f,float g,float h,float i)
+{
+    vec3 gx=vec3(c-a,f-d,i-g),gy=vec3(g-a,h-b,i-c);
+    const vec3 w=vec3(1,2,1);
+    vec2 grad=vec2(dot(gx,w),dot(gy,w));
+    vec2 ag=abs(grad);
+    float ratio=min(ag.x,ag.y)/max(max(ag.x,ag.y),1e-5);
+    bool same=grad.x*grad.y>=0.0;
+    float t1,t2;
+    if(ag.x>=ag.y) {
+        t1=mix(b,same?c:a,ratio);
+        t2=mix(h,same?g:i,ratio);
+    } else {
+        t1=mix(d,same?g:a,ratio);
+        t2=mix(f,same?c:i,ratio);
+    }
+    float lo=min(e,min(min(min(a,b),min(c,d)),min(min(f,g),min(h,i))));
+    float hi=max(e,max(max(max(a,b),max(c,d)),max(max(f,g),max(h,i))));
+    float span=hi-lo;
+    float coherence=(ag.x+ag.y)/max(dot(abs(gx)+abs(gy),w),1e-5);
+    float gate=smoothstep(.08,.38,ratio)*smoothstep(.09,.30,span)
+              *smoothstep(.35,.8,coherence)
+              *(1.0-smoothstep(.35,.85,abs(t1-t2)/max(span,1e-5)));
+    return vec2(gate,gate*clamp(.55*(.5*(t1+t2)-e),-.12,.12));
+}
+
 vec3 detail(float strength, vec3 e)
 {
 	vec3 a = px(ivec2(-1, -1)), b = px(ivec2(0, -1)), c = px(ivec2(1, -1));
@@ -438,12 +468,16 @@ vec3 detail(float strength, vec3 e)
 	float ringing = mix(0.75,1.0,dot(monotonic,axisWeight));
 	float gain = min(2.0*strength,1.0)*structure*ringing*(1.0-0.45*sharp)
 	           * smoothstep(0.01,0.06,range);
-	vec3 delta = residual*(-4.0*w)/(1.0+4.0*w)*gain;
+	vec2 aa=kfgEdgeAA(la,lb,lc,ld,le,lf,lg,lh,li)*clamp(strength,0.0,1.0);
+	vec3 delta = residual*(-4.0*w)/(1.0+4.0*w)*gain*(1.0-.45*aa.x);
 	vec3 budget = min(vec3(0.06),0.5*(mx-mn));
 	delta = clamp(delta,-budget,budget);
 	// Small bounded excursion, reduced at extrema/ringing, rather than zero-halo gating.
 	vec3 allowance = min(vec3(0.025),0.25*(mx-mn))*ringing*(1.0-0.8*sharp);
 	vec3 base = clamp(e+delta,max(vec3(0),mn-allowance),min(vec3(1),mx+allowance));
+	// Apply the bounded tangent correction within the existing RGB envelope.
+	// A constant color channel must not acquire artificial detail.
+	if(aa.x>0.0) base=clamp(base+vec3(aa.y),max(vec3(0),mn9-allowance),min(vec3(1),mx9+allowance));
 
 	// Look for a trough across a stroke, continuous along its tangent. A point
 	// or a broad shadow has no well-supported preferred curvature direction.
@@ -468,7 +502,7 @@ vec3 detail(float strength, vec3 e)
 	// A crisp one-pixel stroke has already completed the transition at its
 	// immediate neighbours. A blurred stroke still rises towards both flanks.
 	weight *= 1.0-smoothstep(0.75,1.65,crossCurve/max(depth,1e-5));
-	float darken = strength * weight * clamp(0.34*depth,0.0,0.047);
+	float darken = strength * weight * (1.0-.45*aa.x) * clamp(0.34*depth,0.0,0.047);
 	vec3 channelDepth = max(min(left,right)-e,vec3(0));
 	vec3 ink = min(base * (darken / max(dot(base,LUMA709),1e-5)),channelDepth);
 	return max(base-ink,min(base,max(vec3(0),mn9-vec3(14.0/255.0))));

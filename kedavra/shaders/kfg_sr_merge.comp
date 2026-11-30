@@ -202,6 +202,36 @@ void s8Store(ivec2 p,float y) {
     vec4 base=unpackUnorm4x8(s8Base[s8Index(p)]);
     imageStore(dst,p+s8DstOrigin(),vec4(clamp(base.rgb+vec3(y-s8L(base)),0,1),base.a));
 }
+// Bounded tangent reconstruction using the existing 3x3 stencil. A Sobel
+// normal supplies the tangent; two off-axis positions are interpolated from
+// adjacent taps, not extra texture reads. Coherence is a confidence weight,
+// not an alias detector. Return (local gate, bounded luma correction).
+vec2 kfgEdgeAA(float a,float b,float c,float d,float e,float f,float g,float h,float i)
+{
+    vec3 gx=vec3(c-a,f-d,i-g),gy=vec3(g-a,h-b,i-c);
+    const vec3 w=vec3(1,2,1);
+    vec2 grad=vec2(dot(gx,w),dot(gy,w));
+    vec2 ag=abs(grad);
+    float ratio=min(ag.x,ag.y)/max(max(ag.x,ag.y),1e-5);
+    bool same=grad.x*grad.y>=0.0;
+    float t1,t2;
+    if(ag.x>=ag.y) {
+        t1=mix(b,same?c:a,ratio);
+        t2=mix(h,same?g:i,ratio);
+    } else {
+        t1=mix(d,same?g:a,ratio);
+        t2=mix(f,same?c:i,ratio);
+    }
+    float lo=min(e,min(min(min(a,b),min(c,d)),min(min(f,g),min(h,i))));
+    float hi=max(e,max(max(max(a,b),max(c,d)),max(max(f,g),max(h,i))));
+    float span=hi-lo;
+    float coherence=(ag.x+ag.y)/max(dot(abs(gx)+abs(gy),w),1e-5);
+    float gate=smoothstep(.08,.38,ratio)*smoothstep(.09,.30,span)
+              *smoothstep(.35,.8,coherence)
+              *(1.0-smoothstep(.35,.85,abs(t1-t2)/max(span,1e-5)));
+    return vec2(gate,gate*clamp(.55*(.5*(t1+t2)-e),-.12,.12));
+}
+
 void s8Cascade() {
     uint lid=gl_LocalInvocationIndex;int stage=u_flags&3;
     const ivec2 X=ivec2(1,0),Y=ivec2(0,1);
@@ -257,13 +287,21 @@ void s8Cascade() {
         ivec2 p=ivec2(int(z)%26,int(z)/26)-3;int j=s8Index(p);
         float v=s8Field[j],l=s8Z1(p-X),r=s8Z1(p+X),u=s8Z1(p-Y),d=s8Z1(p+Y);
         float hxx=l+r-2*v,hyy=u+d-2*v;
-        float hxy=.25*(s8Z1(p-X-Y)+s8Z1(p+X+Y)-s8Z1(p+X-Y)-s8Z1(p-X+Y));
+        float a=s8Z1(p-X-Y),i=s8Z1(p+X+Y),c=s8Z1(p+X-Y),g=s8Z1(p-X+Y);
+        float hxy=.25*(a+i-c-g);
         float split=length(vec2(hxx-hyy,2*hxy));
         float ep=.5*(hxx+hyy+split),em=.5*(hxx+hyy-split);
         float k=abs(ep)>=abs(em)?ep:em,other=abs(ep)>=abs(em)?em:ep;
         float support=smoothstep(.004,.045,abs(k)-.8*abs(other));
         float act=s8Guidance(j).x;
-        s8Next[j]=-clamp(.20*k,-.10,.10)*(.25+.75*support)*act;
+        float fine=-clamp(.20*k,-.10,.10)*(.25+.75*support)*act;
+        // Bit 16 is a shader-test ablation of edge AA. Existing source
+        // consistency projection and activity-dependent limiter remain intact.
+        if((u_flags&16)==0) {
+            vec2 aa=kfgEdgeAA(a,u,c,l,v,r,g,d,i);
+            fine=fine*(1.0-.45*aa.x)+aa.y;
+        }
+        s8Next[j]=fine;
     }
     barrier();
     // D(.65*z1+.85*fine) = .65*D(z1)+.85*D(fine).
