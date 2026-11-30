@@ -328,48 +328,48 @@ vec3 nostalgia(vec3 c)
 	return linear_to_srgb(best);
 }
 
-// Relight 2: bounded regional exposure in encoded SDR luma.
-// Estimate two low-frequency fields from the same 4x4 weighted neighborhood.
-// Range rejection protects major boundaries. No subtraction of fine detail,
-// derivative sharpening, black-line contact term or point-specular detector.
-// Multiplicative RGB gain preserves black and channel ratios before gamut guard.
-// Encoded-domain exposure bias is perceptual, not a physical inverse-light model.
-float rl_luma(vec3 c) { return dot(clamp(c,0.0,1.0), LUMA709); }
-vec3 relight(vec3 color)
-{
-    color = clamp(color,0.0,1.0);
-    float y = rl_luma(color);
-    float d = max(0.5,float(u_dstSize.y)/800.0);
-    float nearSum = 0.5*y, nearWeight = 0.5;
-    float broadSum = 8.0*y, broadWeight = 8.0;
-    float nearLo = 1.0, nearHi = 0.0;
-    // Positions -9,-3,3,9; separable binomial weights 1,3,3,1.
-    for(int j=0;j<4;++j) {
-        for(int i=0;i<4;++i) {
-            vec2 o = (vec2(i,j)*6.0-9.0)*d;
-            float v = rl_luma(at(g_uv+o*g_rcp));
-            float rw = 1.0-smoothstep(0.10,0.32,abs(v-y));
-            bool nx = i==1 || i==2, ny = j==1 || j==2;
-            float w = rw*(nx?3.0:1.0)*(ny?3.0:1.0);
-            broadSum += w*v; broadWeight += w;
-            if(nx && ny) {
-                nearSum += rw*v; nearWeight += rw;
-                nearLo = min(nearLo,v); nearHi = max(nearHi,v);
-            }
-        }
+// Light Transport: positive, bounded RGB flux from neighboring brighter
+// samples. Gamma-2 approximate linear light. This is a screen-space
+// heuristic: neither actual radiance transport nor a depth/normal estimate.
+const vec2 ltDir[8]=vec2[8](vec2(1,0),vec2(-1,0),vec2(0,1),vec2(0,-1),
+                            vec2(1,1),vec2(-1,1),vec2(1,-1),vec2(-1,-1));
+vec3 ltSample(vec2 offset) {
+    vec3 s=clamp(at(g_uv+offset*g_rcp),0.0,1.0);
+    return s*s;
+}
+vec3 ltTint(vec3 v) { return v/max(max(v.r,max(v.g,v.b)),0.001); }
+vec3 relight(vec3 color) {
+    color=clamp(color,0.0,1.0);
+    vec3 c=color*color;
+    float y=dot(c,LUMA709);
+    float d=max(0.5,float(u_dstSize.y)/800.0);
+    vec3 al=ltTint(c), flux=vec3(0), nearFlux=vec3(0);
+    float strength=0.0;
+    for(int i=0;i<8;++i) {
+        vec3 s=ltSample(ltDir[i]*(i<4?18.0:13.0)*d);
+        float v=dot(s,LUMA709), diff=v-y;
+        float gate=1.0-smoothstep(0.22,0.62,abs(diff));
+        float e=max(diff-0.012,0.0)*gate;
+        flux+=s*(e/(v+0.025));
+        strength+=smoothstep(0.015,0.09,diff)*gate;
     }
-    float m = nearSum/nearWeight, b = broadSum/broadWeight;
-    float base = 0.65*m+0.35*b;
-    float conf = 1.0-smoothstep(0.12,0.38,nearHi-nearLo);
-    float shadow = smoothstep(0.06,0.18,base)*(1.0-smoothstep(0.26,0.48,base));
-    float light = smoothstep(0.28,0.55,base)*(1.0-smoothstep(0.68,0.92,base));
-    float shoulder = smoothstep(0.60,0.95,base);
-    float fill = 1.0-smoothstep(0.06,0.20,base);
-    float form = clamp((m-b)/(b+0.15),-0.35,0.35)*conf;
-    float gain = 1.0+0.075*fill-0.14*shadow+0.15*light-0.10*shoulder+0.18*form;
-    float peak = max(color.r,max(color.g,color.b));
-    gain = min(gain,1.0+0.65*(1.0-peak)/max(peak,0.001));
-    return clamp(color*gain,0.0,1.0);
+    for(int i=0;i<8;++i) {
+        vec3 s=ltSample(ltDir[i]*(i<4?5.0:4.0)*d);
+        float v=dot(s,LUMA709), diff=v-y;
+        vec3 chroma=abs(ltTint(s)-al);
+        float same=1.0-smoothstep(0.16,0.55,max(chroma.r,max(chroma.g,chroma.b)));
+        float e=max(diff-0.006,0.0)*(1.0-smoothstep(0.16,0.48,abs(diff)))*same;
+        nearFlux+=s*(e/(v+0.025));
+    }
+    float recv=smoothstep(0.004,0.035,y)*(1.0-smoothstep(0.22,0.58,y));
+    float support=smoothstep(0.8,3.8,strength);
+    vec3 bounce=0.58*recv*support*(flux/8.0)*(0.55+0.45*al);
+    vec3 scatter=0.22*recv*(nearFlux/8.0)*(0.35+0.65*al);
+    vec3 delta=bounce+scatter;
+    float cap=min(0.045,0.28*y+0.007);
+    delta*=min(1.0,cap/max(dot(delta,LUMA709),1e-6));
+    delta=min(delta,0.75*(1.0-c));
+    return sqrt(clamp(c+delta,0.0,1.0));
 }
 
 vec3 grade(ivec2 p, int fx)
