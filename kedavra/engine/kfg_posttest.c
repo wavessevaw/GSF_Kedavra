@@ -906,6 +906,54 @@ cleanup:
     kfg_vk_image_destroy(vk,&e.src[0]);kfg_vk_image_destroy(vk,&e.out);
 }
 
+
+static void test_pg21(kfg_vk *vk) {
+    sr4_test_env e={0};
+    enum { W=64,N=80 };
+    uint8_t raw[W*W*4],out[N*N*4],base[N*N*4];
+    VkFormat fmt=kfg_vk_format(KFG_FORMAT_RGBA8);
+    if(kfg_vk_image_create(vk,&e.src[0],fmt,W,W)||kfg_vk_image_create(vk,&e.out,fmt,N,N)){CHECK(0,"PG21 allocation");goto cleanup;}
+    kfg_plan plan={0};
+    kfg_pass *p=kfg_plan_add(&plan,KFG_SHADER_SR_MERGE,kfg_ref(KFG_ROLE_OUTPUT,0,0),"PG21");
+    p->nslots=1;p->slots[0]=kfg_ref(KFG_ROLE_COLOR,0,0);
+    p->params.dst_size[0]=p->params.dst_size[1]=N;
+    p->params.src_size[0]=p->params.src_size[1]=W;
+    p->groups[0]=p->groups[1]=N/20;p->params.level=9;
+    for(int mode=0;mode<5;mode++){
+        for(int y=0;y<W;y++)for(int x=0;x<W;x++){
+            int i=4*(y*W+x);
+            int l=mode==0?(int)lroundf(128+30*sinf(.7853981634f*(x%16))+24*cosf(.7853981634f*(y%16))):
+                  mode==3?(x<W/2?12:243):mode==4?(int)lroundf(12+3*x):110;
+            raw[i]=mode==1?73:l;raw[i+1]=mode==1?111:l;raw[i+2]=mode==1?193:l;
+            raw[i+3]=mode==2?128:255;
+        }
+        if(kfg_vk_upload_rgba8(vk,&e.src[0],raw)){CHECK(0,"PG21 upload");goto cleanup;}
+        for(int strength=0;strength<=3;strength++){
+            p->params.flags=3|(strength<<8);kfg_vk_begin(vk);
+            if(kfg_vk_record(vk,&plan,sr4_resolve,&e)||kfg_vk_submit_wait(vk)||kfg_vk_download_rgba8(vk,&e.out,out)){CHECK(0,"PG21 dispatch");goto cleanup;}
+            if(strength==0){memcpy(base,out,sizeof(out));continue;}
+            unsigned long delta=0;int md=0,period=0;
+            for(int y=0;y<N;y++)for(int x=0;x<N;x++){
+                int i=4*(y*N+x);
+                for(int c=0;c<3;c++){int d=abs(out[i+c]-base[i+c]);if(d>md)md=d;delta+=d;}
+                CHECK(out[i+3]==base[i+3],"PG21 alpha");
+                if(mode==0&&x>=20&&x<40&&y>=20&&y<40){
+                    int d=abs(out[i]-out[4*(y*N+x+20)]);if(d>period)period=d;
+                    d=abs(out[i]-out[4*((y+20)*N+x)]);if(d>period)period=d;
+                }
+            }
+            printf("  PG21 mode %d strength %d max delta %d periodic %d mean delta %.5f\n",mode,strength,md,period,(double)delta/(3*N*N));
+            CHECK(md<=(strength==1?8:strength==2?10:13),"PG21 bounded correction");
+            if(mode==0){CHECK(delta>0,"PG21 changes texture");CHECK(period<=1,"PG21 periodic invariance");}
+            if(mode==1||mode==2)CHECK(delta==0,"PG21 flat or nonopaque preservation");
+            if(mode==3)CHECK(md<=1,"PG21 hard edge preservation");
+            if(mode==4)CHECK(md<=1,"PG21 smooth ramp preservation");
+        }
+    }
+cleanup:
+    kfg_vk_image_destroy(vk,&e.src[0]);kfg_vk_image_destroy(vk,&e.out);
+}
+
 #include "kfg_post_batch.h"
 
 int main(int argc, char **argv)
@@ -947,6 +995,7 @@ int main(int argc, char **argv)
     test_sr_inverse4(&vk);
     test_sr_cascade(&vk);
     test_pg2(&vk);
+    test_pg21(&vk);
 	printf("colour looks against the CPU reference\n");
 	const struct { const char *name; ref_fn fn; float tol; } PW[] = {
 		{ "levels_plus", r_levels, 1.0f }, { "curves", r_curves, 1.0f }, { "vibrance", r_vibrance, 1.0f },

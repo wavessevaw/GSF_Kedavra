@@ -374,16 +374,81 @@ float pg2Output(int phase,int start,int hstart) {
 ivec2 pg2Reflect(ivec2 p) {
     p=abs(p); return min(p,2*(u_srcSize-1)-p);
 }
+// PG.2.1: continuous source-lattice texture residual. A 2-LR-pixel halo
+// around each 4x4 cell supplies all four bilinear neighbours, even across
+// 5x5 output boundaries. Reuse s8Base for 16 * 64 packed luma/opacity words.
+// No tile-clamped generated blur, no new LDS or additional dispatch.
+uint pg21Pack(vec4 c) {
+    return floatBitsToUint(max(0.0,dot(c.rgb,vec3(.2125,.7154,.0721)))) |
+           (c.a<.999?0x80000000u:0u);
+}
+vec2 pg21Unpack(uint p) {
+    return vec2(uintBitsToFloat(p&0x7fffffffu),(p&0x80000000u)==0u?1.0:0.0);
+}
+vec2 pg21Sample(int cache,vec2 q) {
+    ivec2 i=ivec2(floor(q))+2;vec2 f=fract(q);
+    int j=cache+i.y*8+i.x;
+    vec2 a=pg21Unpack(s8Base[j]),b=pg21Unpack(s8Base[j+1]);
+    vec2 c=pg21Unpack(s8Base[j+8]),d=pg21Unpack(s8Base[j+9]);
+    return vec2(mix(mix(a.x,b.x,f.x),mix(c.x,d.x,f.x),f.y),
+                min(min(a.y,b.y),min(c.y,d.y)));
+}
+float pg21Refine(float y,float center,vec2 q,int cache,int strength) {
+    vec2 l=pg21Sample(cache,q-vec2(1,0)),r=pg21Sample(cache,q+vec2(1,0));
+    vec2 u=pg21Sample(cache,q-vec2(0,1)),d=pg21Sample(cache,q+vec2(0,1));
+    if(min(min(l.y,r.y),min(u.y,d.y))<.999)return y;
+    float lo=min(center,min(min(l.x,r.x),min(u.x,d.x)));
+    float hi=max(center,max(max(l.x,r.x),max(u.x,d.x)));
+    float span=hi-lo;
+    if(span<.025)return y;
+    float ax=abs(l.x-center)+abs(r.x-center),ay=abs(u.x-center)+abs(d.x-center);
+    float variation=ax+ay;
+    // Signed first derivative vs total variation suppresses coherent edges,
+    // including diagonals. Two-axis texture preference suppresses thin strokes.
+    float coherent=length(vec2(r.x-l.x,d.x-u.x))/max(variation,1e-5);
+    float balance=2.0*min(ax,ay)/max(variation,1e-5);
+    float gate=smoothstep(.04,.25,variation)*smoothstep(.025,.12,span)
+              *(1.0-smoothstep(.40,.90,coherent))
+              *mix(.20,1.0,smoothstep(.12,.65,balance))
+              *(1.0-smoothstep(.42,.70,span));
+    float gain=strength==1?.10:strength==2?.14:.18;
+    float cap=min(strength==1?.025:strength==2?.035:.045,.20*span);
+    // Difference from a continuous local low-pass includes the learned
+    // high-frequency residual, rather than sharpening the LR image alone.
+    float blur=.25*(l.x+r.x+u.x+d.x);
+    float delta=clamp(gain*gate*(y-blur),-cap,cap);
+    // Do not introduce new overshoot beyond the small local headroom;
+    // never alter an existing PG.2 overshoot in the opposite direction.
+    delta=delta>0.0?min(delta,max(0.0,hi+.012-y)):
+                    max(delta,min(0.0,lo-.012-y));
+    return clamp(y+delta,0.0,1.0);
+}
+
 void pg2Generate() {
     int lid=int(gl_LocalInvocationIndex), tile=lid/16, lane=lid%16;
     ivec2 cell=ivec2(gl_WorkGroupID.xy)*4+ivec2(tile%4,tile/4);
     ivec2 origin=cell*4;
     int start=tile*36, hs=tile*16;
+    int strength=(u_flags>>8)&3, cache=tile*64;
+    if(strength!=0) {
+        for(int k=lane;k<64;k+=16) {
+            ivec2 p=clamp(origin+ivec2(k%8-2,k/8-2),ivec2(0),u_srcSize-1);
+            s8Base[cache+k]=pg21Pack(texelFetch(s_samplers[0],p,0));
+        }
+    }
+    barrier();
     for(int k=lane;k<36;k+=16) {
         ivec2 p=pg2Reflect(origin+ivec2(k%6-1,k/6-1));
-        vec4 c=texelFetch(s_samplers[0],p,0);
-        s8Field[start+k]=dot(c.rgb,vec3(.2125,.7154,.0721));
-        s8Src[start+k]=c.a>=.999?1u:0u;
+        if(strength!=0) {
+            ivec2 a=p-origin+2;
+            vec2 sampleValue=pg21Unpack(s8Base[cache+a.y*8+a.x]);
+            s8Field[start+k]=sampleValue.x;
+            s8Src[start+k]=sampleValue.y>=.999?1u:0u;
+        } else {
+            vec4 c=texelFetch(s_samplers[0],p,0);
+            s8Field[start+k]=dot(c.rgb,vec3(.2125,.7154,.0721));
+            s8Src[start+k]=c.a>=.999?1u:0u;
+        }
     }
     barrier();
     if(lane==0) {
@@ -411,7 +476,11 @@ void pg2Generate() {
         vec4 c11=texelFetch(s_samplers[0],clamp(a+ivec2(1,1),ivec2(0),hi),0);
         vec4 rgb=mix(mix(c00,c10,f.x),mix(c01,c11,f.x),f.y);
         float y=clamp(mean+pg2Output(phase,start,hs),0.0,1.0);
-        if(s8Guide[tile]!=0u)rgb.rgb=clamp(rgb.rgb+vec3(y-dot(rgb.rgb,vec3(.2125,.7154,.0721))),0.0,1.0);
+        if(s8Guide[tile]!=0u) {
+            float center=dot(rgb.rgb,vec3(.2125,.7154,.0721));
+            if(strength!=0)y=pg21Refine(y,center,q-vec2(origin),cache,strength);
+            rgb.rgb=clamp(rgb.rgb+vec3(y-center),0.0,1.0);
+        }
         imageStore(dst,p,rgb);
     }
 }
