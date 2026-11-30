@@ -970,7 +970,7 @@ namespace kfg
         for(uint32_t k=1;k<KFG_MAX_SLOTS;k++) pCmd->bindTexture(k,nullptr);
         // Only a displayed real ring frame with a completed pair can supply observations.
         // Generated frames, FG-off, post-filtered sources and mismatches stay spatial.
-        if (cv_kfg_sr_pixelgen.Get() && RequestedMultiplier() > 1 &&
+        if (cv_kfg_sr_pixelgen.Get() && cv_kfg_multiplier.Get() != 0 && s.uMultiplier > 1 &&
             s.uLastAppID == s.uPaintAppID && s.srTargetPhase == 1.0f &&
             (!kfg_post_active(&s.post) || kfg_post_after_generation(&s.post))) {
             Frame_t *cur = FindFrame(s,s.srTargetID);
