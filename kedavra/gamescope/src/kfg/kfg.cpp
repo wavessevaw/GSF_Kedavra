@@ -977,7 +977,7 @@ namespace kfg
         s.srCascadeActive=true;s.srCascadeFrames++;
         if(kfg_post_after_generation(&s.post)) {
             s.ulFocusFrames++;
-            s.pszFocusStatus=p.level==9?((p.flags&768)?"pg21_texture_detail":"pg2_spatial_generator"):"spatial_cascade";
+            s.pszFocusStatus=p.level==9?((p.flags&768)?"pg3_texture_detail":"pg3_spatial_generator"):"spatial_cascade";
         }
     }
 
