@@ -15,6 +15,7 @@ def tap(rgb,dx,dy):
     s=(1-fy)*((1-fx)*rgb[y0[:,None],x0]+fx*rgb[y0[:,None],x1])+fy*((1-fx)*rgb[y1[:,None],x0]+fx*rgb[y1[:,None],x1])
     return s*s
 def relight(rgb):
+    rgb=np.asarray(rgb,dtype=np.float64)
     c=rgb*rgb; y=c@L; d=max(.5,rgb.shape[0]/800)
     def tint(v):return v/np.maximum(v.max(-1,keepdims=True),.001)
     al=tint(c); flux=np.zeros_like(c); strength=np.zeros_like(y); near=np.zeros_like(c)
