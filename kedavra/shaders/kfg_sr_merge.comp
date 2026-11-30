@@ -405,10 +405,10 @@ float pg21Refine(float y,float center,vec2 q,int cache,int strength) {
     float variation=ax+ay;
     // Signed first derivative vs total variation suppresses coherent edges,
     // including diagonals. Two-axis texture preference suppresses thin strokes.
-    float coherent=length(vec2(r.x-l.x,d.x-u.x))/max(variation,1e-5);
+    float coherencePG=length(vec2(r.x-l.x,d.x-u.x))/max(variation,1e-5);
     float balance=2.0*min(ax,ay)/max(variation,1e-5);
     float gate=smoothstep(.04,.25,variation)*smoothstep(.025,.12,span)
-              *(1.0-smoothstep(.40,.90,coherent))
+              *(1.0-smoothstep(.40,.90,coherencePG))
               *mix(.20,1.0,smoothstep(.12,.65,balance))
               *(1.0-smoothstep(.42,.70,span));
     float gain=strength==1?.10:strength==2?.14:.18;
