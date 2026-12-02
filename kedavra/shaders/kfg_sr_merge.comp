@@ -480,7 +480,16 @@ void pg2Generate() {
         if(s8Guide[tile]!=0u) {
             float center=dot(rgb.rgb,vec3(.2125,.7154,.0721));
             if(strength!=0)y=pg21Refine(y,center,q-vec2(origin),cache,strength);
-            rgb.rgb=clamp(rgb.rgb+vec3(y-center),0.0,1.0);
+            // Fit chroma change to the local luminance gradient. Ridge
+            // regularization fades the estimate on weak or isoluminant edges.
+            const vec3 lum = vec3(.2125,.7154,.0721);
+            vec3 dx = mix(c10.rgb-c00.rgb,c11.rgb-c01.rgb,f.y);
+            vec3 dy = mix(c01.rgb-c00.rgb,c11.rgb-c10.rgb,f.x);
+            vec2 g = vec2(dot(dx,lum),dot(dy,lum));
+            vec3 slope = ((dx-g.x)*g.x+(dy-g.y)*g.y)/(dot(g,g)+0.0100);
+            float peak = max(abs(slope.r),max(abs(slope.g),abs(slope.b)));
+            slope /= max(1.0,peak/2.0);
+            rgb.rgb=clamp(rgb.rgb+(y-center)*(1.0+slope),0.0,1.0);
         }
         imageStore(dst,p,rgb);
     }
