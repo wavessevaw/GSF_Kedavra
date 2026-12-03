@@ -51,7 +51,11 @@ $(BUILD)/test_completion_bridge: sched/test_completion_bridge.c sched/kfg_sched.
 test-pacing:
 	$(PYTHON) -m unittest discover -s tools -p 'test_pacing.py'
 
-test-sched: $(BUILD)/test_sched $(BUILD)/test_auto $(BUILD)/kfg_sim $(BUILD)/test_completion_bridge
+$(BUILD)/test_sr_budget: sched/test_sr_budget.cpp gamescope/src/kfg/kfg_sr_budget.hpp | $(BUILD)
+	$(CXX) -O2 -Wall -Wextra -o $@ $<
+
+test-sched: $(BUILD)/test_sr_budget $(BUILD)/test_sched $(BUILD)/test_auto $(BUILD)/kfg_sim $(BUILD)/test_completion_bridge
+	$(BUILD)/test_sr_budget
 	$(BUILD)/test_completion_bridge
 	$(BUILD)/test_sched
 	$(BUILD)/test_auto
