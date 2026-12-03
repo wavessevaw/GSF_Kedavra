@@ -86,6 +86,7 @@ namespace kfg
 
 	gamescope::ConVar<std::string> cv_kfg_trace{ "kfg_trace", "", "CSV trace of every KMS flip while frame generation is on (kedavra/tools/kfg_pacing.py). Empty = off.", CopyTo( g_sTracePath ) };
 	gamescope::ConVar<std::string> cv_kfg_status{ "kfg_status", "", "JSON status file, rewritten once per second. Empty = $XDG_RUNTIME_DIR/kedavra-status.json.", CopyTo( g_sStatusPath ) };
+	gamescope::ConVar<bool> cv_kfg_blade{ "kfg_blade", false, "Kedavra Blade SDR surface reconstruction." };
 	gamescope::ConVar<int> cv_kfg_sr_pg2_detail{ "kfg_sr_pg2_detail", 2, "PG2 texture detail: 0 original, 1 soft, 2 default, 3 sharp." };
 	gamescope::ConVar<bool> cv_kfg_sr_pg2{ "kfg_sr_pg2", true, "Experimental direct spatial pixel generation. false = original SR.8.1." };
 	gamescope::ConVar<bool> cv_kfg_debug_marker{ "kfg_debug_marker", false, "Mark generated frames with a corner square, for camera checks." };
@@ -225,6 +226,9 @@ namespace kfg
 		kfg_post_cfg post = {};
 		std::string sPostSpec, sPostError;
 		bool bPostPending = false, bPostApplied = false;
+        bool bladePending = false;
+        uint64_t bladeFrames = 0;
+        gamescope::OwningRc<CVulkanTexture> bladeOutput;
 		bool bShownFiltered = false;  // this composite shows a ring frame or an output: filtered already
 		gamescope::OwningRc<CVulkanTexture> pPost[ 2 ];
 		gamescope::OwningRc<CVulkanTexture> pSmaaEdges, pSmaaWeights;
@@ -947,6 +951,28 @@ namespace kfg
         cmd->setSamplerUnnormalized(slot,false);
     }
 
+    static void RecordBlade(CVulkanCmdBuffer *cmd, State_t &s, FrameInfo_t::Layer_t &layer,
+                            bool phaseAligned, bool focused)
+    {
+        const uint32_t w=layer.tex->width(), h=layer.tex->height();
+        if (!s.bladeOutput || s.bladeOutput->width()!=w || s.bladeOutput->height()!=h)
+            s.bladeOutput=CreateImage(w,h,KFG_FORMAT_RGBA8);
+        if (!s.bladeOutput) return;
+        kfg_params p={};
+        p.dst_size[0]=p.src_size[0]=w;
+        p.dst_size[1]=p.src_size[1]=h;
+        p.level=7;
+        p.flags=(phaseAligned ? 1 : 0) | (focused ? 2 : 0);
+        cmd->bindPipeline(g_device.pipeline(SHADER_TYPE_KFG_POST));
+        SrBind(cmd,0,layer.tex,true);
+        for(uint32_t slot=1;slot<KFG_MAX_SLOTS;slot++) cmd->bindTexture(slot,nullptr);
+        cmd->bindTarget(s.bladeOutput.get());
+        UploadParams(cmd,p);
+        cmd->dispatch(kfg_div_up(w,8),kfg_div_up(h,8));
+        layer.tex=s.bladeOutput.get();
+        ++s.bladeFrames;
+    }
+
     static bool CanSrCascade(State_t &s, const FrameInfo_t::Layer_t &layer)
     {
         if(!s.srSelected||!layer.tex||layer.tex->width()!=1024||layer.tex->height()!=640||
@@ -1133,7 +1159,7 @@ namespace kfg
         hud_input::event(inputSeq, inputAction);
         fprintf(f, ",\"hud_input_version\":1,\"hud_event_seq\":%" PRIu64 ",\"hud_event\":%u}\n", inputSeq, inputAction);
         fseek(f, -2, SEEK_CUR);
-        fprintf(f, ",\"native_frame_ms\":[");
+        fprintf(f, ",\"blade_capable\":true,\"blade_enabled\":%s,\"blade_frames\":%" PRIu64 ",\"native_frame_ms\":[", cv_kfg_blade.Get()?"true":"false", s.bladeFrames);
         for (size_t i=0; i<s.nativeFrameMs.size(); ++i) fprintf(f, "%s%.4f", i?",":"", s.nativeFrameMs[i]);
         fprintf(f, "]}\n");
         s.nativeFrameMs.clear();
@@ -1201,7 +1227,7 @@ namespace kfg
 	bool WantsComposite()
 	{
 		return WantsEveryVBlank() || ( !g_State.bSteamUI &&
-			( kfg_post_active( &g_State.post ) || ( g_Hud.bVisible && g_Hud.bUpload ) ) );
+			( g_State.bladePending || kfg_post_active( &g_State.post ) || ( g_Hud.bVisible && g_Hud.bUpload ) ) );
 	}
 
 	void OnPaint( FrameInfo_t *pFrameInfo, uint64_t ulBaseCommitID, uint32_t uAppID, uint64_t ulTargetVBlankNs, uint64_t ulRefreshCycleNs, uint32_t outputWidth, uint32_t outputHeight, uint32_t managedApp, int virtualWidth, int virtualHeight )
@@ -1211,6 +1237,8 @@ namespace kfg
 		s.bPending = false;
 		s.bApplied = false;
 		s.bPostPending = false;
+        s.bladePending=false;
+        if(!cv_kfg_blade.Get()) s.bladeOutput=nullptr;
 		s.bPostApplied = false;
         s.srCaptureOnly = false;
 		PostUpdateConfig( s );
@@ -1285,6 +1313,13 @@ namespace kfg
 			if ( kfg_post_after_generation( &s.post ) ) s.pszFocusStatus = "steam_ui";
 			return;
 		}
+        if (cv_kfg_blade.Get() && uAppID && pFrameInfo->layers.count() &&
+            !pFrameInfo->blurLayer0 && !pFrameInfo->bFadingOut) {
+            const auto &base=pFrameInfo->layers.get(0);
+            s.bladePending=SupportedSource(base) && SourceTransfer(base)==KFG_TRANSFER_SDR &&
+                base.opacity>=.999f && ((base.tex->width()==1024 && base.tex->height()==640) ||
+                                        (base.tex->width()==1280 && base.tex->height()==800));
+        }
 		// Filters apply to the game's frames whether generation is on or not.
 		if ( kfg_post_active( &s.post ) )
 		{
@@ -1588,17 +1623,18 @@ namespace kfg
 		const bool bGenerate = s.bPending && !s.bApplied;
 		const bool bPost = s.bPostPending && !s.bPostApplied;
         const bool bSr = s.srSelected && !s.bPostApplied;
-		if ( !bGenerate && !bPost && !bSr )
+		const bool bBlade = s.bladePending && !s.bPostApplied;
+        if ( !bGenerate && !bPost && !bSr && !bBlade )
 			return;
 		s.bApplied |= bGenerate;
-		s.bPostApplied |= bPost || bSr;
+		s.bPostApplied |= bPost || bSr || bBlade;
 
 		FrameInfo_t::Layer_t &layer0 = pFrameInfo->layers.get( 0 );
 		if ( !SupportedSource( layer0 ) )
 			return;
 		const bool bSizeOk = layer0.tex->width() == s.uWidth && layer0.tex->height() == s.uHeight &&
 			SourceTransfer( layer0 ) == s.nTransfer;
-		if ( !bPost && !bSr && !bSizeOk )
+		if ( !bPost && !bSr && !bBlade && !bSizeOk )
 			return;
 
 		const bool bTiming = TimingInit( s );
@@ -1629,8 +1665,8 @@ namespace kfg
             RecordPost(pCmd,s,layer0);
         if(cascade)
             RecordSrCascade(pCmd,s,layer0);
-        if(focusAfterSR)
-            RecordPost(pCmd,s,layer0);
+        bool focused = focusAfterSR && RecordPost(pCmd,s,layer0);
+        if(bBlade) RecordBlade(pCmd,s,layer0,cascade && cv_kfg_sr_pg2.Get(),focused);
 		if ( oQuery )
 		{
 			g_device.vk.CmdWriteTimestamp( pCmd->rawBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queryPool, *oQuery * k_uTimingQueries + 2 );

@@ -651,8 +651,11 @@ vec3 finish(ivec2 p, int fx)
 
 
 
+#include "kfg_blade.glsl"
+
 void main()
 {
+    if(u_level==7) { bladeStore(); return; }
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 	if (any(greaterThanEqual(p, u_dstSize)))
 		return;
