@@ -117,6 +117,8 @@ namespace kfg
 		uint64_t ulPrevID = 0;      // the frame the pair analysis of this one used; 0 = none
 		bool bValid = false;
         bool bAnalysisReady = false;
+        uint64_t analysisSeq = 0;
+        VkDeviceSize statsOffset = 0;
         uint64_t srCacheID = 0;
         gamescope::OwningRc<CVulkanTexture> pSrDetail;
 		gamescope::OwningRc<CVulkanTexture> pColor;
@@ -131,7 +133,8 @@ namespace kfg
 		int64_t nVBlank;
 		uint64_t ulFlipNs;
 		kfg_decision decision;
-		bool bBypass;          // the composite did not apply the decision
+		bool cutRepeat, unverified;
+        bool bBypass;          // the composite did not apply the decision
 		uint64_t ulRefreshNs;
 		uint32_t uMultiplier;
 	};
@@ -226,7 +229,12 @@ namespace kfg
 		kfg_post_cfg post = {};
 		std::string sPostSpec, sPostError;
 		bool bPostPending = false, bPostApplied = false;
+        bool cutRepeat = false, unverified = false;
         bool bladePending = false;
+        int64_t filteredAt = -2;
+        uint64_t filteredReuse = 0;
+        int cachedDetail = -1;
+        std::string cachedPost;
         uint64_t bladeFrames = 0;
         gamescope::OwningRc<CVulkanTexture> bladeOutput;
 		bool bShownFiltered = false;  // this composite shows a ring frame or an output: filtered already
@@ -261,6 +269,7 @@ namespace kfg
 	static std::atomic<bool> g_bTraceOn{ false };  // a trace file is open: record rows
 	static std::string g_sTraceOpen;                // its path (under g_TraceMutex), for status
 	// Every KMS page flip of the output (KMS thread), for the displayed frame rate.
+	static std::atomic<uint64_t> flipReal{}, flipGen{}, flipRepeat{}, flipUnknown{}, flipMissed{}, flipUneven{}, flipCut{};
 	static std::atomic<uint64_t> g_ulFlips{ 0 };
 
 	// ---------------------------------------------------------------- on-screen HUD
@@ -443,9 +452,10 @@ namespace kfg
 		}
 	}
 
-	static gamescope::OwningRc<CVulkanTexture> CreateImage( uint32_t uWidth, uint32_t uHeight, kfg_format eFormat )
+	static gamescope::OwningRc<CVulkanTexture> CreateImage( uint32_t uWidth, uint32_t uHeight, kfg_format eFormat, bool mapped = false )
 	{
 		CVulkanTexture::createFlags flags;
+        flags.bMappable = mapped;
 		flags.bSampled = true;
 		flags.bStorage = true;
 		gamescope::OwningRc<CVulkanTexture> pTex = new CVulkanTexture();
@@ -499,6 +509,7 @@ namespace kfg
 			f = Frame_t{};
 		s.pSelect[ 0 ] = s.pSelect[ 1 ] = nullptr;
 		s.pOutput[ 0 ] = s.pOutput[ 1 ] = nullptr;
+		s.filteredAt = -2;
 		s.pLastShown = nullptr;
 		s.bAnalysisQueued = false;
         s.srTargetID = s.srAnalysisFrameID = 0;
@@ -533,7 +544,13 @@ namespace kfg
 				if ( !f.pLuma[ l ] || ( l >= 2 && !f.pFlow[ l ] ) )
 					return false;
 			}
-			f.pStats = CreateImage( KFG_STATS_WIDTH, 1, KFG_FORMAT_RGBA16F );
+			f.pStats = CreateImage(KFG_STATS_WIDTH, 1, KFG_FORMAT_RGBA16F, true);
+            if (f.pStats) {
+                VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+                VkSubresourceLayout layout{};
+                g_device.vk.GetImageSubresourceLayout(g_device.device(), f.pStats->vkImage(), &sub, &layout);
+                f.statsOffset = layout.offset;
+            } else f.pStats = CreateImage( KFG_STATS_WIDTH, 1, KFG_FORMAT_RGBA16F );
 			if ( !f.pStats )
 				return false;
 		}
@@ -581,6 +598,7 @@ namespace kfg
             f.srCacheID=0;
 			f.ulPrevID = 0;
 		}
+		s.filteredAt = -2;
 		s.pLastShown = nullptr;
         s.bAnalysisQueued = false;
         s.srTargetID = s.srAnalysisFrameID = 0;
@@ -1020,8 +1038,8 @@ namespace kfg
 	static void WriteTraceRow( FILE *pFile, const TraceRow_t &row )
 	{
 		const kfg_decision &d = row.decision;
-		const char *pszKind = row.bBypass ? "repeat" : kfg_show_name( d.show );
-		const char *pszReason = row.bBypass ? "bypass" : kfg_reason_name( d.reason );
+		const char *pszKind = (row.bBypass || row.cutRepeat) ? "repeat" : row.unverified ? "unverified" : kfg_show_name( d.show );
+		const char *pszReason = row.bBypass ? "bypass" : row.cutRepeat ? "scene_cut" : row.unverified ? "unverified" : kfg_reason_name( d.reason );
 		fprintf( pFile, "%" PRId64 ",%" PRIu64 ",%s,%" PRIu64 ",%" PRIu64 ",%u,%u,%" PRId64 ",%" PRId64 ",%s,%s,%" PRIu64 ",%u,0,%d,%.3f\n",
 			row.nVBlank, row.ulFlipNs, pszKind, d.src_a, d.src_b, d.phase_num, d.phase_den, d.content, d.delay,
 			pszReason, kfg_state_name( d.state ), row.ulRefreshNs, row.uMultiplier, d.skipped ? 1 : 0,
@@ -1159,6 +1177,9 @@ namespace kfg
         hud_input::event(inputSeq, inputAction);
         fprintf(f, ",\"hud_input_version\":1,\"hud_event_seq\":%" PRIu64 ",\"hud_event\":%u}\n", inputSeq, inputAction);
         fseek(f, -2, SEEK_CUR);
+        fprintf(f, ",\"filtered_reuse\":%" PRIu64, s.filteredReuse);
+        fprintf(f, ",\"flip_real\":%" PRIu64 ",\"flip_gen\":%" PRIu64 ",\"flip_repeat\":%" PRIu64 ",\"flip_unknown\":%" PRIu64 ",\"flip_missed\":%" PRIu64 ",\"flip_uneven\":%" PRIu64 ",\"flip_cut\":%" PRIu64,
+            flipReal.load(),flipGen.load(),flipRepeat.load(),flipUnknown.load(),flipMissed.load(),flipUneven.load(),flipCut.load());
         fprintf(f, ",\"blade_capable\":true,\"blade_enabled\":%s,\"blade_frames\":%" PRIu64 ",\"native_frame_ms\":[", cv_kfg_blade.Get()?"true":"false", s.bladeFrames);
         for (size_t i=0; i<s.nativeFrameMs.size(); ++i) fprintf(f, "%s%.4f", i?",":"", s.nativeFrameMs[i]);
         fprintf(f, "]}\n");
@@ -1237,6 +1258,7 @@ namespace kfg
 		s.bPending = false;
 		s.bApplied = false;
 		s.bPostPending = false;
+        s.cutRepeat = s.unverified = false;
         s.bladePending=false;
         if(!cv_kfg_blade.Get()) s.bladeOutput=nullptr;
 		s.bPostApplied = false;
@@ -1509,7 +1531,7 @@ namespace kfg
 			if ( s.bAnalysisQueued )
 			{
 				RecordPlan( pCmd, s.analysisPlan, r, s.uAnalysisNext );
-                if(auto *done=FindFrame(s,s.srAnalysisFrameID)) done->bAnalysisReady=true;
+                if(auto *done=FindFrame(s,s.srAnalysisFrameID)) {done->bAnalysisReady=true; done->analysisSeq=0;}
 				s.bAnalysisQueued = false;
 			}
 			// With filters on, the game's frame is filtered once on its way into the ring: real
@@ -1528,7 +1550,7 @@ namespace kfg
 				tune.interval_ratio = float( cur.ulIntervalNs ) / float( pPrev->ulIntervalNs );
 			cur.ulID = s.ulPendingID;
 			cur.bValid = true;
-            cur.bAnalysisReady=false;
+            cur.bAnalysisReady=false; cur.analysisSeq=0;
             cur.srCacheID=0;
 			cur.ulPrevID = pPrev ? pPrev->ulID : 0;
 			const uint32_t fb = FrameIndex( s, &cur );
@@ -1572,9 +1594,21 @@ namespace kfg
 			{
 				Frame_t *pA = FindFrame( s, d.src_a );
 				Frame_t *pB = FindFrame( s, d.src_b );
-				if ( pA && pB && pB->ulPrevID == pA->ulID )
+				if (pA && pB && pB->bAnalysisReady && pB->ulPrevID == pA->ulID)
 				{
-					kfg_plan_generate( &plan, s.uWidth, s.uHeight, FrameIndex( s, pA ), FrameIndex( s, pB ), FrameIndex( s, pB ),
+					const bool readable = pB->pStats->mappedData() && pB->analysisSeq &&
+                        g_device.completedSeqNo() >= pB->analysisSeq;
+                    if (readable) {
+                        uint16_t halfCut;
+                        memcpy(&halfCut, pB->pStats->mappedData() + pB->statsOffset, sizeof(halfCut));
+                        if (halfCut == 0x3c00) { // binary16 1.0; warp would copy A exactly
+                            s.cutRepeat = true;
+                            pShow = pA->pColor.get();
+                            s.srTargetID = pA->ulID; s.srTargetPhase = 1.0f;
+                            break;
+                        }
+                    } else s.unverified = true;
+                    kfg_plan_generate( &plan, s.uWidth, s.uHeight, FrameIndex( s, pA ), FrameIndex( s, pB ), FrameIndex( s, pB ),
 						float( d.phase_num ) / float( d.phase_den ),
 						kfg_transfer_flags( s.nTransfer ) | ( pB->uResponseHold ? KFG_FLAG_VARIABLE_INTERVAL : 0 ) | ( cv_kfg_debug_marker ? KFG_FLAG_DEBUG_MARKER : 0 ) );
 					RecordPlan( pCmd, plan, r );
@@ -1585,7 +1619,8 @@ namespace kfg
 				else
 				{
 					s.ulRingMiss++;
-					s.pszLastProblem = "ring_miss_pair";
+					s.unverified = true;
+                    s.pszLastProblem = "ring_miss_pair";
 					if ( pB ) {
                         pShow=pB->pColor.get();
                         s.srTargetID=pB->ulID;s.srTargetPhase=1.0f;
@@ -1604,7 +1639,8 @@ namespace kfg
 		if ( d.state == KFG_STATE_OFF || !pShow )
 		{
 			// Passthrough: the newest commit as Gamescope would show it.
-			s.pLastShown = nullptr;
+			s.filteredAt = -2;
+		s.pLastShown = nullptr;
             s.srTargetID=s.ulPendingID;s.srTargetPhase=1.0f;
 			return;
 		}
@@ -1661,16 +1697,39 @@ namespace kfg
         // Other post chains keep their existing placement, and fallback keeps Focus.
         const bool focusAfterSR = cascade && bPost && !s.bShownFiltered &&
             kfg_post_after_generation(&s.post);
-        if(bPost && !s.bShownFiltered && !focusAfterSR)
-            RecordPost(pCmd,s,layer0);
-        if(cascade)
-            RecordSrCascade(pCmd,s,layer0);
-        bool focused = focusAfterSR && RecordPost(pCmd,s,layer0);
-        if(bBlade) RecordBlade(pCmd,s,layer0,cascade && cv_kfg_sr_pg2.Get(),focused);
+        // A scheduled repeat presents the exact previous source. Reuse its
+        // final surface only for the stationary SR + Focus + Blade pipeline.
+        const bool cacheable = bGenerate && bSizeOk && cascade && bBlade &&
+            focusAfterSR && !s.post.finish && s.pLastShown && cv_kfg_sr_pg2.Get();
+        const int detail = cv_kfg_sr_pg2_detail.Get();
+        const bool reuse = cacheable && !s.bNewSource && s.pending.show == KFG_SHOW_REPEAT &&
+            s.filteredAt == s.nPendingVBlank-1 && s.cachedPost == s.sPostSpec &&
+            s.cachedDetail == detail && s.bladeOutput;
+        s.filteredAt = -2;
+        if (reuse) {
+            layer0.tex = s.bladeOutput.get();
+            layer0.scale = {1.f,1.f};
+            layer0.filter = GamescopeUpscaleFilter::LINEAR;
+            s.srCascadeActive = true;
+            s.filteredAt = s.nPendingVBlank;
+            ++s.filteredReuse;
+        } else {
+            if(bPost && !s.bShownFiltered && !focusAfterSR)
+                RecordPost(pCmd,s,layer0);
+            if(cascade)
+                RecordSrCascade(pCmd,s,layer0);
+            bool focused = focusAfterSR && RecordPost(pCmd,s,layer0);
+            if(bBlade) RecordBlade(pCmd,s,layer0,cascade && cv_kfg_sr_pg2.Get(),focused);
+            if (cacheable && focused && layer0.tex.get() == s.bladeOutput.get()) {
+                s.filteredAt = s.nPendingVBlank;
+                s.cachedDetail = detail;
+                s.cachedPost = s.sPostSpec;
+            }
+        }
 		if ( oQuery )
 		{
 			g_device.vk.CmdWriteTimestamp( pCmd->rawBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queryPool, *oQuery * k_uTimingQueries + 2 );
-			s.srQueryUsed[*oQuery]=s.srCascadeActive;
+			s.srQueryUsed[*oQuery]=s.srCascadeActive && !reuse;
             s.srQueryApp[*oQuery]=s.srBudgetApp;
 			s.pendingQueries.push_back( *oQuery );
 		}
@@ -1711,10 +1770,17 @@ namespace kfg
 			g_device.vk.CmdWriteTimestamp( pCmd->rawBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.analysisPool, *oQuery * 2 + 1 );
 			s.pendingAnalysis.push_back( { *oQuery, uEnd >= s.analysisPlan.n } );
 		}
-		g_device.submit( std::move( pCmd ) );
-		s.uAnalysisNext = uEnd;
+		if (uEnd >= s.analysisPlan.n) {
+            VkMemoryBarrier toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            toHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            g_device.vk.CmdPipelineBarrier(pCmd->rawBuffer(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0, nullptr);
+        }
+        const uint64_t seq = g_device.submit(std::move(pCmd));
+        s.uAnalysisNext = uEnd;
 		if ( uEnd >= s.analysisPlan.n ) {
-            if(auto *done=FindFrame(s,s.srAnalysisFrameID)) done->bAnalysisReady=true;
+            if(auto *done=FindFrame(s,s.srAnalysisFrameID)) {done->bAnalysisReady=true; done->analysisSeq=seq;}
 			s.bAnalysisQueued = false;
         }
 	}
@@ -1734,12 +1800,10 @@ namespace kfg
 			s.ulBypass++;
 			s.pszLastProblem = "composite_bypassed";
 		}
-		if ( !g_bTraceOn.load( std::memory_order_relaxed ) )
-			return;
 		std::scoped_lock lock( g_TraceMutex );
 		if ( g_InFlight.size() > 64 )
 			g_InFlight.clear();  // flips stopped arriving (suspend, DPMS)
-		g_InFlight.push_back( TraceRow_t{ s.nPendingVBlank, 0, s.pending, bBypass, s.ulGridPeriod, s.uMultiplier } );
+		g_InFlight.push_back( TraceRow_t{ s.nPendingVBlank, 0, s.pending, s.cutRepeat, s.unverified, bBypass, s.ulGridPeriod, s.uMultiplier } );
 	}
 
 	void OnPageFlip( uint64_t ulVBlankNs, uint32_t uSequence )
@@ -1752,7 +1816,22 @@ namespace kfg
 		TraceRow_t row = g_InFlight.front();
 		g_InFlight.pop_front();
 		row.ulFlipNs = ulVBlankNs;
-		if ( g_Flipped.size() < 4096 )
+		static uint64_t previousFlip;
+        if (previousFlip && ulVBlankNs > previousFlip && row.ulRefreshNs) {
+            double periods = double(ulVBlankNs - previousFlip) / row.ulRefreshNs;
+            if (periods < 20.0) {
+                flipMissed += uint64_t(std::max(0LL, std::llround(periods)-1));
+                if (std::abs(periods-1.0) > .25) ++flipUneven;
+            }
+        }
+        previousFlip = ulVBlankNs;
+        if (row.cutRepeat) ++flipCut;
+        if (row.bBypass || row.cutRepeat || row.decision.show == KFG_SHOW_REPEAT) ++flipRepeat;
+        else if (row.unverified) ++flipUnknown;
+        else if (row.decision.show == KFG_SHOW_GEN) ++flipGen;
+        else if (row.decision.show == KFG_SHOW_REAL) ++flipReal;
+        else ++flipUnknown;
+        if (g_bTraceOn.load() && g_Flipped.size() < 4096)
 			g_Flipped.push_back( row );
 	}
 }

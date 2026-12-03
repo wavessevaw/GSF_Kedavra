@@ -119,16 +119,19 @@ float bladeFit(int bank, vec4 v0, vec4 v1, vec4 v2, vec4 v3, vec4 v4, vec4 v5) {
 
 void bladeStore() {
     ivec2 origin=ivec2(gl_WorkGroupID.xy)*8;
-    for(int k=int(gl_LocalInvocationIndex); k<144; k+=64) {
-        ivec2 q=clamp(origin+ivec2(k%12,k/12)-2,ivec2(0),u_dstSize-1);
-        vec4 c=texelFetch(s_samplers[0],q,0);
-        bladeTile[k]=c.a<.999 ? -2. : dot(c.rgb,blade709);
+    ivec2 local=ivec2(gl_LocalInvocationID.xy), p=origin+local;
+    int base=local.y*12+local.x;
+    vec4 c=texelFetch(s_samplers[0], min(p,u_dstSize-1),0);
+    bladeTile[base+26]=c.a<.999 ? -2. : dot(c.rgb,blade709);
+    // 48 top/bottom samples and 32 side samples form the two-pixel halo.
+    for(int k=int(gl_LocalInvocationIndex); k<80; k+=64) {
+        ivec2 q = k<48 ? ivec2(k%12,k/12+(k>=24 ? 8 : 0)) :
+            ivec2((k-48)%4+(((k-48)%4)>=2 ? 8 : 0),2+(k-48)/4);
+        vec4 halo=texelFetch(s_samplers[0],clamp(origin+q-2,ivec2(0),u_dstSize-1),0);
+        bladeTile[12*q.y+q.x]=halo.a<.999 ? -2. : dot(halo.rgb,blade709);
     }
     barrier();
-    ivec2 local=ivec2(gl_LocalInvocationID.xy), p=origin+local;
     if(any(greaterThanEqual(p,u_dstSize))) return;
-    vec4 c=texelFetch(s_samplers[0],p,0);
-    int base=local.y*12+local.x;
     float mid=bladeTile[base+26];
     ivec2 phase=p%5;
     int dx=phase.x>2 ? -1 : 1, dy=phase.y>2 ? -12 : 12;
@@ -148,6 +151,7 @@ void bladeStore() {
         // Focus attenuates fine noise. Without it, require a larger local span.
         float gate=(u_flags&2)!=0 ? smoothstep(.008,.045,span) : smoothstep(.045,.085,span);
         gate*=1.-smoothstep(.36,.65,span);
+        if (gate==0.) { imageStore(dst,p,c); return; }
         float nearBand=-.25*(v1.w+v2.w+v3.x+v4.x);
         float correction;
         if((u_flags&1)!=0) {
