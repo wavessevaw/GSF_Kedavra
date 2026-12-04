@@ -1,0 +1,30 @@
+name: Sep6 Final standalone validation
+on:
+  push:
+    branches: ['experiment/sep6-final-validation']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  shader:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shader tools
+        run: sudo apt-get update && sudo apt-get install -y glslang-tools spirv-tools
+      - name: Compile and validate
+        run: |
+          set -euxo pipefail
+          mkdir -p out
+          glslangValidator -V --target-env vulkan1.1 -S comp research/sep6/kedavra_sep6_final.comp -o out/kedavra_sep6_final.spv
+          spirv-val --target-env vulkan1.1 out/kedavra_sep6_final.spv
+          spirv-dis out/kedavra_sep6_final.spv -o out/kedavra_sep6_final.spvasm
+          cp research/sep6/kedavra_sep6_final.comp out/
+          printf '%s\n' 'Standalone shader only. Not a Decky package or integrated Gamescope runtime.' > out/README.txt
+          (cd out && sha256sum kedavra_sep6_final.comp kedavra_sep6_final.spv > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kedavra-Sep6-Final-SPIRV-validation
+          path: out/
+          if-no-files-found: error
