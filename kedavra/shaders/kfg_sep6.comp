@@ -16,6 +16,33 @@ const float weights[30] = float[30](
 shared vec4 source[180];
 shared float luma[180];
 shared float horizontal[180];
+shared vec3 edgeLimits[8];
+
+// Only a high-contrast patch whose samples cluster at two levels gets a
+// bounded luma residual. Textures with intermediate tones keep the learned fit.
+vec3 edgeEnvelope(uint tile)
+{
+    uint start = (tile / 2u) * 40u + (tile % 2u) * 4u;
+    float low = 1.0, high = 0.0;
+    for (uint y = 0u; y < 6u; ++y)
+        for (uint x = 0u; x < 6u; ++x) {
+            float v = luma[start + y*10u + x];
+            low = min(low, v);
+            high = max(high, v);
+        }
+    float range = high - low;
+    float strength = smoothstep(0.18, 0.28, range);
+    if (strength > 0.0) {
+        float interior = 0.0;
+        for (uint y = 0u; y < 6u; ++y)
+            for (uint x = 0u; x < 6u; ++x) {
+                float v = luma[start + y*10u + x];
+                interior = max(interior, min(v-low, high-v));
+            }
+        strength *= 1.0 - smoothstep(0.015*range, 0.045*range, interior);
+    }
+    return vec3(low, high, strength);
+}
 
 void main()
 {
@@ -28,6 +55,7 @@ void main()
         luma[j] = kfg_luma(c.rgb);
     }
     barrier();
+    if (lane < 8u) edgeLimits[lane] = edgeEnvelope(lane);
     for (uint j = lane; j < 180u; j += 128u) {
         uint x = j % 10u;
         uint start = j - x + 4u * (x / 5u);
@@ -46,6 +74,8 @@ void main()
         float sum = 0.0;
         for (uint k = 0u; k < 6u; ++k)
             sum += weights[6u * phase.y + k] * horizontal[(4u * tile.y + k) * 10u + xy.x];
+        vec3 bounds = edgeLimits[tile.y * 2u + tile.x];
+        sum = mix(sum, clamp(sum, bounds.x, bounds.y), bounds.z);
         vec2 pos = (vec2(phase) + 0.5) * 0.8 + 0.5;
         uvec2 q = 4u * tile + uvec2(floor(pos));
         uint i = q.y * 10u + q.x;
