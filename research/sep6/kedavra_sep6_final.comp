@@ -1,0 +1,27 @@
+#version 450
+#define TAPS 6
+const uint IDX[30]=uint[30](0u,1u,2u,3u,4u,5u,0u,1u,2u,3u,4u,5u,0u,1u,2u,3u,4u,5u,0u,1u,2u,3u,4u,5u,0u,1u,2u,3u,4u,5u);
+const float W[30]=float[30](-5.914297421e-03,1.140908241e+00,-1.758244932e-01,5.738337710e-02,-2.135487273e-02,4.802019801e-03,-4.933751002e-02,2.362849712e-01,1.023572803e+00,-2.831101120e-01,9.704907238e-02,-2.445928566e-02,5.739534646e-02,-2.201247513e-01,6.627295017e-01,6.627295017e-01,-2.201247811e-01,5.739527941e-02,-2.445937134e-02,9.704902023e-02,-2.831101418e-01,1.023572803e+00,2.362850159e-01,-4.933742434e-02,4.801977426e-03,-2.135489695e-02,5.738336593e-02,-1.758244783e-01,1.140908241e+00,-5.914255045e-03);
+layout(local_size_x=128) in;
+layout(set=0,binding=0) uniform sampler2D src;
+layout(set=0,binding=1,rgba8) uniform writeonly image2D dst;
+// 2x4 tiles: 8x16 source, 10x20 output, 10x18 shared context.
+shared vec4 ctx[180];
+shared float horizontal[180];
+const vec3 Y=vec3(0.2126,0.7152,0.0722);
+void main(){
+ uint lid=gl_LocalInvocationID.x;
+ ivec2 sz=textureSize(src,0), os=imageSize(dst);
+ bool geometry=all(greaterThan(sz,ivec2(0))) && all(equal(sz%4,ivec2(0))) && all(equal(os,sz*5/4));
+ ivec2 origin=ivec2(gl_WorkGroupID.xy)*ivec2(8,16);
+ for(uint j=lid;j<180u;j+=128u){ivec2 p=ivec2(int(j%10u),int(j/10u));vec3 rgb=geometry?texelFetch(src,clamp(origin+p-1,ivec2(0),sz-1),0).rgb:vec3(0);ctx[j]=vec4(rgb,dot(rgb,Y));}
+ barrier();
+ for(uint j=lid;j<180u;j+=128u){uint x=j%10u,y=j/10u,phase=x%5u,start=y*10u+(x/5u)*4u;float v=0.0;for(uint k=0u;k<uint(TAPS);++k){uint q=phase*uint(TAPS)+k;v+=W[q]*ctx[start+IDX[q]].a;}horizontal[j]=v;}
+ barrier();
+ for(uint j=lid;j<200u;j+=128u){uint x=j%10u,y=j/10u;uvec2 tile=uvec2(x/5u,y/5u),phase=uvec2(x%5u,y%5u);ivec2 tileOrigin=origin+ivec2(tile)*4;if(!geometry||any(greaterThanEqual(tileOrigin,sz)))continue;
+  float v=0.0;for(uint k=0u;k<uint(TAPS);++k){uint q=phase.y*uint(TAPS)+k;v+=W[q]*horizontal[(tile.y*4u+IDX[q])*10u+x];}
+  vec2 p=(vec2(phase)+0.5)*0.8+0.5;uvec2 q=uvec2(floor(p));vec2 f=fract(p);uint idx=(tile.y*4u+q.y)*10u+tile.x*4u+q.x;
+  vec4 b=mix(mix(ctx[idx],ctx[idx+1u],f.x),mix(ctx[idx+10u],ctx[idx+11u],f.x),f.y);
+  imageStore(dst,origin/4*5+ivec2(int(x),int(y)),vec4(clamp(b.rgb+vec3(v-b.a),0.0,1.0),1.0));
+ }
+}
