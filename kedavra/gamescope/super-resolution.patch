@@ -53,25 +53,14 @@ diff --git a/src/shaders/composite.h b/src/shaders/composite.h
 index 7f3645e..1a5dae4 100644
 --- a/src/shaders/composite.h
 +++ b/src/shaders/composite.h
-@@ -1,6 +1,7 @@
- #include "colorimetry.h"
- 
- #include "shaderfilter.h"
-+#include "kfg_sr.glsl"
- #include "alphamode.h"
- 
- // Rotate only the final store coordinate (CCW 90-degree steps: 1=90, 2=180,
-@@ -198,7 +199,14 @@ vec4 sampleLayerEx(sampler2D layerSampler, uint offsetLayerIdx, uint colorspaceL
+@@ -198,7 +198,11 @@ vec4 sampleLayerEx(sampler2D layerSampler, uint offsetLayerIdx, uint colorspaceL
  
      uint colorspace = get_layer_colorspace(colorspaceLayerIdx);
      vec4 color;
 -    if (get_layer_shaderfilter(offsetLayerIdx) == filter_pixel) {
 +    if (unnormalized && get_layer_shaderfilter(offsetLayerIdx) == 6u) {
-+        // Gamescope expresses the origin at the centre of the first source
-+        // texel. SR maps the centre of each destination pixel into that grid.
-+        vec2 sourceCenter = coord + 0.5 * (u_scale[offsetLayerIdx] - vec2(1.0));
-+        color = kfgReconstruct(layerSampler, sourceCenter, ivec2(texSize), all(lessThan(abs(u_scale[offsetLayerIdx] - vec2(0.8)), vec2(0.0001))));
-+        color.rgb = colorspace_plane_degamma_tf(color.rgb, colorspace);
++        // Ordinary composition when the dedicated SR dispatch is suspended.
++        color = sampleBilinear(layerSampler, coord, colorspace, true);
 +    }
 +    else if (get_layer_shaderfilter(offsetLayerIdx) == filter_pixel) {
          vec2 output_res = texSize / u_scale[offsetLayerIdx];
