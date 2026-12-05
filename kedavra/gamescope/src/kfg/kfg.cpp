@@ -93,6 +93,7 @@ namespace kfg
 	gamescope::ConVar<std::string> cv_kfg_status{ "kfg_status", "", "JSON status file, rewritten once per second. Empty = $XDG_RUNTIME_DIR/kedavra-status.json.", CopyTo( g_sStatusPath ) };
 	gamescope::ConVar<bool> cv_kfg_blade{ "kfg_blade", false, "Kedavra Blade SDR surface reconstruction." };
 	gamescope::ConVar<int> cv_kfg_sr_pg2_detail{ "kfg_sr_pg2_detail", 2, "PG2 texture detail: 0 original, 1 soft, 2 default, 3 sharp." };
+	gamescope::ConVar<bool> cv_kfg_sr_light{ "kfg_sr_light", false, "Select SEP6 Light instead of the original Ultra reconstruction." };
 	gamescope::ConVar<bool> cv_kfg_sr_pg2{ "kfg_sr_pg2", true, "Experimental direct spatial pixel generation. false = original SR.8.1." };
 	gamescope::ConVar<bool> cv_kfg_debug_marker{ "kfg_debug_marker", false, "Mark generated frames with a corner square, for camera checks." };
 	gamescope::ConVar<int> cv_kfg_budget_us{ "kfg_budget_us", 4000, "GPU time of KEDAVRA passes per composite above which a frame counts as over budget." };
@@ -205,6 +206,7 @@ namespace kfg
         uint64_t srCacheBuilds=0;
         KfgSrBudget srBudget;
         uint32_t srBudgetApp=0;
+        bool srBudgetLight=false;
         bool srQueryUsed[k_uTimingSlots]={};
         uint32_t srQueryApp[k_uTimingSlots]={};
         uint64_t srBudgetEpoch=0, srQueryEpoch[k_uTimingSlots]={};
@@ -467,6 +469,7 @@ namespace kfg
 			case KFG_SHADER_POST:        return SHADER_TYPE_KFG_POST;
             case KFG_SHADER_SR_INVERSE: return SHADER_TYPE_KFG_SR_INVERSE;
             case KFG_SHADER_SR_MERGE: return SHADER_TYPE_KFG_SR_MERGE;
+            case KFG_SHADER_SEP6: return SHADER_TYPE_KFG_SEP6;
 			case KFG_SHADER_SMAA_EDGE:   return SHADER_TYPE_KFG_SMAA_EDGE;
 			case KFG_SHADER_SMAA_WEIGHT: return SHADER_TYPE_KFG_SMAA_WEIGHT;
 			case KFG_SHADER_SMAA_BLEND:  return SHADER_TYPE_KFG_SMAA_BLEND;
@@ -1068,11 +1071,11 @@ namespace kfg
         p.src_size[0]=1024;p.src_size[1]=640;
         p.level=cv_kfg_sr_pg2.Get()?9:8;p.flags=3;
         if(p.level==9)p.flags|=std::clamp(cv_kfg_sr_pg2_detail.Get(),0,3)<<8;
-        pCmd->bindPipeline(g_device.pipeline(SHADER_TYPE_KFG_SR_MERGE));
+        pCmd->bindPipeline(g_device.pipeline(s.srBudgetLight ? SHADER_TYPE_KFG_SEP6 : SHADER_TYPE_KFG_SR_MERGE));
         SrBind(pCmd,0,layer.tex,true);
         for(uint32_t k=1;k<KFG_MAX_SLOTS;k++) pCmd->bindTexture(k,nullptr);
         pCmd->bindTarget(s.pSrInverseOutput.get());
-        UploadParams(pCmd,p);pCmd->dispatch(64,40);
+        UploadParams(pCmd,p);pCmd->dispatch(s.srBudgetLight ? 128 : 64,40);
         layer.tex=s.pSrInverseOutput.get();
         layer.scale={1.0f,1.0f};layer.filter=GamescopeUpscaleFilter::LINEAR;
         s.srCascadeActive=true;s.srCascadeFrames++;
@@ -1248,6 +1251,7 @@ namespace kfg
             s.srSelected && s.lastSrApp == s.uPaintAppID && s.lastSrNs && ulNow - s.lastSrNs < 250000000 ? "true" : "false",
             kfg_post_after_generation(&s.post) && s.lastFocusApp == s.uPaintAppID && s.lastFocusNs && ulNow - s.lastFocusNs < 250000000 ? "true" : "false");
         fprintf(f, ",\"blade_active\":%s", cv_kfg_blade.Get() && s.lastBladeApp == s.uPaintAppID && s.lastBladeNs && ulNow - s.lastBladeNs < 250000000 ? "true" : "false");
+        fprintf(f, ",\"sr_dual_capable\":true,\"sr_light\":%s", s.srBudgetLight?"true":"false");
         fprintf(f, ",\"blade_capable\":true,\"blade_enabled\":%s,\"blade_frames\":%" PRIu64 ",\"native_frame_ms\":[", cv_kfg_blade.Get()?"true":"false", s.bladeFrames);
         for (size_t i=0; i<s.nativeFrameMs.size(); ++i) fprintf(f, "%s%.4f", i?",":"", s.nativeFrameMs[i]);
         fprintf(f, "]}\n");
@@ -1357,11 +1361,15 @@ namespace kfg
 		if (pFrameInfo->layers.count()) {
 			auto &base = pFrameInfo->layers.get(0);
 			const auto sr = SuperResolutionRequest();
-            if (sr.app != s.srBudgetApp) {
+            if (sr.app != s.srBudgetApp || s.srBudgetLight != cv_kfg_sr_light.Get()) {
                 s.filteredAt = -2;
                 s.cachedSurface = nullptr;
                 s.pSrInverseOutput = nullptr;
                 s.srBudgetApp = sr.app;
+                s.srBudgetLight = cv_kfg_sr_light.Get();
+                s.lastSrNs = 0;
+                s.lastBladeNs = 0;
+                s.lastFocusNs = 0;
                 ++s.srBudgetEpoch;
                 s.srBudget = {};
             }
@@ -1758,7 +1766,7 @@ namespace kfg
         // spatial stack. A warp output may be overwritten, so texture identity
         // alone is insufficient: require an explicit hold or a known scene cut.
         const bool cacheable = bGenerate && bSizeOk && cascade && s.pLastShown &&
-            (!bPost || focusAfterSR) && !s.post.finish && cv_kfg_sr_pg2.Get();
+            (!bPost || focusAfterSR) && !s.post.finish && (s.srBudgetLight || cv_kfg_sr_pg2.Get());
         const int detail = cv_kfg_sr_pg2_detail.Get();
         auto *input = layer0.tex.get();
         const bool held = s.pending.show == KFG_SHOW_REPEAT || s.cutRepeat;
@@ -1787,7 +1795,7 @@ namespace kfg
             if(cascade)
                 RecordSrCascade(pCmd,s,layer0);
             bool focused = focusAfterSR && RecordPost(pCmd,s,layer0);
-            if(bBlade) RecordBlade(pCmd,s,layer0,cascade && cv_kfg_sr_pg2.Get(),focused);
+            if(bBlade) RecordBlade(pCmd,s,layer0,cascade && (s.srBudgetLight || cv_kfg_sr_pg2.Get()),focused);
             if (cacheable && focused == focusAfterSR && (!bBlade || layer0.tex.get() == s.bladeOutput.get())) {
                 s.cachedInput = input;
                 s.cachedSurface = layer0.tex;
