@@ -5,6 +5,7 @@
 #include "kfg_native_cadence.hpp"
 #include "kfg_present_match.hpp"
 #include "kfg_analysis_timing.hpp"
+#include "kfg_resource_policy.hpp"
 #include "kfg.hpp"
 
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include <sys/stat.h>
 
 #include "convar.h"
 #include "log.hpp"
@@ -43,7 +45,7 @@ namespace kfg
 	// a use-after-free (stopping a trace crashed the session on the Deck). The callback
 	// copies each new value under a lock and the compositor reads only that copy.
 	static std::mutex g_CvarMutex;
-	static std::string g_sStatusPath;
+	static std::string g_sStatusPath, g_sHudPath = "/dev/shm/kedavra-hud.raw";
 
 	static std::string CvarCopy( const std::string &s )
 	{
@@ -202,6 +204,175 @@ namespace kfg
 	static std::atomic<uint64_t> flipReal{}, flipGen{}, flipRepeat{}, flipUnknown{}, flipMissed{}, flipUneven{}, flipCut{};
 	static std::atomic<uint64_t> g_ulFlips{ 0 };
 
+	// ---------------------------------------------------------------- on-screen HUD
+	//
+	// The Decky plugin renders the HUD (rings with the displayed and the game's frame
+	// rate) into a BGRA bitmap and publishes it atomically. Gamescope shows it as one
+	// more layer of every composited frame, so it counts what reaches the screen,
+	// generated frames included. File: 8 x u32 header {magic 'KFGH', version 1, width,
+	// height, corner 0-3 (TL, TR, BL, BR), margin px, sequence, 0}, then w*h*4 bytes.
+
+	gamescope::ConVar<std::string> cv_kfg_hud{ "kfg_hud", "/dev/shm/kedavra-hud.raw", "KEDAVRA HUD bitmap written by the Decky plugin; empty = no HUD.", CopyTo( g_sHudPath ) };
+
+	struct Hud_t
+	{
+		gamescope::OwningRc<CVulkanTexture> pTex;
+		std::vector<uint8_t> pixels;
+		uint32_t uWidth = 0, uHeight = 0, uCorner = 0, uMargin = 12;
+		uint32_t uOutputHeight = 0;  // of the last composite (a TV can be 2160 with a 1080p game)
+		uint64_t ulLastPollNs = 0;
+		int64_t nMtimeNs = -1;
+        std::string sPath;
+		bool bVisible = false;
+		bool bUpload = false;  // pixels changed, copy them in the next composite
+	};
+	static Hud_t g_Hud;
+	static constexpr uint32_t k_uAnalysisSplit = KFG_LEVELS + 3;  // reduce x4, motion level 4, global, motion level 3
+	static constexpr uint32_t k_uHudMagic = 0x4847464b;  // "KFGH"
+	static constexpr uint32_t k_uHudMaxBytes = 1024u * 1024u;
+	static constexpr int k_nHudZpos = 4;  // with the cursor, above the game and overlays
+
+	static void HudPoll( uint64_t ulNow )
+	{
+		Hud_t &h = g_Hud;
+		if ( ulNow - h.ulLastPollNs < 200'000'000ull )
+			return;
+		h.ulLastPollNs = ulNow;
+		const std::string sPath = CvarCopy( g_sHudPath );
+        if (sPath != h.sPath) {
+            h.sPath = sPath;
+            h.nMtimeNs = -1;
+            h.bVisible = h.bUpload = false;
+        }
+        if (sPath.empty()) {
+            h.pTex = nullptr;
+            h.pixels.clear();
+            h.uWidth = h.uHeight = 0;
+            return;
+        }
+		struct stat st;
+		if ( stat( sPath.c_str(), &st ) != 0 )
+		{
+			h.bVisible = false;
+            h.nMtimeNs = -1;
+			return;
+		}
+		const int64_t nMtime = int64_t( st.st_mtim.tv_sec ) * 1'000'000'000ll + st.st_mtim.tv_nsec;
+		struct timespec now;
+		clock_gettime( CLOCK_REALTIME, &now );
+		const int64_t nNow = int64_t( now.tv_sec ) * 1'000'000'000ll + now.tv_nsec;
+		if ( nNow - nMtime > 5'000'000'000ll )
+		{
+			h.bVisible = false;  // the plugin stopped refreshing it
+            h.nMtimeNs = -1;
+			return;
+		}
+		if ( nMtime == h.nMtimeNs )
+			return;
+
+		FILE *f = fopen( sPath.c_str(), "rb" );
+		if ( !f )
+			return;
+		uint32_t hdr[ 8 ] = {};
+		bool bOk = fread( hdr, sizeof( hdr ), 1, f ) == 1 && hdr[ 0 ] == k_uHudMagic && hdr[ 1 ] == 1;
+		const uint64_t ulBytes = uint64_t( hdr[ 2 ] ) * hdr[ 3 ] * 4u;
+		if ( bOk && ( hdr[ 2 ] == 0 || hdr[ 3 ] == 0 ) )
+		{
+			fclose( f );
+			h.nMtimeNs = nMtime;
+			h.bVisible = h.bUpload = false;
+            h.pTex = nullptr;
+            h.pixels.clear();
+            h.uWidth = h.uHeight = 0;
+			return;
+		}
+		bOk = bOk && ulBytes <= k_uHudMaxBytes && hdr[ 2 ] <= 2048 && hdr[ 3 ] <= 2048;
+		std::vector<uint8_t> px;
+		if ( bOk )
+		{
+			px.resize( ulBytes );
+			bOk = fread( px.data(), 1, ulBytes, f ) == ulBytes;
+		}
+		fclose( f );
+		if ( !bOk )
+			return;
+        const bool newTexture = !h.pTex || h.uWidth != hdr[2] || h.uHeight != hdr[3];
+		if ( newTexture )
+		{
+			CVulkanTexture::createFlags flags;
+			flags.bSampled = true;
+			flags.bTransferDst = true;
+			gamescope::OwningRc<CVulkanTexture> pTex = new CVulkanTexture();
+			if ( !pTex->BInit( hdr[ 2 ], hdr[ 3 ], 1u, DRM_FORMAT_ARGB8888, flags ) )
+			{
+				h.bVisible = false;
+				return;
+			}
+			h.pTex = std::move( pTex );
+			h.uWidth = hdr[ 2 ];
+			h.uHeight = hdr[ 3 ];
+		}
+		h.nMtimeNs = nMtime;
+        // Python touches the file to keep an unchanged HUD alive. An identical
+        // bitmap needs no GPU transfer, even if its geometry or input mode changed.
+        const bool changed = newTexture || px != h.pixels;
+        h.bUpload = KfgHudNeedsUpload(h.bUpload, newTexture, changed);
+        if (changed) h.pixels = std::move(px);
+		h.uCorner = hdr[ 4 ] <= 4u ? hdr[ 4 ] : 0u;
+		h.uMargin = std::min( hdr[ 5 ], 200u );
+		h.bVisible = true;
+	}
+
+	static void HudPushLayer( FrameInfo_t *pFrameInfo )
+	{
+		Hud_t &h = g_Hud;
+		if ( g_State.bSteamUI || !pFrameInfo->layers.count() )
+		{
+			return;
+		}
+		// Placed in output pixels, from the size of the composite target.
+		const FrameInfo_t::Layer_t &base = pFrameInfo->layers.get( 0 );
+		const float flOutW = base.tex ? float( base.tex->width() ) / base.scale.x : 1280.0f;
+		const float flOutH = base.tex ? float( base.tex->height() ) / base.scale.y : 800.0f;
+		h.uOutputHeight = uint32_t( std::lround( flOutH ) );  // the HUD's size follows the screen
+		if ( !h.bVisible || !h.pTex || pFrameInfo->layers.count() >= k_nMaxLayers ) {
+
+			return;
+		}
+		const float flX = h.uCorner == 4u ? ( flOutW - h.uWidth ) * 0.5f : ( h.uCorner & 1u ) ? flOutW - float( h.uWidth + h.uMargin ) : float( h.uMargin );
+		const float flY = h.uCorner == 4u ? ( flOutH - h.uHeight ) * 0.5f : ( h.uCorner & 2u ) ? flOutH - float( h.uHeight + h.uMargin ) : float( h.uMargin );
+
+		FrameInfo_t::Layer_t *layer = pFrameInfo->layers.push();
+		if ( !layer )
+			return;
+		layer->tex = h.pTex.get();
+		layer->zpos = k_nHudZpos;
+		layer->opacity = 1.0f;
+		layer->scale = vec2_t{ 1.0f, 1.0f };
+		layer->offset = vec2_t{ -flX, -flY };
+		layer->filter = GamescopeUpscaleFilter::NEAREST;
+		layer->blackBorder = false;
+		// On an HDR output the HUD is SDR content: with colour management it is mapped to SDR
+		// brightness like Steam's overlays (a scanout plane without it would show sRGB values
+		// as PQ). SDR keeps the behaviour the HUD always had.
+		layer->applyColorMgmt = ColorspaceIsHDR( base.colorspace ) && base.applyColorMgmt;
+		layer->ctm = nullptr;
+		layer->hdr_metadata_blob = nullptr;
+		layer->colorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
+		layer->eAlphaBlendingMode = ALPHA_BLENDING_MODE_COVERAGE;
+	}
+
+	static void HudRecordUpload( CVulkanCmdBuffer *pCmd )
+	{
+		Hud_t &h = g_Hud;
+		if ( !h.bUpload || !h.pTex || h.pixels.size() != size_t( h.uWidth ) * h.uHeight * 4u )
+			return;
+		h.bUpload = false;
+		auto [ pDst, uOffset ] = g_device.uploadBufferData( uint32_t( h.pixels.size() ) );
+		memcpy( pDst, h.pixels.data(), h.pixels.size() );
+		pCmd->copyBufferToImage( g_device.uploadBuffer(), uOffset, 0, h.pTex.get() );
+	}
+
 	static ShaderType ShaderFor( kfg_shader eShader )
 	{
 		switch ( eShader )
@@ -238,7 +409,7 @@ namespace kfg
 		return pTex;
 	}
 
-	// Transfer function of a game layer generation can take, or -1. HDR layers
+	// Transfer function of a game layer generation and filters can take, or -1. HDR layers
 	// keep their encoded values in float frames (kfg_color_format); the composite decodes
 	// generated frames with the layer's own colorspace, exactly like the game's frames.
 	static int SourceTransfer( const FrameInfo_t::Layer_t &layer )
@@ -608,7 +779,7 @@ namespace kfg
 			"\"policy\":%d,\"req_multiplier\":%d,\"req_base_fps\":%d,\"req_auto_floor\":%d,\"auto_floor\":%u,"
 			"\"gpu_analysis_us_last\":%.1f,\"gpu_analysis_us_avg\":%.1f,\"analysis_pairs\":%" PRIu64 ","
 			"\"hdr_enabled\":%s,\"transfer\":\"%s\","
-			"\"analysis_width\":%u,\"analysis_height\":%u,\"vrr_held\":%s",
+			"\"analysis_width\":%u,\"analysis_height\":%u,\"vrr_held\":%s,\"output_height\":%u",
 			ulNow, s.uMultiplier, s.bInit ? kfg_state_name( q.state ) : "off",
 			s.observedRefreshNs, s.uWidth, s.uHeight,
 			s.ulPaints, s.ulApplied, s.ulBypass, s.ulRingMiss, s.ulUnsupported,
@@ -623,7 +794,7 @@ namespace kfg
 			s.bAutoInit ? s.autoc.levels[0] : 0u,
 			s.flAnalysisUsLast, s.ulAnalysisPairs ? s.flAnalysisUsSum / double( s.ulAnalysisPairs ) : 0.0, s.ulAnalysisPairs,
 			cv_kfg_hdr ? "true" : "false", kfg_transfer_names[ s.nTransfer ],
-			asz[ 0 ], asz[ 1 ], s.bVRRHeld ? "true" : "false" );
+			asz[ 0 ], asz[ 1 ], s.bVRRHeld ? "true" : "false", g_Hud.uOutputHeight );
         fprintf(f, ",\"flip_real\":%" PRIu64 ",\"flip_gen\":%" PRIu64 ",\"flip_repeat\":%" PRIu64 ",\"flip_unknown\":%" PRIu64 ",\"flip_missed\":%" PRIu64 ",\"flip_uneven\":%" PRIu64 ",\"flip_cut\":%" PRIu64,
             realFlips,genFlips,repeatFlips,unknownFlips,missedFlips,unevenFlips,cutFlips);
         fprintf(f, ",\"native_frame_ms\":[");
@@ -692,7 +863,7 @@ namespace kfg
 	}
 	bool WantsComposite()
 	{
-		return WantsEveryVBlank();
+		return WantsEveryVBlank() || (!g_State.bSteamUI && g_Hud.bVisible && g_Hud.bUpload);
 	}
 
 	void OnPaint( FrameInfo_t *pFrameInfo, uint64_t ulBaseCommitID, uint32_t uAppID, uint64_t ulTargetVBlankNs, uint64_t ulRefreshCycleNs )
@@ -713,7 +884,8 @@ namespace kfg
 
 		s.uPaintAppID = uAppID;
 
-		// The game's own frame rate is counted whether generation is on or not: the plugin must show what the game really delivers, not the display's flip rate
+		// The game's own frame rate is counted whether generation is on or not: the HUD and
+		// the plugin must show what the game really delivers, not the display's flip rate
 		// (the Steam menu alone repaints at the refresh rate).
 		s.bNewSource = false;
 		// The Steam client is exempt from the frame limiter and repaints at the refresh rate
@@ -734,8 +906,8 @@ namespace kfg
         s.ulLastSourceNs = s.nativeCadence.lastNs;
         if (ulRefreshCycleNs) s.observedRefreshNs = ulRefreshCycleNs;
         // Status is published in OnPresented, after the final composite.
-
-
+		HudPoll( ulNow );
+		HudPushLayer( pFrameInfo );
 		if ( bSteamUI ) return;
 		const bool bNewCommit = ulBaseCommitID != 0 && ulBaseCommitID != s.ulLastCommitID;
 		if ( bNewCommit )
@@ -999,7 +1171,7 @@ namespace kfg
 	void RecordComposite( CVulkanCmdBuffer *pCmd, FrameInfo_t *pFrameInfo )
 	{
 		State_t &s = g_State;
-
+		HudRecordUpload(pCmd);
 		if (!pFrameInfo->layers.count() || !s.bPending || s.bGenerateRecorded) return;
 		s.bGenerateRecorded=true;
 		auto &layer0=pFrameInfo->layers.get(0);
