@@ -45,7 +45,7 @@ namespace kfg
 	// a use-after-free (stopping a trace crashed the session on the Deck). The callback
 	// copies each new value under a lock and the compositor reads only that copy.
 	static std::mutex g_CvarMutex;
-	static std::string g_sStatusPath, g_sHudPath = "/dev/shm/kedavra-hud.raw";
+	static std::string g_sStatusPath;
 
 	static std::string CvarCopy( const std::string &s )
 	{
@@ -212,7 +212,6 @@ namespace kfg
 	// generated frames included. File: 8 x u32 header {magic 'KFGH', version 1, width,
 	// height, corner 0-3 (TL, TR, BL, BR), margin px, sequence, 0}, then w*h*4 bytes.
 
-	gamescope::ConVar<std::string> cv_kfg_hud{ "kfg_hud", "/dev/shm/kedavra-hud.raw", "KEDAVRA HUD bitmap written by the Decky plugin; empty = no HUD.", CopyTo( g_sHudPath ) };
 
 	struct Hud_t
 	{
@@ -235,10 +234,10 @@ namespace kfg
 	static void HudPoll( uint64_t ulNow )
 	{
 		Hud_t &h = g_Hud;
-		if ( ulNow - h.ulLastPollNs < 200'000'000ull )
+		if ( ulNow - h.ulLastPollNs < 1'000'000'000ull )
 			return;
 		h.ulLastPollNs = ulNow;
-		const std::string sPath = CvarCopy( g_sHudPath );
+		const std::string sPath = "/dev/shm/gfg-lite-hud.raw";
         if (sPath != h.sPath) {
             h.sPath = sPath;
             h.nMtimeNs = -1;
@@ -373,7 +372,6 @@ namespace kfg
 		pCmd->copyBufferToImage( g_device.uploadBuffer(), uOffset, 0, h.pTex.get() );
 	}
 
-	static constexpr uint32_t k_uAnalysisSplit = KFG_LEVELS + 3;  // reduce x4, motion level 4, global, motion level 3
 
 	static ShaderType ShaderFor( kfg_shader eShader )
 	{
