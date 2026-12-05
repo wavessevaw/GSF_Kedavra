@@ -17,4 +17,15 @@ int main() {
     assert(ms.empty());
     assert(!c.observe(0,8,11000000000,false,ms));
     assert(ms.empty() && c.lastNs==0);
+    // Lite counts exactly the same source commits without storing frame intervals.
+    KfgNativeCadence light, full;
+    std::vector<double> samples;
+    for (uint64_t i=0; i<2000; ++i) {
+        const bool menu = i%101 == 0;
+        const uint32_t app = menu ? 769 : 42 + (i/301)%2;
+        const uint64_t commit = i/2;
+        const uint64_t now = 1000000000 + i*11111111;
+        assert(light.observe(app,commit,now,menu)==full.observe(app,commit,now,menu,samples));
+        assert(light.app==full.app && light.commit==full.commit && light.lastNs==full.lastNs);
+    }
 }

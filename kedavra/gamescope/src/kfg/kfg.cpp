@@ -155,7 +155,7 @@ namespace kfg
 		// Counters (status file).
 		uint64_t ulPaints = 0, ulApplied = 0, ulBypass = 0, ulRingMiss = 0, ulUnsupported = 0;
 		uint64_t ulOverBudget = 0, ulSources = 0, ulLastSourceNs = 0;
-        std::vector<double> nativeFrameMs;
+
         KfgNativeCadence nativeCadence;
         uint64_t observedRefreshNs = 0;
 		bool bSteamUI = false;  // the Steam client is the base plane (its menus, not the game)
@@ -797,10 +797,7 @@ namespace kfg
 			asz[ 0 ], asz[ 1 ], s.bVRRHeld ? "true" : "false", g_Hud.uOutputHeight );
         fprintf(f, ",\"flip_real\":%" PRIu64 ",\"flip_gen\":%" PRIu64 ",\"flip_repeat\":%" PRIu64 ",\"flip_unknown\":%" PRIu64 ",\"flip_missed\":%" PRIu64 ",\"flip_uneven\":%" PRIu64 ",\"flip_cut\":%" PRIu64,
             realFlips,genFlips,repeatFlips,unknownFlips,missedFlips,unevenFlips,cutFlips);
-        fprintf(f, ",\"native_frame_ms\":[");
-        for (size_t i=0; i<s.nativeFrameMs.size(); ++i) fprintf(f, "%s%.4f", i?",":"", s.nativeFrameMs[i]);
-        fprintf(f, "]}\n");
-        s.nativeFrameMs.clear();
+        fprintf(f, "}\n");
 		fclose( f );
 		rename( sTmp.c_str(), sPath.c_str() );
 	}
@@ -901,7 +898,7 @@ namespace kfg
 				ResetHistory( s, "steam ui" );
 		}
 		// Count native commits independently of generation history.
-        if (s.nativeCadence.observe(uAppID, ulBaseCommitID, ulNow, bSteamUI, s.nativeFrameMs))
+        if (s.nativeCadence.observe(uAppID, ulBaseCommitID, ulNow, bSteamUI))
             ++s.ulSources;
         s.ulLastSourceNs = s.nativeCadence.lastNs;
         if (ulRefreshCycleNs) s.observedRefreshNs = ulRefreshCycleNs;
