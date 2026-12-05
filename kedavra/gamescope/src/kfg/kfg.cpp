@@ -6,6 +6,7 @@
 #include "kfg_present_match.hpp"
 #include "kfg_analysis_timing.hpp"
 #include "kfg_resource_policy.hpp"
+#include "kfg_hud_file.hpp"
 #include "kfg.hpp"
 
 #include <algorithm>
@@ -220,8 +221,8 @@ namespace kfg
 		uint32_t uWidth = 0, uHeight = 0, uCorner = 0, uMargin = 12;
 		uint32_t uOutputHeight = 0;  // of the last composite (a TV can be 2160 with a 1080p game)
 		uint64_t ulLastPollNs = 0;
-		int64_t nMtimeNs = -1;
-        std::string sPath;
+		KfgHudFile file{nullptr, &std::fclose};
+        struct stat identity{};
 		bool bVisible = false;
 		bool bUpload = false;  // pixels changed, copy them in the next composite
 	};
@@ -237,52 +238,43 @@ namespace kfg
 		if ( ulNow - h.ulLastPollNs < 1'000'000'000ull )
 			return;
 		h.ulLastPollNs = ulNow;
-		const std::string sPath = "/dev/shm/gfg-lite-hud.raw";
-        if (sPath != h.sPath) {
-            h.sPath = sPath;
-            h.nMtimeNs = -1;
+        constexpr const char *sPath = "/dev/shm/gfg-lite-hud.raw";
+        const auto hide = [&h] {
             h.bVisible = h.bUpload = false;
-        }
-        if (sPath.empty()) {
+            h.file.reset();
             h.pTex = nullptr;
             h.pixels.clear();
             h.uWidth = h.uHeight = 0;
+        };
+        struct stat st{};
+        if (stat(sPath, &st) != 0) {
+            hide();
             return;
         }
-		struct stat st;
-		if ( stat( sPath.c_str(), &st ) != 0 )
-		{
-			h.bVisible = false;
-            h.nMtimeNs = -1;
-			return;
-		}
-		const int64_t nMtime = int64_t( st.st_mtim.tv_sec ) * 1'000'000'000ll + st.st_mtim.tv_nsec;
-		struct timespec now;
-		clock_gettime( CLOCK_REALTIME, &now );
-		const int64_t nNow = int64_t( now.tv_sec ) * 1'000'000'000ll + now.tv_nsec;
-		if ( nNow - nMtime > 5'000'000'000ll )
-		{
-			h.bVisible = false;  // the plugin stopped refreshing it
-            h.nMtimeNs = -1;
-			return;
-		}
-		if ( nMtime == h.nMtimeNs )
-			return;
-
-		FILE *f = fopen( sPath.c_str(), "rb" );
-		if ( !f )
-			return;
+        struct timespec now{};
+        clock_gettime(CLOCK_REALTIME, &now);
+        const int64_t nNow = int64_t(now.tv_sec) * 1'000'000'000ll + now.tv_nsec;
+        const auto fresh = [nNow](const struct stat &v) {
+            const int64_t stamp = int64_t(v.st_mtim.tv_sec) * 1'000'000'000ll + v.st_mtim.tv_nsec;
+            return S_ISREG(v.st_mode) && nNow - stamp <= 5'000'000'000ll;
+        };
+        if (!fresh(st)) {
+            hide();
+            return;
+        }
+        // Heartbeat of a previously decoded immutable image: no open, read,
+        // heap allocation, memcmp or GPU upload. Holding the fd prevents ABA.
+        if (h.bVisible && h.file && KfgHudSameFile(st, h.identity))
+            return;
+        KfgHudFile f{fopen(sPath, "rb"), &std::fclose};
+        if (!f || fstat(fileno(f.get()), &st) != 0 || !fresh(st))
+            return;
 		uint32_t hdr[ 8 ] = {};
-		bool bOk = fread( hdr, sizeof( hdr ), 1, f ) == 1 && hdr[ 0 ] == k_uHudMagic && hdr[ 1 ] == 1;
+		bool bOk = fread( hdr, sizeof( hdr ), 1, f.get() ) == 1 && hdr[ 0 ] == k_uHudMagic && hdr[ 1 ] == 1;
 		const uint64_t ulBytes = uint64_t( hdr[ 2 ] ) * hdr[ 3 ] * 4u;
 		if ( bOk && ( hdr[ 2 ] == 0 || hdr[ 3 ] == 0 ) )
 		{
-			fclose( f );
-			h.nMtimeNs = nMtime;
-			h.bVisible = h.bUpload = false;
-            h.pTex = nullptr;
-            h.pixels.clear();
-            h.uWidth = h.uHeight = 0;
+            hide();
 			return;
 		}
 		bOk = bOk && ulBytes <= k_uHudMaxBytes && hdr[ 2 ] <= 2048 && hdr[ 3 ] <= 2048;
@@ -290,9 +282,8 @@ namespace kfg
 		if ( bOk )
 		{
 			px.resize( ulBytes );
-			bOk = fread( px.data(), 1, ulBytes, f ) == ulBytes;
+			bOk = fread( px.data(), 1, ulBytes, f.get() ) == ulBytes;
 		}
-		fclose( f );
 		if ( !bOk )
 			return;
         const bool newTexture = !h.pTex || h.uWidth != hdr[2] || h.uHeight != hdr[3];
@@ -311,7 +302,8 @@ namespace kfg
 			h.uWidth = hdr[ 2 ];
 			h.uHeight = hdr[ 3 ];
 		}
-		h.nMtimeNs = nMtime;
+        h.identity = st;
+        h.file = std::move(f);
         // Python touches the file to keep an unchanged HUD alive. An identical
         // bitmap needs no GPU transfer, even if its geometry or input mode changed.
         const bool changed = newTexture || px != h.pixels;
