@@ -1,0 +1,71 @@
+name: Kedavra 4.1 deep engine review
+on:
+  push:
+    branches: [test/4.1.0-deep-review]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cadence:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Native cadence regression and unchanged pixel algorithms
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -Ikedavra/gamescope/src/kfg kedavra/sched/test_native_cadence.cpp -o /tmp/cadence && /tmp/cadence
+          g++ -std=c++17 -Wall -Wextra -Werror -Ikedavra/gamescope/src/kfg kedavra/sched/test_sr_budget.cpp -o /tmp/budget && /tmp/budget
+          git diff --exit-code 6eb7d64c9c55922fa48a5880b431530e151f4e4c -- kedavra/shaders kedavra/engine/kfg_plan.h kedavra/engine/kfg_post.h kedavra/sched/kfg_sched.h kedavra/sched/kfg_auto.h
+          cc -Wall -Wextra -Werror kedavra/sched/test_response90.c -o /tmp/response && /tmp/response
+  gamescope:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - name: Toolchain and Gamescope dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git meson ninja cmake glslang vulkan-headers \
+            wayland wayland-protocols libx11 libxcomposite libxdamage libxext libxfixes libxkbcommon \
+            libxmu libxrender libxres libxtst libxxf86vm libxcursor libxi libdrm libinput seatd sdl2 \
+            libdecor luajit libavif libcap pipewire libei hwdata lcms2 glm benchmark pixman \
+            vulkan-icd-loader xcb-util-errors xcb-util-wm xorg-xwayland libdisplay-info libliftoff python patchelf
+      - uses: actions/checkout@v4
+      - name: Gamescope at the pinned commit
+        run: |
+          pin=$(sed -n 's/^GAMESCOPE_COMMIT=//p' kedavra/gamescope/apply.sh)
+          git init -q /tmp/gamescope
+          git -C /tmp/gamescope remote add origin https://github.com/ValveSoftware/gamescope.git
+          git -C /tmp/gamescope fetch -q --depth 1 origin "$pin"
+          git -C /tmp/gamescope checkout -q FETCH_HEAD
+          git -C /tmp/gamescope submodule update --init --depth 1 --recursive
+      - name: Apply KEDAVRA
+        run: sh kedavra/gamescope/apply.sh /tmp/gamescope
+      - name: Build
+        run: |
+          cd /tmp/gamescope
+          # --prefix=/usr: display scripts from /usr/share/gamescope/scripts (Deck OLED HDR).
+          meson setup build --prefix=/usr --buildtype=release -Dpipewire=enabled -Denable_openvr_support=false -Denable_tests=false
+          ninja -C build
+      - name: Smoke
+        run: |
+          /tmp/gamescope/build/src/gamescope --version || true
+          nm -C /tmp/gamescope/build/src/gamescope | grep -c 'kfg::'
+      - name: Bundle with its libraries
+        run: |
+          sh kedavra/gamescope/bundle.sh /tmp/gamescope/build gamescope-runtime "kedavra-4.1.0-deep-review-${GITHUB_SHA::7}"
+          cat gamescope-runtime/LIBS
+      - name: Bundled runtime resolves from its install location
+        run: |
+          mkdir -p /var/lib/kedavra
+          cp -a gamescope-runtime /var/lib/kedavra/runtime
+          R=/var/lib/kedavra/runtime
+          readelf -l $R/bin/gamescope | grep 'interpreter: /var/lib/kedavra/runtime/lib/'
+          $R/lib/ld-linux-x86-64.so.2 --list $R/bin/gamescope | tee /tmp/ldd.txt
+          if grep -q 'not found' /tmp/ldd.txt; then exit 1; fi
+          grep -c "$R/lib/" /tmp/ldd.txt
+          $R/bin/gamescope --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gamescope-runtime
+          path: gamescope-runtime
+

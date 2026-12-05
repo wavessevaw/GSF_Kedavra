@@ -4,6 +4,7 @@
 // KEDAVRA frame generation inside Gamescope. See kfg.hpp for the data flow.
 
 #include "kfg_sr_budget.hpp"
+#include "kfg_native_cadence.hpp"
 #include "kfg.hpp"
 
 #include <algorithm>
@@ -184,7 +185,8 @@ namespace kfg
 		uint64_t ulPaints = 0, ulApplied = 0, ulBypass = 0, ulRingMiss = 0, ulUnsupported = 0;
 		uint64_t ulOverBudget = 0, ulSources = 0, ulLastSourceNs = 0;
         std::vector<double> nativeFrameMs;
-        uint32_t nativeApp = 0;
+        KfgNativeCadence nativeCadence;
+        uint64_t observedRefreshNs = 0;
 		bool bSteamUI = false;  // the Steam client is the base plane (its menus, not the game)
 		bool bVRRHeld = false;  // adaptive sync was asked for and is held off for generation
 		uint32_t uAnalysisPixels = 0;  // kfg_analysis_pixels the images were made for
@@ -200,6 +202,7 @@ namespace kfg
         uint32_t srBudgetApp=0;
         bool srQueryUsed[k_uTimingSlots]={};
         uint32_t srQueryApp[k_uTimingSlots]={};
+        uint64_t srBudgetEpoch=0, srQueryEpoch[k_uTimingSlots]={};
 		uint32_t srManagedApp = 0;
 		int srVirtualWidth = 0, srVirtualHeight = 0;
 		uint32_t uPaintAppID = 0;  // app id of the base plane at the last paint (diagnostics)
@@ -698,7 +701,7 @@ namespace kfg
 				s.flPostUsSum += flPostUs;
 				s.ulPostSamples++;
 			}
-			if(s.srQueryUsed[uSlot] && s.srBudgetApp && s.srQueryApp[uSlot]==s.srBudgetApp) {
+			if(s.srQueryUsed[uSlot] && s.srBudgetApp && s.srQueryApp[uSlot]==s.srBudgetApp && s.srQueryEpoch[uSlot]==s.srBudgetEpoch) {
                 // Protect generation first. Use the existing per-composite GPU budget.
                 double cap=std::max(1000.0,double(cv_kfg_budget_us.Get()));
                 s.srBudget.sample(get_time_in_nanos(), flUs > cap || flPostUs > 900.0);
@@ -857,10 +860,14 @@ namespace kfg
 		}
 		if ( !bSmaa )
 			return true;
-		if ( !s.pSmaaEdges )
+		if ( !s.pSmaaEdges || !s.pSmaaWeights )
 		{
 			s.pSmaaEdges = CreateImage( uWidth, uHeight, KFG_FORMAT_RGBA8 );
 			s.pSmaaWeights = CreateImage( uWidth, uHeight, KFG_FORMAT_RGBA8 );
+			if ( !s.pSmaaEdges || !s.pSmaaWeights ) {
+				s.pSmaaEdges = s.pSmaaWeights = nullptr;
+				return false;
+			}
 		}
 		if ( !s.pSmaaArea )
 		{
@@ -1154,7 +1161,7 @@ namespace kfg
 			"\"analysis_width\":%u,\"analysis_height\":%u,\"vrr_held\":%s,\"output_height\":%u,\"focus_status\":\"%s\",\"focus_frames\":%" PRIu64 "}\n",
 			s.srManagedApp, s.srVirtualWidth, s.srVirtualHeight, s.srSelected ? "true" : "false", (s.srSelected && s.srCascadeActive) ? "true" : "false", s.srCascadeFrames, s.srHistoryFrames, (s.srSelected&&get_time_in_nanos()<s.srBudget.untilNs)?"true":"false", s.srCacheBuilds, s.srWidth, s.srHeight, s.srOutputWidth, s.srOutputHeight,
 			ulNow, s.uMultiplier, s.bInit ? kfg_state_name( q.state ) : "off",
-			s.ulGridPeriod, s.uWidth, s.uHeight,
+			s.observedRefreshNs, s.uWidth, s.uHeight,
 			s.ulPaints, s.ulApplied, s.ulBypass, s.ulRingMiss, s.ulUnsupported,
 			s.ulSources, q.n_real, q.n_gen, q.n_repeat, q.n_skip, q.n_resync, q.n_degrade, q.n_catchup,
 			s.flGpuUsLast, s.flGpuUsMax, s.ulGpuSamples ? s.flGpuUsSum / double( s.ulGpuSamples ) : 0.0, s.ulOverBudget,
@@ -1290,6 +1297,7 @@ namespace kfg
                 s.cachedSurface = nullptr;
                 s.pSrInverseOutput = nullptr;
                 s.srBudgetApp = sr.app;
+                ++s.srBudgetEpoch;
                 s.srBudget = {};
             }
 			if (base.tex) {
@@ -1327,7 +1335,12 @@ namespace kfg
 			if ( bSteamUI )
 				ResetHistory( s, "steam ui" );
 		}
-		WriteStatus( s, ulNow );
+		// Count native commits independently of generation history.
+        if (s.nativeCadence.observe(uAppID, ulBaseCommitID, ulNow, bSteamUI, s.nativeFrameMs))
+            ++s.ulSources;
+        s.ulLastSourceNs = s.nativeCadence.lastNs;
+        if (ulRefreshCycleNs) s.observedRefreshNs = ulRefreshCycleNs;
+        WriteStatus( s, ulNow );
 		HudPoll( ulNow );
 		HudPushLayer( pFrameInfo );
 		if ( bSteamUI ) {
@@ -1365,16 +1378,7 @@ namespace kfg
 		}
 		const bool bNewCommit = ulBaseCommitID != 0 && ulBaseCommitID != s.ulLastCommitID;
 		if ( bNewCommit )
-		{
 			s.ulLastCommitID = ulBaseCommitID;
-			s.ulSources++;
-            if (s.nativeApp == uAppID && s.ulLastSourceNs && ulNow > s.ulLastSourceNs && s.nativeFrameMs.size() < 512)
-                s.nativeFrameMs.push_back(double(ulNow-s.ulLastSourceNs)/1e6);
-            else if (s.nativeApp != uAppID) s.nativeFrameMs.clear();
-            if (s.nativeApp != uAppID) s.lastBladeNs = 0;
-            s.nativeApp = uAppID;
-			s.ulLastSourceNs = ulNow;
-		}
 
 		const uint32_t uMult = RequestedMultiplier();
         if(uMult==1&&!s.bInit&&s.uWidth) ReleaseImages(s);
@@ -1734,6 +1738,7 @@ namespace kfg
 			g_device.vk.CmdWriteTimestamp( pCmd->rawBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queryPool, *oQuery * k_uTimingQueries + 2 );
 			s.srQueryUsed[*oQuery]=s.srCascadeActive && !reuse;
             s.srQueryApp[*oQuery]=s.srBudgetApp;
+            s.srQueryEpoch[*oQuery]=s.srBudgetEpoch;
 			s.pendingQueries.push_back( *oQuery );
 		}
 	}
