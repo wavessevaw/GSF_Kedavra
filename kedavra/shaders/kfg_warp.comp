@@ -50,7 +50,7 @@ vec4 sourceFlow(vec2 position, ivec2 grid)
 	return texelFetch(s_samplers[4], clamp(ivec2(floor(position * 0.25)), ivec2(0), grid - 1), 0);
 }
 
-// Screen-fixed strokes can be thinner than the motion block. Require two distinct
+// Screen-static_match strokes can be thinner than the motion block. Require two distinct
 // colours to agree in both real frames. A one-pixel outline may have its only
 // matching neighbour one pixel away; a two-pixel stroke may need the second tap.
 bool stableEdge(ivec2 p, ivec2 size, out vec3 color)
@@ -186,15 +186,15 @@ void main()
 			// Preserve the original horizontal/vertical predicate and tie rule.
 			// A failed static threshold cannot benefit from the moved-position taps.
 			float ezh = line_error(vec2(p), vec2(p), vec2(2.0, 0.0), size);
-			bool fixed = false;
+			bool static_match = false;
 			if (ezh < 0.015)
-				fixed = ezh <= line_error(pa, pb, vec2(2.0, 0.0), size);
-			if (!fixed) {
+				static_match = ezh <= line_error(pa, pb, vec2(2.0, 0.0), size);
+			if (!static_match) {
 				float ezv = line_error(vec2(p), vec2(p), vec2(0.0, 2.0), size);
 				if (ezv < 0.015)
-					fixed = ezv <= line_error(pa, pb, vec2(0.0, 2.0), size);
+					static_match = ezv <= line_error(pa, pb, vec2(0.0, 2.0), size);
 			}
-			if (fixed) {
+			if (static_match) {
 				pa = vec2(p);
 				pb = vec2(p);
 				v = vec2(0.0);
