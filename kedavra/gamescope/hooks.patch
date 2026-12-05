@@ -14,7 +14,7 @@ index c9034b7..4a48f8b 100644
  	// This is the last vblank time
  	uint64_t vblanktime = sec * 1'000'000'000lu + usec * 1'000lu;
  	GetVBlankTimer().MarkVBlank( vblanktime, true );
-+	kfg::OnPageFlip( vblanktime, frame );
++	kfg::OnPageFlip( vblanktime, frame, pCtx, pCtx->ulPendingFlipCount );
  
  	// TODO: get the fbids_queued instance from data if we ever have more than one in flight
  
@@ -26,6 +26,16 @@ index c9034b7..4a48f8b 100644
  			bNeedsFullComposite |= bWasFirstFrame;
  			bNeedsFullComposite |= pFrameInfo->useFSRLayer0;
  			bNeedsFullComposite |= pFrameInfo->useNISLayer0;
+@@ -4387,7 +4390,9 @@
+ 			drm_log.debugf("flip commit %" PRIu64, (uint64_t)g_DRM.pConnector->PresentationFeedback().m_uQueuedPresents);
+ 			gpuvis_trace_printf( "flip commit %" PRIu64, (uint64_t)g_DRM.pConnector->PresentationFeedback().m_uQueuedPresents );
+ 
++			if ( isPageFlip ) kfg::OnDrmCommit( &m_PresentCtxs[uCurrentPresentCtx], m_PresentCtxs[uCurrentPresentCtx].ulPendingFlipCount );
+ 			ret = drmModeAtomicCommit(drm->fd, drm->req, drm->flags, &m_PresentCtxs[uCurrentPresentCtx] );
+ 			if ( ret != 0 )
+ 			{
++				if ( isPageFlip ) kfg::OnDrmCommitFailed( &m_PresentCtxs[uCurrentPresentCtx], m_PresentCtxs[uCurrentPresentCtx].ulPendingFlipCount );
+ 				drm_log.errorf_errno( "flip error" );
 diff --git a/src/meson.build b/src/meson.build
 index 498bca6..cb8d92a 100644
 --- a/src/meson.build

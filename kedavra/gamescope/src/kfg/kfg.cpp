@@ -5,6 +5,7 @@
 
 #include "kfg_sr_budget.hpp"
 #include "kfg_native_cadence.hpp"
+#include "kfg_present_match.hpp"
 #include "kfg.hpp"
 
 #include <algorithm>
@@ -265,7 +266,7 @@ namespace kfg
 	// Presented decisions waiting for their page flip (steamcompmgr -> KMS thread)
 	// and flipped rows waiting to be written (KMS thread -> steamcompmgr).
 	static std::mutex g_TraceMutex;
-	static std::deque<TraceRow_t> g_InFlight;
+	static KfgPresentMatch<TraceRow_t> g_InFlight;
 	static std::vector<TraceRow_t> g_Flipped;
 	// The trace file belongs to its own writer thread (TraceWriterMain): opening, writing,
 	// flushing and closing it never run on the compositor or the KMS thread, so a slow disk
@@ -1808,21 +1809,38 @@ namespace kfg
 			s.ulBypass++;
 			s.pszLastProblem = "composite_bypassed";
 		}
-		std::scoped_lock lock( g_TraceMutex );
-		if ( g_InFlight.size() > 64 )
-			g_InFlight.clear();  // flips stopped arriving (suspend, DPMS)
-		g_InFlight.push_back( TraceRow_t{ s.nPendingVBlank, 0, s.pending, s.cutRepeat, s.unverified, bBypass, s.ulGridPeriod, s.uMultiplier } );
 	}
 
-	void OnPageFlip( uint64_t ulVBlankNs, uint32_t uSequence )
+    // DRM Present waits for its page flip before returning. Publish the exact
+    // decision before the ioctl, never enqueue it after Present returns.
+    void OnDrmCommit(const void *ctx, uint64_t presentID)
+    {
+        State_t &s = g_State;
+        std::scoped_lock lock(g_TraceMutex);
+        g_InFlight.cancelContext(ctx);
+        if (!s.bPending) return;
+        const bool bypass = !s.bApplied && s.pending.state != KFG_STATE_OFF;
+        g_InFlight.put(ctx, presentID, TraceRow_t{s.nPendingVBlank,0,s.pending,
+            s.cutRepeat,s.unverified,bypass,s.ulGridPeriod,s.uMultiplier});
+    }
+
+    void OnDrmCommitFailed(const void *ctx, uint64_t presentID)
+    {
+        std::scoped_lock lock(g_TraceMutex);
+        g_InFlight.take(ctx,presentID);
+    }
+
+	void OnPageFlip( uint64_t ulVBlankNs, uint32_t uSequence, const void *ctx, uint64_t presentID )
 	{
 		(void) uSequence;
-		g_ulFlips.fetch_add( 1, std::memory_order_relaxed );
 		std::scoped_lock lock( g_TraceMutex );
-		if ( g_InFlight.empty() )
-			return;
-		TraceRow_t row = g_InFlight.front();
-		g_InFlight.pop_front();
+        g_ulFlips.fetch_add(1,std::memory_order_relaxed);
+        auto matched = g_InFlight.take(ctx,presentID);
+        if (!matched) {
+            ++flipUnknown;
+            return;
+        }
+		TraceRow_t row = *matched;
 		row.ulFlipNs = ulVBlankNs;
 		static uint64_t previousFlip;
         if (previousFlip && ulVBlankNs > previousFlip && row.ulRefreshNs) {

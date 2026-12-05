@@ -48,7 +48,9 @@ namespace kfg
 	void RecordComposite( CVulkanCmdBuffer *pCmd, FrameInfo_t *pFrameInfo );
 
 	// KMS thread: page flip completed at ulVBlankNs (kernel timestamp).
-	void OnPageFlip( uint64_t ulVBlankNs, uint32_t uSequence );
+	void OnDrmCommit(const void *ctx, uint64_t presentID);
+    void OnDrmCommitFailed(const void *ctx, uint64_t presentID);
+    void OnPageFlip( uint64_t ulVBlankNs, uint32_t uSequence, const void *ctx, uint64_t presentID );
 
 	// rendervulkan.cpp: uploads pass constants (CVulkanCmdBuffer::uploadConstants lives there).
 	void UploadParams( CVulkanCmdBuffer *pCmd, const kfg_params &params );
