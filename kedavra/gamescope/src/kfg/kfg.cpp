@@ -7,6 +7,7 @@
 #include "kfg_native_cadence.hpp"
 #include "kfg_present_match.hpp"
 #include "kfg_analysis_timing.hpp"
+#include "kfg_resource_policy.hpp"
 #include "kfg.hpp"
 
 #include <algorithm>
@@ -302,6 +303,7 @@ namespace kfg
 		uint32_t uOutputHeight = 0;  // of the last composite (a TV can be 2160 with a 1080p game)
 		uint64_t ulLastPollNs = 0;
 		int64_t nMtimeNs = -1;
+        std::string sPath;
 		bool bVisible = false;
 		bool bUpload = false;  // pixels changed, copy them in the next composite
 	};
@@ -318,10 +320,22 @@ namespace kfg
 			return;
 		h.ulLastPollNs = ulNow;
 		const std::string sPath = CvarCopy( g_sHudPath );
+        if (sPath != h.sPath) {
+            h.sPath = sPath;
+            h.nMtimeNs = -1;
+            h.bVisible = h.bUpload = false;
+        }
+        if (sPath.empty()) {
+            h.pTex = nullptr;
+            h.pixels.clear();
+            h.uWidth = h.uHeight = 0;
+            return;
+        }
 		struct stat st;
-		if ( sPath.empty() || stat( sPath.c_str(), &st ) != 0 )
+		if ( stat( sPath.c_str(), &st ) != 0 )
 		{
 			h.bVisible = false;
+            h.nMtimeNs = -1;
 			return;
 		}
 		const int64_t nMtime = int64_t( st.st_mtim.tv_sec ) * 1'000'000'000ll + st.st_mtim.tv_nsec;
@@ -331,6 +345,7 @@ namespace kfg
 		if ( nNow - nMtime > 5'000'000'000ll )
 		{
 			h.bVisible = false;  // the plugin stopped refreshing it
+            h.nMtimeNs = -1;
 			return;
 		}
 		if ( nMtime == h.nMtimeNs )
@@ -346,7 +361,10 @@ namespace kfg
 		{
 			fclose( f );
 			h.nMtimeNs = nMtime;
-			h.bVisible = false;
+			h.bVisible = h.bUpload = false;
+            h.pTex = nullptr;
+            h.pixels.clear();
+            h.uWidth = h.uHeight = 0;
 			return;
 		}
 		bOk = bOk && ulBytes <= k_uHudMaxBytes && hdr[ 2 ] <= 2048 && hdr[ 3 ] <= 2048;
@@ -838,7 +856,11 @@ namespace kfg
 		if ( sSpec == s.sPostSpec )
 			return;
 		const bool bWasAfter = kfg_post_after_generation( &s.post );
+        const bool bWasActive = kfg_post_active(&s.post);
 		s.sPostSpec = sSpec;
+        s.filteredAt = -2;
+        s.cachedSurface = nullptr;
+        s.cachedInput = nullptr;
 		char szErr[ 128 ];
 		if ( kfg_post_parse( sSpec.c_str(), &s.post, szErr, sizeof( szErr ) ) != 0 )
 		{
@@ -850,8 +872,13 @@ namespace kfg
 			s.sPostError.clear();
 			kfg_log.infof( "filters: %s", sSpec.empty() ? "off" : sSpec.c_str() );
 		}
-		if ( bWasAfter != bool( kfg_post_after_generation( &s.post ) ) )
-			ResetHistory( s, "post placement change" ); // Never mix prefiltered and raw ring frames.
+        if (KfgPrefilterHistoryChanged(bWasActive, bWasAfter,
+                kfg_post_active(&s.post), kfg_post_after_generation(&s.post)))
+            ResetHistory(s, "post input configuration changed");
+        // No subsequent plan can reference these targets while SMAA is off.
+        // Submitted command buffers retain their own texture references.
+        if (s.post.aa != KFG_AA_SMAA)
+            s.pSmaaEdges = s.pSmaaWeights = nullptr;
 		s.pszFocusStatus = kfg_post_after_generation( &s.post ) ? "waiting" : "off";
 		if ( !kfg_post_active( &s.post ) )
 		{
@@ -1298,7 +1325,15 @@ namespace kfg
 		s.bPostPending = false;
         s.cutRepeat = s.unverified = false;
         s.bladePending=false;
-        if(!cv_kfg_blade.Get()) s.bladeOutput=nullptr;
+        if(!cv_kfg_blade.Get()) {
+            s.bladeOutput=nullptr;
+            if (s.cachedBlade) {
+                s.filteredAt = -2;
+                s.cachedSurface = nullptr;
+                s.cachedInput = nullptr;
+                s.cachedBlade = false;
+            }
+        }
 		s.bPostApplied = false;
 		PostUpdateConfig( s );
 
@@ -1786,6 +1821,12 @@ namespace kfg
 		// part 2, one vblank later: the finest motion level and the cut statistics.
 		const uint32_t uEnd = s.uAnalysisNext == 0 ? std::min( s.analysisPlan.n, k_uAnalysisSplit ) : s.analysisPlan.n;
 		auto pCmd = g_device.commandBuffer();
+        if (!pCmd) {
+            // No submission occurred. Retain the pending plan for the next
+            // paint (or the existing inline completion on a new source).
+            s.pszLastProblem = "analysis_command_buffer_unavailable";
+            return;
+        }
 		std::optional<uint32_t> oQuery;
 		if ( s.analysisPool != VK_NULL_HANDLE && !s.analysisTimingFailed )
 		{

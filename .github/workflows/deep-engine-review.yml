@@ -15,6 +15,7 @@ jobs:
       - name: Native cadence regression and unchanged pixel algorithms
         run: |
           g++ -std=c++17 -Wall -Wextra -Werror -Ikedavra/gamescope/src/kfg kedavra/sched/test_native_cadence.cpp -o /tmp/cadence && /tmp/cadence
+          g++ -std=c++17 -Wall -Wextra -Werror -Ikedavra/gamescope/src/kfg kedavra/sched/test_resource_policy.cpp -o /tmp/resources && /tmp/resources
           g++ -std=c++17 -Wall -Wextra -Werror -Ikedavra/gamescope/src/kfg kedavra/sched/test_analysis_timing.cpp -o /tmp/analysis && /tmp/analysis
           g++ -std=c++17 -Wall -Wextra -Werror -Ikedavra/gamescope/src/kfg kedavra/sched/test_present_match.cpp -o /tmp/present && /tmp/present
           g++ -std=c++17 -Wall -Wextra -Werror -Ikedavra/gamescope/src/kfg kedavra/sched/test_sr_budget.cpp -o /tmp/budget && /tmp/budget

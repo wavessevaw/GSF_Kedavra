@@ -18,3 +18,10 @@ Pinned Gamescope DRMBackend.cpp lines 4381–4468 wait for the page flip inside 
 - Unexpected VkResult disables the affected measurement path without destroying a potentially in-flight pool or reusing its slots. No new GPU waits. Composite timing failure uses existing SR unsupported fallback.
 - Take the flip counters under one lock for the status file. Do not calculate missed periods across unknown presentations or refresh changes.
 - Regression covers missing, interrupted, duplicate and single-submission analysis timing. Actual GPU timings still require hardware.
+
+## Resource lifetime and configuration transitions
+- Verified pinned upstream CVulkanCmdBuffer::bindTexture/bindTarget hold references and resetCmdBuffers retires by completed timeline sequence. No manual destruction or new GPU waits added.
+- Reset source history whenever a changed specification uses pre-generation filters on either side. Focus-only changes do not reset motion history. Invalidate spatial result cache on post changes or Blade disable.
+- Release unused SMAA targets when its mode is disabled; release HUD texture on explicit HUD-off and distinguish changed file path or a missing file from unchanged mtime.
+- Guard command-buffer allocation failure in SubmitAnalysis, keeping the pending analysis for existing retry/inline completion.
+- Test all filter placement transition classes. Full device lifetime and driver stress still require hardware; no performance gain claimed.
