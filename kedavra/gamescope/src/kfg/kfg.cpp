@@ -239,6 +239,8 @@ namespace kfg
 		bool bPostPending = false, bPostApplied = false;
         bool cutRepeat = false, unverified = false;
         bool bladePending = false;
+        bool bladeRequested = false;
+        const char *bladePathReason="off";
         int64_t filteredAt = -2;
         uint64_t filteredReuse = 0;
         gamescope::Rc<CVulkanTexture> cachedSurface;
@@ -1039,7 +1041,7 @@ namespace kfg
         const uint32_t w=layer.tex->width(), h=layer.tex->height();
         if (!s.bladeOutput || s.bladeOutput->width()!=w || s.bladeOutput->height()!=h)
             s.bladeOutput=CreateImage(w,h,KFG_FORMAT_RGBA8);
-        if (!s.bladeOutput) return;
+        if (!s.bladeOutput) { s.bladePathReason="allocation_failed"; return; }
         kfg_params p={};
         p.dst_size[0]=p.src_size[0]=w;
         p.dst_size[1]=p.src_size[1]=h;
@@ -1053,6 +1055,7 @@ namespace kfg
         cmd->dispatch(kfg_div_up(w,8),kfg_div_up(h,8));
         layer.tex=s.bladeOutput.get();
         ++s.bladeFrames;
+        s.bladePathReason="active";
         s.lastBladeNs = get_time_in_nanos();
         s.lastBladeApp = s.uPaintAppID;
     }
@@ -1263,7 +1266,7 @@ namespace kfg
         fprintf(f, ",\"sr_active\":%s,\"focus_active\":%s",
             srLive ? "true" : "false",
             kfg_post_after_generation(&s.post) && s.lastFocusApp == s.uPaintAppID && s.lastFocusNs && ulNow - s.lastFocusNs < 250000000 ? "true" : "false");
-        fprintf(f, ",\"blade_active\":%s", cv_kfg_blade.Get() && s.lastBladeApp == s.uPaintAppID && s.lastBladeNs && ulNow - s.lastBladeNs < 250000000 ? "true" : "false");
+        fprintf(f, ",\"blade_active\":%s,\"blade_path_reason\":\"%s\",\"blade_applied\":%s", cv_kfg_blade.Get() && s.bladeRequested && s.bladePending && s.lastBladeApp == s.uPaintAppID && s.lastBladeNs && ulNow - s.lastBladeNs < 250000000 ? "true" : "false", s.bladePathReason, s.bladeRequested?"true":"false");
         fprintf(f, ",\"sr_single_capable\":true,\"sr_model_active\":\"%s\",\"sr_path_reason\":\"%s\",\"sr_reconstruction_frames\":%" PRIu64 ",\"sr_gpu_over_budget\":%s",
             srLive?"sep6":"none",s.srPathReason,s.srReconstructionFrames,s.srGpuOverBudget?"true":"false");
         fprintf(f, ",\"gpu_sr_us_last\":%.3f,\"gpu_focus_chain_us_last\":%.3f,\"gpu_blade_us_last\":%.3f",
@@ -1333,7 +1336,7 @@ namespace kfg
         const auto sr=SuperResolutionRequest();
         // Force one repaint on a model/lease transition, including FG OFF.
 		return RequestedMultiplier() > 1 || ( g_State.bInit && g_State.sched.state != KFG_STATE_OFF ) ||
-            sr.app != g_State.srModelApp;
+            sr.app != g_State.srModelApp || cv_kfg_blade.Get() != g_State.bladeRequested;
 	}
 
 	bool WantsComposite()
@@ -1352,7 +1355,20 @@ namespace kfg
 		s.bPostPending = false;
         s.cutRepeat = s.unverified = false;
         s.bladePending=false;
-        if(!cv_kfg_blade.Get()) {
+        const bool blade=cv_kfg_blade.Get();
+        if (blade != s.bladeRequested) {
+            // A standalone Blade toggle must schedule a new composite even
+            // when FG and SR are off and the source is held.
+            s.bladeRequested=blade;
+            s.lastBladeNs=0;
+            s.bladeUs=-1;
+            s.filteredAt=-2;
+            s.cachedSurface=nullptr;
+            s.cachedInput=nullptr;
+            ++s.srModelEpoch;
+        }
+        s.bladePathReason=blade?"waiting_surface":"off";
+        if(!blade) {
             s.bladeOutput=nullptr;
             if (s.cachedBlade) {
                 s.filteredAt = -2;
@@ -1444,15 +1460,26 @@ namespace kfg
 		HudPoll( ulNow );
 		HudPushLayer( pFrameInfo );
 		if ( bSteamUI ) {
+            if(blade) s.bladePathReason="steam_ui";
 			if ( kfg_post_after_generation( &s.post ) ) s.pszFocusStatus = "steam_ui";
 			return;
 		}
-        if (cv_kfg_blade.Get() && uAppID && pFrameInfo->layers.count() &&
-            !pFrameInfo->blurLayer0 && !pFrameInfo->bFadingOut) {
-            const auto &base=pFrameInfo->layers.get(0);
-            s.bladePending=SupportedSource(base) && SourceTransfer(base)==KFG_TRANSFER_SDR &&
-                base.opacity>=.999f && ((base.tex->width()==1024 && base.tex->height()==640) ||
-                                        (base.tex->width()==1280 && base.tex->height()==800));
+        if (blade) {
+            if (!uAppID || !pFrameInfo->layers.count()) s.bladePathReason="waiting_surface";
+            else if (pFrameInfo->blurLayer0 || pFrameInfo->bFadingOut) s.bladePathReason="transition";
+            else {
+                const auto &base=pFrameInfo->layers.get(0);
+                if (!base.tex || !SupportedSource(base)) s.bladePathReason="unsupported_source";
+                else if (SourceTransfer(base)!=KFG_TRANSFER_SDR) s.bladePathReason="hdr";
+                else if (base.opacity<.999f) s.bladePathReason="transition";
+                else if (!((base.tex->width()==1024 && base.tex->height()==640) ||
+                           (base.tex->width()==1280 && base.tex->height()==800)))
+                    s.bladePathReason="unsupported_geometry";
+                else {
+                    s.bladePending=true;
+                    s.bladePathReason="waiting_dispatch";
+                }
+            }
         }
 		// Filters apply to the game's frames whether generation is on or not.
 		if ( kfg_post_active( &s.post ) )
@@ -1809,7 +1836,7 @@ namespace kfg
             spatialStamp(2); spatialStamp(3); spatialStamp(4);
             const uint64_t now = get_time_in_nanos();
             s.lastSrNs = now;
-            if (bBlade) s.lastBladeNs = now;
+            if (bBlade) { s.lastBladeNs = now; s.bladePathReason="active"; }
             if (focusAfterSR) {
                 s.lastFocusNs = now;
                 s.pszFocusStatus = "processing";
