@@ -373,7 +373,6 @@ namespace kfg
 		pCmd->copyBufferToImage( g_device.uploadBuffer(), uOffset, 0, h.pTex.get() );
 	}
 
-	static constexpr uint32_t k_uAnalysisSplit = KFG_LEVELS + 3;  // reduce x4, motion level 4, global, motion level 3
 
 	static ShaderType ShaderFor( kfg_shader eShader )
 	{
