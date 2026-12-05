@@ -1,0 +1,223 @@
+--- a/kedavra/Makefile
++++ b/kedavra/Makefile
+@@ -12,7 +12,7 @@
+ GLSLANG ?= glslangValidator
+ PYTHON ?= python3
+ 
+-SHADERS = kfg_copy kfg_reduce kfg_me kfg_stats kfg_select kfg_warp kfg_post kfg_smaa_edge kfg_smaa_weight kfg_smaa_blend kfg_sr_inverse kfg_sr_merge
++SHADERS = kfg_copy kfg_reduce kfg_me kfg_stats kfg_select kfg_warp kfg_post kfg_smaa_edge kfg_smaa_weight kfg_smaa_blend kfg_sr_inverse kfg_sr_merge kfg_sr_pg2
+ SPV = $(SHADERS:%=$(BUILD)/%.spv)
+ 
+ all: $(BUILD)/kfg_sim $(BUILD)/test_sched $(BUILD)/test_auto $(BUILD)/kfg_vktest $(BUILD)/kfg_posttest $(SPV)
+--- a/kedavra/engine/kfg_plan.h
++++ b/kedavra/engine/kfg_plan.h
+@@ -55,13 +55,14 @@
+ 	KFG_SHADER_SMAA_BLEND,
+ 	KFG_SHADER_SR_INVERSE,
+ 	KFG_SHADER_SR_MERGE,
++	KFG_SHADER_SR_PG2,
+ 	KFG_SHADER_COUNT
+ };
+ 
+ static const char *const kfg_shader_names[KFG_SHADER_COUNT] = {
+ 	"kfg_reduce", "kfg_me", "kfg_stats", "kfg_select", "kfg_warp",
+ 	"kfg_post", "kfg_smaa_edge", "kfg_smaa_weight", "kfg_smaa_blend",
+-	"kfg_sr_inverse", "kfg_sr_merge",
++	"kfg_sr_inverse", "kfg_sr_merge", "kfg_sr_pg2",
+ };
+ 
+ // Image roles. Ring-indexed roles carry the ring index in kfg_image_ref.ring.
+--- a/kedavra/engine/kfg_posttest.c
++++ b/kedavra/engine/kfg_posttest.c
+@@ -1071,6 +1071,99 @@
+     kfg_vk_image_destroy(vk,&e.src[0]);kfg_vk_image_destroy(vk,&e.out);
+ }
+ 
++
++static void test_pg2_stage01_parity(kfg_vk *vk) {
++    // Pixel-by-pixel A/B parity between RC.3 (kfg_sr_merge level 9) and RC.4 Stage 01 (kfg_sr_pg2).
++    // Covers: borders, alpha < 0.999, 1px text, diagonals, HF texture, non-multiple-of-40, strengths 0..3.
++    const struct { uint32_t sw, sh, dw, dh; const char *label; } dims[] = {
++        { 1024, 640, 1280, 800, "1024x640->1280x800" },
++        {   80,  48,  100,  60, "80x48->100x60" },
++    };
++    for (size_t di = 0; di < sizeof(dims)/sizeof(dims[0]); di++) {
++        const uint32_t sw = dims[di].sw, sh = dims[di].sh, dw = dims[di].dw, dh = dims[di].dh;
++        sr4_test_env e = {0};
++        uint8_t *raw = malloc((size_t)sw * sh * 4);
++        uint8_t *ref = malloc((size_t)dw * dh * 4);
++        uint8_t *opt = malloc((size_t)dw * dh * 4);
++        VkFormat fmt = kfg_vk_format(KFG_FORMAT_RGBA8);
++        if (!raw || !ref || !opt || kfg_vk_image_create(vk, &e.src[0], fmt, sw, sh) ||
++            kfg_vk_image_create(vk, &e.out, fmt, dw, dh)) {
++            CHECK(0, "PG2 stage01 allocation");
++            goto next_dim;
++        }
++        for (uint32_t y = 0; y < sh; y++)
++        for (uint32_t x = 0; x < sw; x++) {
++            size_t idx = 4 * ((size_t)y * sw + x);
++            uint8_t r, g, b, a = 255;
++            if (x < 4 || y < 4 || x >= sw - 4 || y >= sh - 4) {
++                r = ((x + y) & 1) ? 242 : 12; g = (x & 1) ? 204 : 51; b = (y & 1) ? 178 : 25;
++            } else if (x < sw / 4 && y < sh / 2) {
++                int stroke = ((x % 6 == 1) && (y % 8 >= 1 && y % 8 <= 6)) || ((y % 8 == 1) && (x % 6 <= 4));
++                r = stroke ? 245 : 20; g = stroke ? 240 : 25; b = stroke ? 230 : 35;
++            } else if (x < sw / 2 && y < sh / 2) {
++                int diag = ((x + y) % 11 == 0) || ((x + 2 * y) % 13 == 0);
++                r = diag ? 230 : (uint8_t)(40 + (x & 63));
++                g = diag ? 210 : (uint8_t)(50 + (y & 63));
++                b = diag ? 190 : 80;
++            } else if (y < sh / 2) {
++                int hf = ((x ^ y) & 1) ? 64 : -64;
++                r = (uint8_t)(128 + hf); g = (uint8_t)(128 - hf);
++                b = (uint8_t)(128 + (int)lroundf(70.0f * sinf(0.9f * (float)x + 1.1f * (float)y)));
++            } else {
++                r = (uint8_t)((x * 255) / (sw - 1));
++                g = (uint8_t)((y * 255) / (sh - 1));
++                b = (uint8_t)(128 + (int)lroundf(90.0f * sinf(0.17f * (float)x + 0.23f * (float)y)));
++                if (x >= sw / 3 && x < 2 * sw / 3 && y >= 5 * sh / 8 && y < 7 * sh / 8)
++                    a = ((x + y) & 1) ? 128 : 0;
++            }
++            raw[idx] = r; raw[idx + 1] = g; raw[idx + 2] = b; raw[idx + 3] = a;
++        }
++        if (kfg_vk_upload_rgba8(vk, &e.src[0], raw)) { CHECK(0, "PG2 stage01 upload"); goto next_dim; }
++        for (int strength = 0; strength <= 3; strength++) {
++            kfg_plan p_ref = {0}, p_opt = {0};
++            kfg_pass *a = kfg_plan_add(&p_ref, KFG_SHADER_SR_MERGE, kfg_ref(KFG_ROLE_OUTPUT, 0, 0), "PG2 ref");
++            a->nslots = 1; a->slots[0] = kfg_ref(KFG_ROLE_COLOR, 0, 0);
++            a->params.dst_size[0] = (int32_t)dw; a->params.dst_size[1] = (int32_t)dh;
++            a->params.src_size[0] = (int32_t)sw; a->params.src_size[1] = (int32_t)sh;
++            a->params.level = 9; a->params.flags = 3 | (strength << 8);
++            a->groups[0] = kfg_div_up(dw, 20); a->groups[1] = kfg_div_up(dh, 20);
++
++            kfg_pass *b = kfg_plan_add(&p_opt, KFG_SHADER_SR_PG2, kfg_ref(KFG_ROLE_OUTPUT, 0, 0), "PG2 stage01");
++            b->nslots = 1; b->slots[0] = kfg_ref(KFG_ROLE_COLOR, 0, 0);
++            b->params.dst_size[0] = (int32_t)dw; b->params.dst_size[1] = (int32_t)dh;
++            b->params.src_size[0] = (int32_t)sw; b->params.src_size[1] = (int32_t)sh;
++            b->params.level = 9; b->params.flags = 3 | (strength << 8);
++            b->groups[0] = kfg_div_up(dw, 40); b->groups[1] = kfg_div_up(dh, 20);
++
++            double t_ref = 0.0, t_opt = 0.0;
++            kfg_vk_begin(vk);
++            if (kfg_vk_record(vk, &p_ref, sr4_resolve, &e) || kfg_vk_submit_wait(vk) ||
++                kfg_vk_download_rgba8(vk, &e.out, ref)) { CHECK(0, "PG2 stage01 ref"); goto next_dim; }
++            kfg_vk_pass_times(vk, &t_ref, 1);
++
++            kfg_vk_begin(vk);
++            if (kfg_vk_record(vk, &p_opt, sr4_resolve, &e) || kfg_vk_submit_wait(vk) ||
++                kfg_vk_download_rgba8(vk, &e.out, opt)) { CHECK(0, "PG2 stage01 opt"); goto next_dim; }
++            kfg_vk_pass_times(vk, &t_opt, 1);
++
++            int max_diff = 0;
++            size_t diff_px = 0;
++            for (size_t i = 0; i < (size_t)dw * dh * 4; i++) {
++                int d = abs((int)ref[i] - (int)opt[i]);
++                if (d > 0) diff_px++;
++                if (d > max_diff) max_diff = d;
++            }
++            printf("  PG2 stage01 [%s detail=%d] max_diff=%d diff_ch=%zu ref=%.1fus opt=%.1fus\n",
++                   dims[di].label, strength, max_diff, diff_px, t_ref / 1000.0, t_opt / 1000.0);
++            CHECK(max_diff == 0, "PG2 stage01 bit-exact parity (%s detail=%d)", dims[di].label, strength);
++        }
++next_dim:
++        free(raw); free(ref); free(opt);
++        kfg_vk_image_destroy(vk, &e.src[0]);
++        kfg_vk_image_destroy(vk, &e.out);
++    }
++}
++
+ #include "kfg_post_batch.h"
+ 
+ int main(int argc, char **argv)
+@@ -1113,6 +1206,7 @@
+     test_sr_cascade(&vk);
+     test_pg2(&vk);
+     test_pg21(&vk);
++    test_pg2_stage01_parity(&vk);
+ 	printf("colour looks against the CPU reference\n");
+ 	const struct { const char *name; ref_fn fn; float tol; } PW[] = {
+ 		{ "levels_plus", r_levels, 1.0f }, { "curves", r_curves, 1.0f }, { "vibrance", r_vibrance, 1.0f },
+--- a/kedavra/gamescope/apply.sh
++++ b/kedavra/gamescope/apply.sh
+@@ -43,7 +43,7 @@
+ cp "$K/engine/smaa/AreaTex.h" "$K/engine/smaa/SearchTex.h" "$G/src/kfg/smaa/"
+ cp "$K/shaders/kfg_common.glsl" "$K/shaders/kfg_smaa.glsl" "$G/src/shaders/"
+ cp "$K/shaders/smaa/SMAA.hlsl" "$G/src/shaders/smaa/"
+-for s in copy reduce me stats select warp post smaa_edge smaa_weight smaa_blend sr_inverse sr_merge; do
++for s in copy reduce me stats select warp post smaa_edge smaa_weight smaa_blend sr_inverse sr_merge sr_pg2; do
+ 	cp "$K/shaders/kfg_$s.comp" "$G/src/shaders/cs_kfg_$s.comp"
+ done
+ echo "KEDAVRA sources copied into $G"
+--- a/kedavra/gamescope/hooks.patch
++++ b/kedavra/gamescope/hooks.patch
+@@ -53,6 +53,7 @@
+ +  'shaders/cs_kfg_post.comp',
+ +  'shaders/cs_kfg_sr_inverse.comp',
+ +  'shaders/cs_kfg_sr_merge.comp',
+++  'shaders/cs_kfg_sr_pg2.comp',
+ +  'shaders/cs_kfg_smaa_edge.comp',
+ +  'shaders/cs_kfg_smaa_weight.comp',
+ +  'shaders/cs_kfg_smaa_blend.comp',
+@@ -84,6 +85,7 @@
+ +#include "cs_kfg_post.h"
+ +#include "cs_kfg_sr_inverse.h"
+ +#include "cs_kfg_sr_merge.h"
+++#include "cs_kfg_sr_pg2.h"
+ +#include "cs_kfg_smaa_edge.h"
+ +#include "cs_kfg_smaa_weight.h"
+ +#include "cs_kfg_smaa_blend.h"
+@@ -105,6 +107,7 @@
+ +	SHADER(KFG_POST, cs_kfg_post);
+ +	SHADER(KFG_SR_INVERSE, cs_kfg_sr_inverse);
+ +	SHADER(KFG_SR_MERGE, cs_kfg_sr_merge);
+++	SHADER(KFG_SR_PG2, cs_kfg_sr_pg2);
+ +	SHADER(KFG_SMAA_EDGE, cs_kfg_smaa_edge);
+ +	SHADER(KFG_SMAA_WEIGHT, cs_kfg_smaa_weight);
+ +	SHADER(KFG_SMAA_BLEND, cs_kfg_smaa_blend);
+@@ -124,6 +127,7 @@
+ +	SHADER(KFG_POST, 1, 1, 1);
+ +	SHADER(KFG_SR_INVERSE, 1, 1, 1);
+ +	SHADER(KFG_SR_MERGE, 1, 1, 1);
+++	SHADER(KFG_SR_PG2, 1, 1, 1);
+ +	SHADER(KFG_SMAA_EDGE, 1, 1, 1);
+ +	SHADER(KFG_SMAA_WEIGHT, 1, 1, 1);
+ +	SHADER(KFG_SMAA_BLEND, 1, 1, 1);
+@@ -177,6 +181,7 @@
+ +	SHADER_TYPE_KFG_POST,
+ +	SHADER_TYPE_KFG_SR_INVERSE,
+ +	SHADER_TYPE_KFG_SR_MERGE,
+++	SHADER_TYPE_KFG_SR_PG2,
+ +	SHADER_TYPE_KFG_SMAA_EDGE,
+ +	SHADER_TYPE_KFG_SMAA_WEIGHT,
+ +	SHADER_TYPE_KFG_SMAA_BLEND,
+--- a/kedavra/gamescope/src/kfg/kfg.cpp
++++ b/kedavra/gamescope/src/kfg/kfg.cpp
+@@ -467,6 +467,7 @@
+ 			case KFG_SHADER_POST:        return SHADER_TYPE_KFG_POST;
+             case KFG_SHADER_SR_INVERSE: return SHADER_TYPE_KFG_SR_INVERSE;
+             case KFG_SHADER_SR_MERGE: return SHADER_TYPE_KFG_SR_MERGE;
++            case KFG_SHADER_SR_PG2: return SHADER_TYPE_KFG_SR_PG2;
+ 			case KFG_SHADER_SMAA_EDGE:   return SHADER_TYPE_KFG_SMAA_EDGE;
+ 			case KFG_SHADER_SMAA_WEIGHT: return SHADER_TYPE_KFG_SMAA_WEIGHT;
+ 			case KFG_SHADER_SMAA_BLEND:  return SHADER_TYPE_KFG_SMAA_BLEND;
+@@ -1066,13 +1067,16 @@
+         kfg_params p={};
+         p.dst_size[0]=1280;p.dst_size[1]=800;
+         p.src_size[0]=1024;p.src_size[1]=640;
+-        p.level=cv_kfg_sr_pg2.Get()?9:8;p.flags=3;
+-        if(p.level==9)p.flags|=std::clamp(cv_kfg_sr_pg2_detail.Get(),0,3)<<8;
+-        pCmd->bindPipeline(g_device.pipeline(SHADER_TYPE_KFG_SR_MERGE));
++        const bool usePg2 = cv_kfg_sr_pg2.Get();
++        p.level=usePg2?9:8;p.flags=3;
++        if(usePg2)p.flags|=std::clamp(cv_kfg_sr_pg2_detail.Get(),0,3)<<8;
++        pCmd->bindPipeline(g_device.pipeline(usePg2?SHADER_TYPE_KFG_SR_PG2:SHADER_TYPE_KFG_SR_MERGE));
+         SrBind(pCmd,0,layer.tex,true);
+         for(uint32_t k=1;k<KFG_MAX_SLOTS;k++) pCmd->bindTexture(k,nullptr);
+         pCmd->bindTarget(s.pSrInverseOutput.get());
+-        UploadParams(pCmd,p);pCmd->dispatch(64,40);
++        UploadParams(pCmd,p);
++        // kfg_sr_pg2 uses 40x20 HR tiles (32x40 for 1280x800); SR.8.1 keeps 20x20 tiles (64x40).
++        pCmd->dispatch(usePg2?kfg_div_up(1280,40):64,40);
+         layer.tex=s.pSrInverseOutput.get();
+         layer.scale={1.0f,1.0f};layer.filter=GamescopeUpscaleFilter::LINEAR;
+         s.srCascadeActive=true;s.srCascadeFrames++;
