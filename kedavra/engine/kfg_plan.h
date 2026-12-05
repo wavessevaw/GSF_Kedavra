@@ -40,7 +40,7 @@ extern "C" {
 #define KFG_LEVELS 4      // luma levels 1..4
 #define KFG_STATS_WIDTH 5
 #define KFG_RING 4        // frames / pairs kept so delayed outputs can still use their pair
-#define KFG_MAX_SLOTS 12 // four-frame SR uses 12 of the shared 16 sampler slots
+#define KFG_MAX_SLOTS 12 // preserve the shared push-constant ABI
 #define KFG_MAX_PASSES 16
 
 enum kfg_shader {
@@ -49,20 +49,11 @@ enum kfg_shader {
 	KFG_SHADER_STATS,
 	KFG_SHADER_SELECT,
 	KFG_SHADER_WARP,
-	KFG_SHADER_POST,        // post-generation filters (kfg_post.h)
-	KFG_SHADER_SMAA_EDGE,
-	KFG_SHADER_SMAA_WEIGHT,
-	KFG_SHADER_SMAA_BLEND,
-	KFG_SHADER_SR_INVERSE,
-	KFG_SHADER_SR_MERGE,
-	KFG_SHADER_SEP6,
 	KFG_SHADER_COUNT
 };
 
 static const char *const kfg_shader_names[KFG_SHADER_COUNT] = {
 	"kfg_reduce", "kfg_me", "kfg_stats", "kfg_select", "kfg_warp",
-	"kfg_post", "kfg_smaa_edge", "kfg_smaa_weight", "kfg_smaa_blend",
-	"kfg_sr_inverse", "kfg_sr_merge", "kfg_sep6",
 };
 
 // Image roles. Ring-indexed roles carry the ring index in kfg_image_ref.ring.
@@ -75,13 +66,6 @@ enum kfg_role {
 	KFG_ROLE_SELECT,    // selection field scratch (select and repair ping-pong)
 	KFG_ROLE_PAIR_SELECT, // a pair's selection field at mid-phase (ring-indexed like FLOW)
 	KFG_ROLE_OUTPUT,    // generated output (host-owned)
-	// Post-generation filters (kfg_post.h), all host-owned.
-	KFG_ROLE_POST_IN,       // the frame this vblank shows, real or generated
-	KFG_ROLE_POST,          // filter ping-pong images, ring 0 or 1, RGBA8 at frame size
-	KFG_ROLE_SMAA_EDGES,    // RGBA8 at frame size
-	KFG_ROLE_SMAA_WEIGHTS,  // RGBA8 at frame size
-	KFG_ROLE_SMAA_AREA,     // constant lookup texture, RGBA8 160x560 (kfg_smaa_tex.h)
-	KFG_ROLE_SMAA_SEARCH,   // constant lookup texture, R8 64x16, sampled nearest
 };
 
 // Transfer function of the source colour. The ring and the outputs keep the source's encoded
@@ -483,12 +467,7 @@ static inline enum kfg_format kfg_role_format(enum kfg_role r)
 	switch (r) {
 	case KFG_ROLE_LUMA: return KFG_FORMAT_R8;
 	case KFG_ROLE_OUTPUT:
-	case KFG_ROLE_POST:
-	case KFG_ROLE_SMAA_EDGES:
-	case KFG_ROLE_SMAA_WEIGHTS:
-	case KFG_ROLE_SMAA_AREA:
 		return KFG_FORMAT_RGBA8;
-	case KFG_ROLE_SMAA_SEARCH: return KFG_FORMAT_R8;
 	default: return KFG_FORMAT_RGBA16F;
 	}
 }

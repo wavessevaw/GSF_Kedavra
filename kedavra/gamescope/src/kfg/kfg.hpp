@@ -12,9 +12,7 @@
 //     real or generated frame that vblank shows;
 //   * the page-flip handler stamps every decision with its KMS flip time, which is
 //     the trace kedavra/tools/kfg_pacing.py analyses.
-//   * filters (kfg_post) run on the frame each vblank shows, after generation, so real and
-//     generated frames look the same and the motion analysis never sees them.
-// Control: gamescopectl kfg_multiplier 0|1|2|3, kfg_base_fps, kfg_post <filters>,
+// Control: gamescopectl kfg_multiplier 0|1|2|3, kfg_base_fps,
 // kfg_policy <revision>, kfg_trace <csv path>, kfg_status <json path>.
 #pragma once
 
@@ -30,16 +28,14 @@ namespace kfg
 	// Frame limit the game gets while generation is on: refresh / multiplier, so the source
 	// lands on a fixed vblank cadence without a manual FPS limit. 0 = no KEDAVRA limit.
 	int SourceCapFPS( int nRefreshHz );
-	struct SrRequest { uint32_t app, height, launch; uint64_t until; };
-	SrRequest SuperResolutionRequest();
+
 	bool WantsEveryVBlank();
-	// DRM backend: true while every frame must go through the composite (generation, or
-	// filters on the game's frames), so it is never scanned out directly.
+	// DRM backend: true while every frame must go through the composite (generation or HUD upload), so it is never scanned out directly.
 	bool WantsComposite();
 
 	// steamcompmgr paint_all, before the connector presents frameInfo. Feeds the
 	// scheduler with the base plane commit and the vblank this paint targets.
-	void OnPaint( FrameInfo_t *pFrameInfo, uint64_t ulBaseCommitID, uint32_t uAppID, uint64_t ulTargetVBlankNs, uint64_t ulRefreshCycleNs, uint32_t outputWidth, uint32_t outputHeight, uint32_t managedApp, int virtualWidth, int virtualHeight );
+	void OnPaint( FrameInfo_t *pFrameInfo, uint64_t ulBaseCommitID, uint32_t uAppID, uint64_t ulTargetVBlankNs, uint64_t ulRefreshCycleNs );
 	// steamcompmgr paint_all, after the present: whether it reached the backend.
 	void OnPresented( bool bPresented );
 
