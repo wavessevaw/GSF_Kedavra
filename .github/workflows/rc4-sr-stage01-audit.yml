@@ -1,0 +1,71 @@
+name: RC4 SR Stage 01 independent parity audit
+on:
+  push:
+    branches: [research/rc4-sr-stage01-audit]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  parity:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        stage: [1, 2, 3, 4]
+    env:
+      STAGE: ${{ matrix.stage }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Vulkan tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y glslang-tools spirv-tools libvulkan-dev mesa-vulkan-drivers vulkan-tools
+      - name: Verify originals and patch
+        run: |
+          set -euxo pipefail
+          echo '18b852ce99f8534c387e8240f4fa68d896b5adc548885d678466f96d19557180  review/stage01/kfg_sr_pg2.comp' | sha256sum -c
+          echo '71db9c34d18939cd40930710bd8e452c8325c32b9104d4a04ce7804e227c8ae1  review/stage01/integration.patch' | sha256sum -c
+          git apply --check review/stage01/integration.patch
+          git apply review/stage01/integration.patch
+          cp review/stage01/kfg_sr_pg2.comp kedavra/shaders/
+          # Correct the Stage 1 dispatch and poison the output before each trial
+          # so an incomplete dispatch cannot pass by retaining reference pixels.
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("kedavra/engine/kfg_posttest.c")
+          s=p.read_text()
+          s=s.replace("b->groups[0] = kfg_div_up(dw, 40);", "b->groups[0] = kfg_div_up(dw, "+("20" if __import__("os").environ["STAGE"]=="1" else "40")+");")
+          s=s.replace("kfg_vk_begin(vk);\n            if (kfg_vk_record(vk, &p_opt", "memset(opt, 0xA5, (size_t)dw*dh*4);\n            if (kfg_vk_upload_rgba8(vk, &e.out, opt)) { CHECK(0, \"poison upload\"); goto next_dim; }\n            kfg_vk_begin(vk);\n            if (kfg_vk_record(vk, &p_opt")
+          # The test is RGBA8 output; input also exercise the packed 10-bit format.
+          s=s.replace("const uint32_t sw = dims[di].sw", "const uint32_t sw = dims[di].sw")
+          s=s.replace("for (size_t di = 0; di < sizeof(dims)/sizeof(dims[0]); di++) {", "for (int ten=0; ten<2; ++ten) for (size_t di = 0; di < sizeof(dims)/sizeof(dims[0]); di++) {")
+          s=s.replace("kfg_vk_image_create(vk, &e.src[0], fmt, sw, sh)", "kfg_vk_image_create(vk, &e.src[0], ten?VK_FORMAT_A2B10G10R10_UNORM_PACK32:fmt, sw, sh)")
+          s=s.replace("if (kfg_vk_upload_rgba8(vk, &e.src[0], raw)) { CHECK(0, \"PG2 stage01 upload\");", "if (ten) for (size_t j=0;j<(size_t)sw*sh;++j) { uint32_t r=raw[4*j],g=raw[4*j+1],b=raw[4*j+2],a=raw[4*j+3]; uint32_t packed=((r*4+(j%4)) & 1023u)|(((g*4+((j>>2)%4)) & 1023u)<<10)|(((b*4+((j>>4)%4)) & 1023u)<<20)|(((a*3+127)/255)<<30); memcpy(raw+4*j,&packed,4); }\n        if (kfg_vk_upload_rgba8(vk, &e.src[0], raw)) { CHECK(0, \"PG2 stage01 upload\");")
+          s=s.replace("PG2 stage01 [%s detail=%d]", "PG2 stage01 [%d-bit %s detail=%d]").replace("dims[di].label, strength, max_diff, diff_px", "ten?10:8, dims[di].label, strength, max_diff, diff_px")
+          # Run just the independent parity suite, keeping the rest of the harness available.
+          s=s.replace('printf("device: %s (%s)\\n", vk.device_name, vk.driver_info);', 'printf("device: %s (%s)\\n", vk.device_name, vk.driver_info);\n    if (getenv("KFG_STAGE01_ONLY")) { test_pg2_stage01_parity(&vk); kfg_vk_destroy(&vk); return g_fail != 0; }')
+          p.write_text(s)
+          PY
+      - name: Compile and validate all shaders
+        working-directory: kedavra
+        run: |
+          set -euxo pipefail
+          make -j2 all
+          glslangValidator -V --target-env vulkan1.1 -DKFG_SR_PG2_STAGE=$STAGE -Ishaders -o build/kfg_sr_pg2.spv shaders/kfg_sr_pg2.comp
+          spirv-val --target-env vulkan1.1 --scalar-block-layout build/kfg_sr_pg2.spv
+          spirv-dis build/kfg_sr_pg2.spv > build/stage01.spvasm
+      - name: Vulkan A/B parity
+        working-directory: kedavra
+        run: |
+          set -euxo pipefail
+          export VK_ICD_FILENAMES=$(find /usr/share/vulkan/icd.d -name '*lvp*.json' -print -quit)
+          vulkaninfo --summary
+          vulkaninfo 2>/dev/null | grep -E 'subgroupSize|supportedStages|supportedOperations' | head -30 || true
+          KFG_STAGE01_ONLY=1 ./build/kfg_posttest --spv build | tee build/stage01-parity.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage01-${{ matrix.stage }}-evidence
+          path: |
+            kedavra/build/stage01-parity.log
+            kedavra/build/stage01.spvasm
