@@ -67,9 +67,17 @@ void repair(ivec2 p, vec2 c1)
 {
 	ivec2 bsize = u_dstSize;
 	vec4 nb[9];
+	// The existing good-match predicate needs only the centre. Do not fetch
+	// eight neighbours for a block that would be copied through anyway.
+	nb[4] = texelFetch(s_samplers[2], p, 0);
+	if (nb[4].w < 0.02) {
+		imageStore(dst, p, nb[4]);
+		return;
+	}
 	float spread2 = 0.0;
 	for (int i = 0; i < 9; i++) {
-		nb[i] = texelFetch(s_samplers[2], clamp(p + ivec2(i % 3 - 1, i / 3 - 1), ivec2(0), bsize - 1), 0);
+		if (i != 4)
+			nb[i] = texelFetch(s_samplers[2], clamp(p + ivec2(i % 3 - 1, i / 3 - 1), ivec2(0), bsize - 1), 0);
 	}
 	// Load all neighbours first: nb[4] was uninitialized for i=0..3.
 	for (int i = 0; i < 9; i++) {
@@ -79,7 +87,7 @@ void repair(ivec2 p, vec2 c1)
 	// Most blocks agree with their neighbourhood, and a well matched block needs no repair
 	// (this also keeps a HUD static next to moving content): copy them through, so the
 	// rounds cost little beyond reading the field.
-	if (spread2 <= 1.0 || nb[4].w < 0.02) {
+	if (spread2 <= 1.0) {
 		imageStore(dst, p, nb[4]);
 		return;
 	}
@@ -139,9 +147,9 @@ void main()
 	for (int i = 0; i < 4; i++) {
 		vec4 g = texelFetch(s_samplers[2], clamp(p + offs[i], ivec2(0), fsize - 1), 0);
 		cand[3 + i] = g.xy;
+		if (i < 2)
+			cand[7 + i] = -g.zw;
 	}
-	cand[7] = -texelFetch(s_samplers[2], clamp(p + ivec2(-2, 0), ivec2(0), fsize - 1), 0).zw;
-	cand[8] = -texelFetch(s_samplers[2], clamp(p + ivec2(2, 0), ivec2(0), fsize - 1), 0).zw;
 	cand[9] = kfg_global_at(3, cpix).xy;  // camera motion
 	// Projected candidates (GSF 1.5): the field is the motion of what is at the block at phase
 	// u_t, but the flow is stored where that content was in A (forward) and is in B
@@ -207,15 +215,16 @@ void main()
 		// Only where the motion is about the same further in (a pan or a turn): in a zoom the
 		// vectors grow towards the edge and the neighbour's is short by the gradient (walking
 		// forward at 24 FPS, x3.75: -0.5 dB).
-		const vec2 n2 = texelFetch(s_samplers[2], clamp(p + 2 * offs[k - 3], ivec2(0), fsize - 1), 0).xy;
-		const bool uniform_in = length(n - n2) < 6.0;
 		const vec2 qa = cpix - u_t * n, qb = cpix + (1.0 - u_t) * n;
 		const bool outa = any(lessThan(qa, vec2(0.0))) || any(greaterThanEqual(qa, full));
 		const bool outb = any(lessThan(qb, vec2(0.0))) || any(greaterThanEqual(qb, full));
-		if (outa != outb && best_cost > 0.03 && best != n && uniform_in) {
-			best = n;
-			best_cost = match[k] + 0.01;  // matched across the edge: no sub-pixel refinement
-			best_raw = raw[k];
+		if (outa != outb && best_cost > 0.03 && best != n) {
+			const vec2 n2 = texelFetch(s_samplers[2], clamp(p + 2 * offs[k - 3], ivec2(0), fsize - 1), 0).xy;
+			if (length(n - n2) < 6.0) {
+				best = n;
+				best_cost = match[k] + 0.01;  // matched across the edge: no sub-pixel refinement
+				best_raw = raw[k];
+			}
 		}
 	}
 	// Sub-pixel refinement: the search ends on a 2-pixel grid (half a level-2 texel), so a slow
