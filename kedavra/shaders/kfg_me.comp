@@ -68,10 +68,13 @@ vec2 search_coarsest(int sa, int sb, vec2 q, ivec2 size, vec2 seeds[7], int nsee
 	best_cost = sad(sa, sb, q, vec2(0.0), size);
 	if (best_cost < k_good)
 		return vec2(0.0);  // static: no search (HUD, sky, a paused scene)
+	// Keep the raw SAD for the same predictor: the later penalty is unchanged.
+	float seedCosts[7];
 	float predictedCost = best_cost;
 	for (int i = 0; i < nseed; i++) {
 		// A temporal seed that already matches almost perfectly: the camera kept its motion.
 		float c = sad(sa, sb, q, seeds[i], size);
+		seedCosts[i] = c;
 		predictedCost = min(predictedCost, c);
 		if (c < k_good) {
 			best_cost = c;
@@ -93,7 +96,7 @@ vec2 search_coarsest(int sa, int sb, vec2 q, ivec2 size, vec2 seeds[7], int nsee
 	vec2 origin = vec2(0.0);
 	for (int i = 0; i < nseed; i++) {
 		vec2 o = i == nseed - 1 ? seeds[i] : seeds[0];  // the last seed is the global motion
-		float c = sad(sa, sb, q, seeds[i], size) + pen * (abs(seeds[i].x - o.x) + abs(seeds[i].y - o.y));
+		float c = seedCosts[i] + pen * (abs(seeds[i].x - o.x) + abs(seeds[i].y - o.y));
 		if (c < best_cost) {
 			best_cost = c;
 			best = seeds[i];
