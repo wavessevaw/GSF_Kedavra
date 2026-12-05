@@ -1,6 +1,10 @@
 #include "kfg_resource_policy.hpp"
 #include <cassert>
 int main() {
+    assert(!KfgHudNeedsUpload(false,false,false));
+    assert(KfgHudNeedsUpload(true,false,false));
+    assert(KfgHudNeedsUpload(false,true,false));
+    assert(KfgHudNeedsUpload(false,false,true));
     assert(!KfgPrefilterHistoryChanged(false,false,true,true)); // Focus on
     assert(!KfgPrefilterHistoryChanged(true,true,false,false)); // Focus off
     assert(!KfgPrefilterHistoryChanged(true,true,true,true));   // Focus level

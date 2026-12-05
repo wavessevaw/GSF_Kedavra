@@ -25,3 +25,6 @@ Pinned Gamescope DRMBackend.cpp lines 4381–4468 wait for the page flip inside 
 - Release unused SMAA targets when its mode is disabled; release HUD texture on explicit HUD-off and distinguish changed file path or a missing file from unchanged mtime.
 - Guard command-buffer allocation failure in SubmitAnalysis, keeping the pending analysis for existing retry/inline completion.
 - Test all filter placement transition classes. Full device lifetime and driver stress still require hardware; no performance gain claimed.
+
+## Idle HUD GPU work
+The writer calls utime on unchanged pixels as a keepalive. Previously every such touch triggered a full bitmap transfer. Exact byte equality now suppresses an unchanged upload while keeping unrecorded uploads and new textures. Geometry/input metadata is still refreshed. This removes one redundant upload per unchanged refresh, not a measured frame-rate improvement. Tests exercise all upload decision branches.

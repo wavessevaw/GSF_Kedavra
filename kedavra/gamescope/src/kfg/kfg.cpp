@@ -377,7 +377,8 @@ namespace kfg
 		fclose( f );
 		if ( !bOk )
 			return;
-		if ( !h.pTex || h.uWidth != hdr[ 2 ] || h.uHeight != hdr[ 3 ] )
+        const bool newTexture = !h.pTex || h.uWidth != hdr[2] || h.uHeight != hdr[3];
+		if ( newTexture )
 		{
 			CVulkanTexture::createFlags flags;
 			flags.bSampled = true;
@@ -393,11 +394,14 @@ namespace kfg
 			h.uHeight = hdr[ 3 ];
 		}
 		h.nMtimeNs = nMtime;
-		h.pixels = std::move( px );
+        // Python touches the file to keep an unchanged HUD alive. An identical
+        // bitmap needs no GPU transfer, even if its geometry or input mode changed.
+        const bool changed = newTexture || px != h.pixels;
+        h.bUpload = KfgHudNeedsUpload(h.bUpload, newTexture, changed);
+        if (changed) h.pixels = std::move(px);
 		h.uInputMode = hdr[7] <= 3 ? hdr[7] : 0;
 		h.uCorner = hdr[ 4 ] <= 4u ? hdr[ 4 ] : 0u;
 		h.uMargin = std::min( hdr[ 5 ], 200u );
-		h.bUpload = true;
 		h.bVisible = true;
 	}
 
