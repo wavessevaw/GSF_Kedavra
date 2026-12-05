@@ -38,7 +38,7 @@ fi
 cp "$K/shaders/kfg_blade.glsl" "$K/shaders/kfg_sr.glsl" "$G/src/shaders/"
 mkdir -p "$G/src/kfg/smaa" "$G/src/shaders/smaa"
 cp "$HERE/src/kfg/kfg_sr_budget.hpp" "$HERE/src/kfg/kfg_hud_input.hpp" "$G/src/kfg/"
-cp "$HERE/src/kfg/kfg.cpp" "$HERE/src/kfg/kfg.hpp" "$HERE/src/kfg/kfg_native_cadence.hpp" "$HERE/src/kfg/kfg_present_match.hpp" "$G/src/kfg/"
+cp "$HERE/src/kfg/kfg.cpp" "$HERE/src/kfg/kfg.hpp" "$HERE/src/kfg/kfg_native_cadence.hpp" "$HERE/src/kfg/kfg_present_match.hpp" "$HERE/src/kfg/kfg_analysis_timing.hpp" "$G/src/kfg/"
 cp "$K/engine/kfg_plan.h" "$K/engine/kfg_post.h" "$K/engine/kfg_smaa_tex.h" "$K/sched/kfg_sched.h" "$K/sched/kfg_auto.h" "$G/src/kfg/"
 cp "$K/engine/smaa/AreaTex.h" "$K/engine/smaa/SearchTex.h" "$G/src/kfg/smaa/"
 cp "$K/shaders/kfg_common.glsl" "$K/shaders/kfg_smaa.glsl" "$G/src/shaders/"

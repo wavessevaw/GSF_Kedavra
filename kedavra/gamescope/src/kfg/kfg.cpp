@@ -6,6 +6,7 @@
 #include "kfg_sr_budget.hpp"
 #include "kfg_native_cadence.hpp"
 #include "kfg_present_match.hpp"
+#include "kfg_analysis_timing.hpp"
 #include "kfg.hpp"
 
 #include <algorithm>
@@ -195,6 +196,8 @@ namespace kfg
 		bool srSelected = false;
         bool srCascadeActive = false;
         uint64_t analysisFrameID = 0;
+        uint64_t analysisSerial = 0;
+        bool analysisHasPair = false;
         uint32_t srHistoryFrames = 0;
         uint64_t srCascadeFrames = 0;
         gamescope::OwningRc<CVulkanTexture> pSrInverseOutput;
@@ -223,8 +226,11 @@ namespace kfg
 		// Analysis submissions (not in gpu_us): their own pool, {slot, part 2} in flight.
 		VkQueryPool analysisPool = VK_NULL_HANDLE;
 		uint32_t uNextAnalysisQuery = 0;
-		std::deque<std::pair<uint32_t, bool>> pendingAnalysis;
-		double flAnalysisUsPair = 0, flAnalysisUsLast = 0, flAnalysisUsSum = 0;
+        struct AnalysisQuery { uint32_t slot; uint64_t serial; bool first, last, pair; };
+        std::deque<AnalysisQuery> pendingAnalysis;
+        KfgAnalysisTiming analysisTiming;
+        bool analysisTimingFailed = false;
+		double flAnalysisUsLast = 0, flAnalysisUsSum = 0;
 		uint64_t ulAnalysisPairs = 0;
 
 		// Post-generation filters (kfg_post).
@@ -621,8 +627,10 @@ namespace kfg
 
 	static bool TimingInit( State_t &s )
 	{
-		if ( s.queryPool != VK_NULL_HANDLE || s.bQueryUnsupported )
-			return s.queryPool != VK_NULL_HANDLE;
+		if ( s.bQueryUnsupported )
+			return false;
+        if ( s.queryPool != VK_NULL_HANDLE )
+            return true;
 
 		uint32_t uFamilyCount = 0;
 		g_device.vk.GetPhysicalDeviceQueueFamilyProperties( g_device.physDev(), &uFamilyCount, nullptr );
@@ -662,22 +670,28 @@ namespace kfg
 	{
 		while ( !s.pendingAnalysis.empty() )
 		{
-			const auto [ uSlot, bPart2 ] = s.pendingAnalysis.front();
+			const auto [ uSlot, serial, first, last, pair ] = s.pendingAnalysis.front();
 			uint64_t ulResults[ 4 ] = {};
 			VkResult res = g_device.vk.GetQueryPoolResults( g_device.device(), s.analysisPool, uSlot * 2, 2,
 				sizeof( ulResults ), ulResults, 2 * sizeof( uint64_t ), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT );
+            if (res != VK_SUCCESS && res != VK_NOT_READY) {
+                // Keep the pool alive for any in-flight GPU commands; never
+                // recycle its slots after an unexpected driver failure.
+                s.analysisTimingFailed = true;
+                s.pendingAnalysis.clear();
+                s.analysisTiming = {};
+                kfg_log.errorf("analysis timestamp query failed: %d", int(res));
+                return;
+            }
 			if ( res == VK_NOT_READY || !ulResults[ 1 ] || !ulResults[ 3 ] )
 				return;
 			s.pendingAnalysis.pop_front();
 			const double flUs = double( ( ulResults[ 2 ] - ulResults[ 0 ] ) & s.ulValidMask ) * s.flPeriodNs / 1000.0;
-			if ( !bPart2 )
-			{
-				s.flAnalysisUsPair = flUs;  // a part 1 without its part 2 (history reset) is dropped here
-				continue;
-			}
-			s.flAnalysisUsLast = s.flAnalysisUsPair + flUs;
-			s.flAnalysisUsSum += s.flAnalysisUsLast;
-			s.ulAnalysisPairs++;
+            if (auto total = s.analysisTiming.sample(serial, first, last, pair, flUs)) {
+                s.flAnalysisUsLast = *total;
+                s.flAnalysisUsSum += *total;
+                s.ulAnalysisPairs++;
+            }
 		}
 	}
 
@@ -690,6 +704,12 @@ namespace kfg
 			uint64_t ulResults[ 2 * k_uTimingQueries ] = {};
 			VkResult res = g_device.vk.GetQueryPoolResults( g_device.device(), s.queryPool, uSlot * k_uTimingQueries, k_uTimingQueries,
 				sizeof( ulResults ), ulResults, 2 * sizeof( uint64_t ), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT );
+            if (res != VK_SUCCESS && res != VK_NOT_READY) {
+                s.bQueryUnsupported = true;
+                s.pendingQueries.clear();
+                kfg_log.errorf("composite timestamp query failed: %d", int(res));
+                return;
+            }
 			if ( res == VK_NOT_READY || !ulResults[ 1 ] || !ulResults[ 3 ] || !ulResults[ 5 ] )
 				return;
 			s.pendingQueries.pop_front();
@@ -1140,9 +1160,14 @@ namespace kfg
 			return;
 		const kfg_sched &q = s.sched;
 		std::string sTrace;
+        uint64_t flips, realFlips, genFlips, repeatFlips, unknownFlips, missedFlips, unevenFlips, cutFlips;
 		{
 			std::scoped_lock lock( g_TraceMutex );
 			sTrace = g_sTraceOpen;
+            flips = g_ulFlips.load(std::memory_order_relaxed);
+            realFlips=flipReal.load(); genFlips=flipGen.load(); repeatFlips=flipRepeat.load();
+            unknownFlips=flipUnknown.load(); missedFlips=flipMissed.load();
+            unevenFlips=flipUneven.load(); cutFlips=flipCut.load();
 		}
 		uint32_t asz[ 2 ] = { 0, 0 };
 		if ( s.uWidth )
@@ -1166,8 +1191,8 @@ namespace kfg
 			s.ulPaints, s.ulApplied, s.ulBypass, s.ulRingMiss, s.ulUnsupported,
 			s.ulSources, q.n_real, q.n_gen, q.n_repeat, q.n_skip, q.n_resync, q.n_degrade, q.n_catchup,
 			s.flGpuUsLast, s.flGpuUsMax, s.ulGpuSamples ? s.flGpuUsSum / double( s.ulGpuSamples ) : 0.0, s.ulOverBudget,
-			s.queryPool != VK_NULL_HANDLE ? "true" : "false",
-			g_ulFlips.load( std::memory_order_relaxed ), ManualBaseFPS( RefreshHz() ), s.nLayer0Format, s.nLayer0Colorspace, s.ulLastSourceNs,
+			(s.queryPool != VK_NULL_HANDLE && !s.bQueryUnsupported) ? "true" : "false",
+			flips, ManualBaseFPS( RefreshHz() ), s.nLayer0Format, s.nLayer0Colorspace, s.ulLastSourceNs,
 			s.bAutoInit ? "true" : "false", s.autoc.n_switch, s.autoc.lates,
 			s.ulGridPeriod ? SourceCapFPS( int( std::llround( 1e9 / double( s.ulGridPeriod ) ) ) ) : 0,
 			s.bSteamUI ? "true" : "false", s.uPaintAppID, s.pszLastProblem, JsonSafe( sTrace ).c_str(),
@@ -1187,7 +1212,7 @@ namespace kfg
         fseek(f, -2, SEEK_CUR);
         fprintf(f, ",\"filtered_reuse\":%" PRIu64, s.filteredReuse);
         fprintf(f, ",\"flip_real\":%" PRIu64 ",\"flip_gen\":%" PRIu64 ",\"flip_repeat\":%" PRIu64 ",\"flip_unknown\":%" PRIu64 ",\"flip_missed\":%" PRIu64 ",\"flip_uneven\":%" PRIu64 ",\"flip_cut\":%" PRIu64,
-            flipReal.load(),flipGen.load(),flipRepeat.load(),flipUnknown.load(),flipMissed.load(),flipUneven.load(),flipCut.load());
+            realFlips,genFlips,repeatFlips,unknownFlips,missedFlips,unevenFlips,cutFlips);
         fprintf(f, ",\"sr_active\":%s,\"focus_active\":%s",
             s.srSelected && s.lastSrApp == s.uPaintAppID && s.lastSrNs && ulNow - s.lastSrNs < 250000000 ? "true" : "false",
             kfg_post_after_generation(&s.post) && s.lastFocusApp == s.uPaintAppID && s.lastFocusNs && ulNow - s.lastFocusNs < 250000000 ? "true" : "false");
@@ -1567,6 +1592,8 @@ namespace kfg
 			kfg_plan_analyze( &s.analysisPlan, s.uWidth, s.uHeight, fa, fb, fb, pPrev ? 1 : 0, prevPair, &tune );
 			s.bAnalysisQueued = true;
             s.analysisFrameID=cur.ulID;
+            ++s.analysisSerial;
+            s.analysisHasPair = pPrev != nullptr;
 			s.uAnalysisNext = 0;
 		}
 		const kfg_decision &d = s.pending;
@@ -1668,7 +1695,7 @@ namespace kfg
 		if ( bTiming )
 			TimingDrain( s );
 		std::optional<uint32_t> oQuery;
-		if ( bTiming && s.pendingQueries.size() < k_uTimingSlots )
+		if ( bTiming && !s.bQueryUnsupported && s.pendingQueries.size() < k_uTimingSlots )
 		{
 			oQuery = s.uNextQuery;
 			s.uNextQuery = ( s.uNextQuery + 1 ) % k_uTimingSlots;
@@ -1760,10 +1787,10 @@ namespace kfg
 		const uint32_t uEnd = s.uAnalysisNext == 0 ? std::min( s.analysisPlan.n, k_uAnalysisSplit ) : s.analysisPlan.n;
 		auto pCmd = g_device.commandBuffer();
 		std::optional<uint32_t> oQuery;
-		if ( s.analysisPool != VK_NULL_HANDLE )
+		if ( s.analysisPool != VK_NULL_HANDLE && !s.analysisTimingFailed )
 		{
 			AnalysisTimingDrain( s );
-			if ( s.pendingAnalysis.size() < k_uAnalysisSlots )
+			if ( !s.analysisTimingFailed && s.pendingAnalysis.size() < k_uAnalysisSlots )
 			{
 				oQuery = s.uNextAnalysisQuery;
 				s.uNextAnalysisQuery = ( s.uNextAnalysisQuery + 1 ) % k_uAnalysisSlots;
@@ -1777,7 +1804,7 @@ namespace kfg
 		if ( oQuery )
 		{
 			g_device.vk.CmdWriteTimestamp( pCmd->rawBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.analysisPool, *oQuery * 2 + 1 );
-			s.pendingAnalysis.push_back( { *oQuery, uEnd >= s.analysisPlan.n } );
+			s.pendingAnalysis.push_back( { *oQuery, s.analysisSerial, s.uAnalysisNext == 0, uEnd >= s.analysisPlan.n, s.analysisHasPair } );
 		}
 		if (uEnd >= s.analysisPlan.n) {
             VkMemoryBarrier toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -1835,15 +1862,16 @@ namespace kfg
 		(void) uSequence;
 		std::scoped_lock lock( g_TraceMutex );
         g_ulFlips.fetch_add(1,std::memory_order_relaxed);
+        static uint64_t previousFlip, previousRefresh;
         auto matched = g_InFlight.take(ctx,presentID);
         if (!matched) {
             ++flipUnknown;
+            previousFlip = previousRefresh = 0;
             return;
         }
 		TraceRow_t row = *matched;
 		row.ulFlipNs = ulVBlankNs;
-		static uint64_t previousFlip;
-        if (previousFlip && ulVBlankNs > previousFlip && row.ulRefreshNs) {
+        if (previousFlip && ulVBlankNs > previousFlip && row.ulRefreshNs && previousRefresh == row.ulRefreshNs) {
             double periods = double(ulVBlankNs - previousFlip) / row.ulRefreshNs;
             if (periods < 20.0) {
                 flipMissed += uint64_t(std::max(0LL, std::llround(periods)-1));
@@ -1851,6 +1879,7 @@ namespace kfg
             }
         }
         previousFlip = ulVBlankNs;
+        previousRefresh = row.ulRefreshNs;
         if (row.cutRepeat) ++flipCut;
         if (row.bBypass || row.unverified) ++flipUnknown;
         else if (row.cutRepeat || row.decision.show == KFG_SHOW_REPEAT) ++flipRepeat;
