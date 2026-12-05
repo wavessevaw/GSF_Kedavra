@@ -10,8 +10,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
-#include <condition_variable>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -21,7 +19,6 @@
 #include <deque>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include <sys/stat.h>
@@ -48,7 +45,7 @@ namespace kfg
 	// a use-after-free (stopping a trace crashed the session on the Deck). The callback
 	// copies each new value under a lock and the compositor reads only that copy.
 	static std::mutex g_CvarMutex;
-	static std::string g_sTracePath, g_sStatusPath, g_sHudPath = "/dev/shm/kedavra-hud.raw";
+	static std::string g_sStatusPath, g_sHudPath = "/dev/shm/kedavra-hud.raw";
 
 	static std::string CvarCopy( const std::string &s )
 	{
@@ -65,9 +62,8 @@ namespace kfg
 		};
 	}
 
-	gamescope::ConVar<std::string> cv_kfg_trace{ "kfg_trace", "", "CSV trace of every KMS flip while frame generation is on (kedavra/tools/kfg_pacing.py). Empty = off.", CopyTo( g_sTracePath ) };
 	gamescope::ConVar<std::string> cv_kfg_status{ "kfg_status", "", "JSON status file, rewritten once per second. Empty = $XDG_RUNTIME_DIR/kedavra-status.json.", CopyTo( g_sStatusPath ) };
-	gamescope::ConVar<bool> cv_kfg_debug_marker{ "kfg_debug_marker", false, "Mark generated frames with a corner square, for camera checks." };
+
 	gamescope::ConVar<int> cv_kfg_budget_us{ "kfg_budget_us", 4000, "GPU time of KEDAVRA passes per composite above which a frame counts as over budget." };
 	// A controller sets kfg_multiplier and kfg_base_fps, then kfg_policy to a new
 	// revision; the status file echoes the revision with the values in force, so the
@@ -204,13 +200,6 @@ namespace kfg
 	// and flipped rows waiting to be written (KMS thread -> steamcompmgr).
 	static std::mutex g_TraceMutex;
 	static KfgPresentMatch<TraceRow_t> g_InFlight;
-	static std::vector<TraceRow_t> g_Flipped;
-	// The trace file belongs to its own writer thread (TraceWriterMain): opening, writing,
-	// flushing and closing it never run on the compositor or the KMS thread, so a slow disk
-	// cannot hold a composite, and stopping a trace does no work in either of them.
-	static std::condition_variable g_TraceWake;
-	static std::atomic<bool> g_bTraceOn{ false };  // a trace file is open: record rows
-	static std::string g_sTraceOpen;                // its path (under g_TraceMutex), for status
 	// Every KMS page flip of the output (KMS thread), for the displayed frame rate.
 	static std::atomic<uint64_t> flipReal{}, flipGen{}, flipRepeat{}, flipUnknown{}, flipMissed{}, flipUneven{}, flipCut{};
 	static std::atomic<uint64_t> g_ulFlips{ 0 };
@@ -747,96 +736,6 @@ namespace kfg
 			0, 1, &barrier, 0, nullptr, 0, nullptr );
 	}
 
-	// JSON string content: quotes, backslashes and control characters become '?'.
-	static std::string JsonSafe( const std::string &str )
-	{
-		std::string out = str;
-		for ( char &c : out )
-		{
-			if ( c == '"' || c == '\\' || static_cast<unsigned char>( c ) < 0x20 )
-				c = '?';
-		}
-		return out;
-	}
-
-	// ---------------------------------------------------------------- trace and status
-
-	static void WriteTraceRow( FILE *pFile, const TraceRow_t &row )
-	{
-		const kfg_decision &d = row.decision;
-		const char *pszKind = row.cutRepeat ? "repeat" : (row.bBypass || row.unverified) ? "unverified" : kfg_show_name( d.show );
-		const char *pszReason = row.bBypass ? "bypass" : row.cutRepeat ? "scene_cut" : row.unverified ? "unverified" : kfg_reason_name( d.reason );
-		fprintf( pFile, "%" PRId64 ",%" PRIu64 ",%s,%" PRIu64 ",%" PRIu64 ",%u,%u,%" PRId64 ",%" PRId64 ",%s,%s,%" PRIu64 ",%u,0,%d,%.3f\n",
-			row.nVBlank, row.ulFlipNs, pszKind, d.src_a, d.src_b, d.phase_num, d.phase_den, d.content, d.delay,
-			pszReason, kfg_state_name( d.state ), row.ulRefreshNs, row.uMultiplier, d.skipped ? 1 : 0,
-			double( d.pos ) / KFG_SCHED_SUB );
-	}
-
-	static void TraceWriterMain()
-	{
-		FILE *pFile = nullptr;
-		std::string sOpen;
-		std::vector<TraceRow_t> rows;
-		for ( ;; )
-		{
-			{
-				std::unique_lock lock( g_TraceMutex );
-				g_TraceWake.wait_for( lock, std::chrono::milliseconds( 100 ) );
-				rows.clear();
-				rows.swap( g_Flipped );
-			}
-
-			const std::string sPath = CvarCopy( g_sTracePath );
-			if ( sPath != sOpen )
-			{
-				// Stop recording first, so no rows for the old file arrive after it is closed.
-				g_bTraceOn.store( false, std::memory_order_relaxed );
-				if ( pFile )
-				{
-					for ( const TraceRow_t &row : rows )
-						WriteTraceRow( pFile, row );
-					rows.clear();
-					fclose( pFile );
-					kfg_log.infof( "trace: closed %s", sOpen.c_str() );
-				}
-				pFile = nullptr;
-				sOpen = sPath;
-				if ( !sPath.empty() )
-				{
-					pFile = fopen( sPath.c_str(), "w" );
-					if ( pFile )
-					{
-						fprintf( pFile, "vblank,flip_ns,kind,src_a,src_b,phase_num,phase_den,content,delay,reason,state,refresh_ns,mult,compose_late,skipped,pos\n" );
-						kfg_log.infof( "trace: %s", sPath.c_str() );
-					}
-					else
-						kfg_log.errorf( "trace: cannot open %s", sPath.c_str() );
-				}
-				{
-					std::scoped_lock lock( g_TraceMutex );
-					g_sTraceOpen = pFile ? sOpen : std::string();
-					g_Flipped.clear();
-				}
-				g_bTraceOn.store( pFile != nullptr, std::memory_order_relaxed );
-				continue;
-			}
-			if ( !pFile || rows.empty() )
-				continue;
-			for ( const TraceRow_t &row : rows )
-				WriteTraceRow( pFile, row );
-			fflush( pFile );
-		}
-	}
-
-	static void StartTraceWriter()
-	{
-		static std::once_flag s_once;
-		std::call_once( s_once, []
-		{
-			std::thread( TraceWriterMain ).detach();
-		} );
-	}
-
 	static void WriteStatus( State_t &s, uint64_t ulNow )
 	{
 		if ( ulNow - s.ulLastStatusNs < 1'000'000'000ull )
@@ -856,11 +755,11 @@ namespace kfg
 		if ( !f )
 			return;
 		const kfg_sched &q = s.sched;
-		std::string sTrace;
+
         uint64_t flips, realFlips, genFlips, repeatFlips, unknownFlips, missedFlips, unevenFlips, cutFlips;
 		{
 			std::scoped_lock lock( g_TraceMutex );
-			sTrace = g_sTraceOpen;
+
             flips = g_ulFlips.load(std::memory_order_relaxed);
             realFlips=flipReal.load(); genFlips=flipGen.load(); repeatFlips=flipRepeat.load();
             unknownFlips=flipUnknown.load(); missedFlips=flipMissed.load();
@@ -876,7 +775,7 @@ namespace kfg
 			"\"sources\":%" PRIu64 ",\"real\":%" PRIu64 ",\"gen\":%" PRIu64 ",\"repeat\":%" PRIu64 ",\"skip\":%" PRIu64 ",\"resync\":%" PRIu64 ",\"degrade\":%" PRIu64 ",\"catchup\":%" PRIu64 ","
 			"\"gpu_us_last\":%.1f,\"gpu_us_max\":%.1f,\"gpu_us_avg\":%.1f,\"over_budget\":%" PRIu64 ",\"timestamps\":%s,"
 			"\"flips\":%" PRIu64 ",\"base_fps\":%d,\"unsupported_format\":%d,\"unsupported_colorspace\":%d,\"last_source_ns\":%" PRIu64 ",\"auto\":%s,\"auto_switches\":%" PRIu64 ",\"source_late\":%" PRIu64 ",\"cap_fps\":%d,\"steam_ui\":%s,\"app_id\":%u,"
-			"\"last_problem\":\"%s\",\"trace\":\"%s\","
+			"\"last_problem\":\"%s\","
 			"\"policy\":%d,\"req_multiplier\":%d,\"req_base_fps\":%d,\"req_auto_floor\":%d,\"auto_floor\":%u,"
 			"\"gpu_analysis_us_last\":%.1f,\"gpu_analysis_us_avg\":%.1f,\"analysis_pairs\":%" PRIu64 ","
 			"\"hdr_enabled\":%s,\"transfer\":\"%s\","
@@ -890,7 +789,7 @@ namespace kfg
 			flips, ManualBaseFPS( RefreshHz() ), s.nLayer0Format, s.nLayer0Colorspace, s.ulLastSourceNs,
 			s.bAutoInit ? "true" : "false", s.autoc.n_switch, s.autoc.lates,
 			s.ulGridPeriod ? SourceCapFPS( int( std::llround( 1e9 / double( s.ulGridPeriod ) ) ) ) : 0,
-			s.bSteamUI ? "true" : "false", s.uPaintAppID, s.pszLastProblem, JsonSafe( sTrace ).c_str(),
+			s.bSteamUI ? "true" : "false", s.uPaintAppID, s.pszLastProblem,
 			cv_kfg_policy.Get(), cv_kfg_multiplier.Get(), cv_kfg_base_fps.Get(), cv_kfg_auto_floor.Get(),
 			s.bAutoInit ? s.autoc.levels[0] : 0u,
 			s.flAnalysisUsLast, s.ulAnalysisPairs ? s.flAnalysisUsSum / double( s.ulAnalysisPairs ) : 0.0, s.ulAnalysisPairs,
@@ -983,7 +882,6 @@ namespace kfg
 		if ( s.bVRRHeld )
 			pFrameInfo->allowVRR = false;
 
-		StartTraceWriter();
 		s.uPaintAppID = uAppID;
 
 		// The game's own frame rate is counted whether generation is on or not: the HUD and
@@ -1234,7 +1132,7 @@ namespace kfg
                     } else s.unverified = true;
                     kfg_plan_generate( &plan, s.uWidth, s.uHeight, FrameIndex( s, pA ), FrameIndex( s, pB ), FrameIndex( s, pB ),
 						float( d.phase_num ) / float( d.phase_den ),
-						kfg_transfer_flags( s.nTransfer ) | ( pB->uResponseHold ? KFG_FLAG_VARIABLE_INTERVAL : 0 ) | ( cv_kfg_debug_marker ? KFG_FLAG_DEBUG_MARKER : 0 ) );
+						kfg_transfer_flags( s.nTransfer ) | ( pB->uResponseHold ? KFG_FLAG_VARIABLE_INTERVAL : 0 ) );
 					RecordPlan( pCmd, plan, r );
 					pShow = s.pOutput[ s.uNextOutput ].get();
 					s.uNextOutput ^= 1u;
@@ -1417,7 +1315,6 @@ namespace kfg
         else if (row.decision.show == KFG_SHOW_GEN) ++flipGen;
         else if (row.decision.show == KFG_SHOW_REAL) ++flipReal;
         else ++flipUnknown;
-        if (g_bTraceOn.load() && g_Flipped.size() < 4096)
-			g_Flipped.push_back( row );
+
 	}
 }
