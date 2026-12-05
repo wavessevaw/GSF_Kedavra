@@ -3,7 +3,6 @@
 //
 // KEDAVRA frame generation inside Gamescope. See kfg.hpp for the data flow.
 
-#include "kfg_sr_budget.hpp"
 #include "kfg_native_cadence.hpp"
 #include "kfg_present_match.hpp"
 #include "kfg_analysis_timing.hpp"
@@ -111,7 +110,7 @@ namespace kfg
 	// behind the newest latch, which at x3 is up to five source frames.
 	static constexpr uint32_t k_uRing = 6;
 	static constexpr uint32_t k_uTimingSlots = 16;
-	static constexpr uint32_t k_uTimingQueries = 3;  // start, after generation, after filters
+	static constexpr uint32_t k_uTimingQueries = 6;  // start, FG, pre-post, SR, Focus, Blade
 	static constexpr uint32_t k_uAnalysisSlots = 8;  // analysis submissions timed in flight (start, end each)
 
 	struct Frame_t
@@ -204,12 +203,14 @@ namespace kfg
         uint64_t srCascadeFrames = 0;
         gamescope::OwningRc<CVulkanTexture> pSrInverseOutput;
         uint64_t srCacheBuilds=0;
-        KfgSrBudget srBudget;
-        uint32_t srBudgetApp=0;
-        bool srBudgetLight=false;
-        bool srQueryUsed[k_uTimingSlots]={};
-        uint32_t srQueryApp[k_uTimingSlots]={};
-        uint64_t srBudgetEpoch=0, srQueryEpoch[k_uTimingSlots]={};
+        uint32_t srModelApp=0;
+        bool srModelLight=false;
+        uint64_t srModelEpoch=0, srQueryEpoch[k_uTimingSlots]={};
+        uint64_t srLightFrames=0, srUltraFrames=0;
+        const char *srPathReason="off";
+        bool srGpuOverBudget=false;
+        uint8_t spatialQueryMask[k_uTimingSlots]={}; // SR, Focus after SR, Blade, Focus before SR
+        double srUs=-1, focusUs=-1, bladeUs=-1;
 		uint32_t srManagedApp = 0;
 		int srVirtualWidth = 0, srVirtualHeight = 0;
 		uint32_t uPaintAppID = 0;  // app id of the base plane at the last paint (diagnostics)
@@ -725,7 +726,7 @@ namespace kfg
 		while ( !s.pendingQueries.empty() )
 		{
 			const uint32_t uSlot = s.pendingQueries.front();
-			// {value, available} for start, after generation, after filters.
+			// {value, available} for six ordered spatial/FG boundaries.
 			uint64_t ulResults[ 2 * k_uTimingQueries ] = {};
 			VkResult res = g_device.vk.GetQueryPoolResults( g_device.device(), s.queryPool, uSlot * k_uTimingQueries, k_uTimingQueries,
 				sizeof( ulResults ), ulResults, 2 * sizeof( uint64_t ), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT );
@@ -735,24 +736,33 @@ namespace kfg
                 kfg_log.errorf("composite timestamp query failed: %d", int(res));
                 return;
             }
-			if ( res == VK_NOT_READY || !ulResults[ 1 ] || !ulResults[ 3 ] || !ulResults[ 5 ] )
-				return;
+			if ( res == VK_NOT_READY ) return;
+            for (uint32_t i=0; i<k_uTimingQueries; ++i)
+                if (!ulResults[2*i+1]) return;
 			s.pendingQueries.pop_front();
-			const uint64_t ulTicks = ( ulResults[ 4 ] - ulResults[ 0 ] ) & s.ulValidMask;
+			const uint64_t ulTicks = ( ulResults[ 10 ] - ulResults[ 0 ] ) & s.ulValidMask;
 			const double flUs = double( ulTicks ) * s.flPeriodNs / 1000.0;
-			const double flPostUs = double( ( ulResults[ 4 ] - ulResults[ 2 ] ) & s.ulValidMask ) * s.flPeriodNs / 1000.0;
+			const double flPostUs = double( ( ulResults[ 10 ] - ulResults[ 2 ] ) & s.ulValidMask ) * s.flPeriodNs / 1000.0;
 			if ( flPostUs > 0.5 )
 			{
 				s.flPostUsLast = flPostUs;
 				s.flPostUsSum += flPostUs;
 				s.ulPostSamples++;
 			}
-			if(s.srQueryUsed[uSlot] && s.srBudgetApp && s.srQueryApp[uSlot]==s.srBudgetApp && s.srQueryEpoch[uSlot]==s.srBudgetEpoch) {
-                // Protect generation first. Use the existing per-composite GPU budget.
-                double cap=std::max(1000.0,double(cv_kfg_budget_us.Get()));
-                s.srBudget.sample(get_time_in_nanos(), flUs > cap || flPostUs > 900.0);
+            // Timing is observational. Never substitute a different SR model
+            // because the user-selected model exceeded the GPU budget.
+            if (s.srQueryEpoch[uSlot]==s.srModelEpoch) {
+                auto elapsed=[&](unsigned a,unsigned b) {
+                    return double((ulResults[2*b]-ulResults[2*a]) & s.ulValidMask)*s.flPeriodNs/1000.0;
+                };
+                auto mask=s.spatialQueryMask[uSlot];
+                if(mask&1) s.srUs=elapsed(2,3);
+                if(mask&2) s.focusUs=elapsed(3,4);
+                if(mask&8) s.focusUs=elapsed(1,2);
+                if(mask&4) s.bladeUs=elapsed(4,5);
+                s.srGpuOverBudget=flUs>double(cv_kfg_budget_us.Get()) || flPostUs>900.0;
             }
-            s.srQueryUsed[uSlot]=false;
+            s.spatialQueryMask[uSlot]=0;
 			s.flGpuUsLast = flUs;
 			s.flGpuUsMax = std::max( s.flGpuUsMax, flUs );
 			s.flGpuUsSum += flUs;
@@ -1054,12 +1064,17 @@ namespace kfg
 
     static bool CanSrCascade(State_t &s, const FrameInfo_t::Layer_t &layer)
     {
-        if(!s.srSelected||!layer.tex||layer.tex->width()!=1024||layer.tex->height()!=640||
+        if(!s.srSelected) return false;
+        if(!layer.tex||layer.tex->width()!=1024||layer.tex->height()!=640||
            layer.filter!=GamescopeUpscaleFilter::KEDAVRA||
            std::abs(layer.offset.x)>0.0001f||std::abs(layer.offset.y)>0.0001f||
-           layer.opacity<0.999f||SourceTransfer(layer)!=KFG_TRANSFER_SDR||
-           s.bQueryUnsupported||get_time_in_nanos()<s.srBudget.untilNs) return false;
+           layer.opacity<0.999f||SourceTransfer(layer)!=KFG_TRANSFER_SDR) {
+            s.srPathReason="unsupported_layer";
+            return false;
+        }
+        // Unsupported timestamps are not a reason to disable reconstruction.
         if(!s.pSrInverseOutput) s.pSrInverseOutput=CreateImage(1280,800,KFG_FORMAT_RGBA8);
+        if(!s.pSrInverseOutput) s.srPathReason="allocation_failed";
         return bool(s.pSrInverseOutput);
     }
 
@@ -1071,14 +1086,16 @@ namespace kfg
         p.src_size[0]=1024;p.src_size[1]=640;
         p.level=cv_kfg_sr_pg2.Get()?9:8;p.flags=3;
         if(p.level==9)p.flags|=std::clamp(cv_kfg_sr_pg2_detail.Get(),0,3)<<8;
-        pCmd->bindPipeline(g_device.pipeline(s.srBudgetLight ? SHADER_TYPE_KFG_SEP6 : SHADER_TYPE_KFG_SR_MERGE));
+        pCmd->bindPipeline(g_device.pipeline(s.srModelLight ? SHADER_TYPE_KFG_SEP6 : SHADER_TYPE_KFG_SR_MERGE));
         SrBind(pCmd,0,layer.tex,true);
         for(uint32_t k=1;k<KFG_MAX_SLOTS;k++) pCmd->bindTexture(k,nullptr);
         pCmd->bindTarget(s.pSrInverseOutput.get());
-        UploadParams(pCmd,p);pCmd->dispatch(s.srBudgetLight ? 128 : 64,40);
+        UploadParams(pCmd,p);pCmd->dispatch(s.srModelLight ? 128 : 64,40);
         layer.tex=s.pSrInverseOutput.get();
         layer.scale={1.0f,1.0f};layer.filter=GamescopeUpscaleFilter::LINEAR;
         s.srCascadeActive=true;s.srCascadeFrames++;
+        if(s.srModelLight) ++s.srLightFrames; else ++s.srUltraFrames;
+        s.srPathReason="active";
         s.lastSrNs = get_time_in_nanos();
         s.lastSrApp = s.uPaintAppID;
         // PG.3 texture refinement is not Kedavra Focus; only RecordPost counts Focus.
@@ -1219,7 +1236,7 @@ namespace kfg
 			"\"gpu_post_us_last\":%.1f,\"gpu_post_us_avg\":%.1f,\"gpu_analysis_us_last\":%.1f,\"gpu_analysis_us_avg\":%.1f,\"analysis_pairs\":%" PRIu64 ","
 			"\"hdr_enabled\":%s,\"transfer\":\"%s\",\"post_hdr_limited\":%s,"
 			"\"analysis_width\":%u,\"analysis_height\":%u,\"vrr_held\":%s,\"output_height\":%u,\"focus_status\":\"%s\",\"focus_frames\":%" PRIu64 "}\n",
-			s.srManagedApp, s.srVirtualWidth, s.srVirtualHeight, s.srSelected ? "true" : "false", (s.srSelected && s.srCascadeActive) ? "true" : "false", s.srCascadeFrames, s.srHistoryFrames, (s.srSelected&&get_time_in_nanos()<s.srBudget.untilNs)?"true":"false", s.srCacheBuilds, s.srWidth, s.srHeight, s.srOutputWidth, s.srOutputHeight,
+			s.srManagedApp, s.srVirtualWidth, s.srVirtualHeight, s.srSelected ? "true" : "false", (s.srSelected && s.srCascadeActive) ? "true" : "false", s.srCascadeFrames, s.srHistoryFrames, "false", s.srCacheBuilds, s.srWidth, s.srHeight, s.srOutputWidth, s.srOutputHeight,
 			ulNow, s.uMultiplier, s.bInit ? kfg_state_name( q.state ) : "off",
 			s.observedRefreshNs, s.uWidth, s.uHeight,
 			s.ulPaints, s.ulApplied, s.ulBypass, s.ulRingMiss, s.ulUnsupported,
@@ -1247,11 +1264,17 @@ namespace kfg
         fprintf(f, ",\"filtered_reuse\":%" PRIu64, s.filteredReuse);
         fprintf(f, ",\"flip_real\":%" PRIu64 ",\"flip_gen\":%" PRIu64 ",\"flip_repeat\":%" PRIu64 ",\"flip_unknown\":%" PRIu64 ",\"flip_missed\":%" PRIu64 ",\"flip_uneven\":%" PRIu64 ",\"flip_cut\":%" PRIu64,
             realFlips,genFlips,repeatFlips,unknownFlips,missedFlips,unevenFlips,cutFlips);
+        const bool srLive=s.srSelected && s.srCascadeActive && s.lastSrApp==s.uPaintAppID &&
+            s.lastSrNs && ulNow-s.lastSrNs<250000000;
         fprintf(f, ",\"sr_active\":%s,\"focus_active\":%s",
-            s.srSelected && s.lastSrApp == s.uPaintAppID && s.lastSrNs && ulNow - s.lastSrNs < 250000000 ? "true" : "false",
+            srLive ? "true" : "false",
             kfg_post_after_generation(&s.post) && s.lastFocusApp == s.uPaintAppID && s.lastFocusNs && ulNow - s.lastFocusNs < 250000000 ? "true" : "false");
         fprintf(f, ",\"blade_active\":%s", cv_kfg_blade.Get() && s.lastBladeApp == s.uPaintAppID && s.lastBladeNs && ulNow - s.lastBladeNs < 250000000 ? "true" : "false");
-        fprintf(f, ",\"sr_dual_capable\":true,\"sr_light\":%s", s.srBudgetLight?"true":"false");
+        fprintf(f, ",\"sr_dual_capable\":true,\"sr_light\":%s,\"sr_model_active\":\"%s\",\"sr_path_reason\":\"%s\",\"sr_light_frames\":%" PRIu64 ",\"sr_ultra_frames\":%" PRIu64 ",\"sr_gpu_over_budget\":%s",
+            s.srModelLight?"true":"false", srLive?(s.srModelLight?"light":"ultra"):"none",
+            s.srPathReason,s.srLightFrames,s.srUltraFrames,s.srGpuOverBudget?"true":"false");
+        fprintf(f, ",\"gpu_sr_us_last\":%.3f,\"gpu_focus_chain_us_last\":%.3f,\"gpu_blade_us_last\":%.3f",
+            s.srUs,s.focusUs,s.bladeUs);
         fprintf(f, ",\"blade_capable\":true,\"blade_enabled\":%s,\"blade_frames\":%" PRIu64 ",\"native_frame_ms\":[", cv_kfg_blade.Get()?"true":"false", s.bladeFrames);
         for (size_t i=0; i<s.nativeFrameMs.size(); ++i) fprintf(f, "%s%.4f", i?",":"", s.nativeFrameMs[i]);
         fprintf(f, "]}\n");
@@ -1314,13 +1337,16 @@ namespace kfg
 
 	bool WantsEveryVBlank()
 	{
-		return RequestedMultiplier() > 1 || ( g_State.bInit && g_State.sched.state != KFG_STATE_OFF );
+        const auto sr=SuperResolutionRequest();
+        // Force one repaint on a model/lease transition, including FG OFF.
+		return RequestedMultiplier() > 1 || ( g_State.bInit && g_State.sched.state != KFG_STATE_OFF ) ||
+            sr.app != g_State.srModelApp || (sr.app && cv_kfg_sr_light.Get()!=g_State.srModelLight);
 	}
 
 	bool WantsComposite()
 	{
 		return WantsEveryVBlank() || ( !g_State.bSteamUI &&
-			( g_State.bladePending || kfg_post_active( &g_State.post ) || ( g_Hud.bVisible && g_Hud.bUpload ) ) );
+			( g_State.srSelected || g_State.bladePending || kfg_post_active( &g_State.post ) || ( g_Hud.bVisible && g_Hud.bUpload ) ) );
 	}
 
 	void OnPaint( FrameInfo_t *pFrameInfo, uint64_t ulBaseCommitID, uint32_t uAppID, uint64_t ulTargetVBlankNs, uint64_t ulRefreshCycleNs, uint32_t outputWidth, uint32_t outputHeight, uint32_t managedApp, int virtualWidth, int virtualHeight )
@@ -1358,21 +1384,30 @@ namespace kfg
 		s.srWidth = s.srHeight = 0;
 		s.srOutputWidth = outputWidth;
 		s.srOutputHeight = outputHeight;
+        const auto sr = SuperResolutionRequest();
+        const bool light=sr.app && cv_kfg_sr_light.Get();
+        if (sr.app != s.srModelApp || s.srModelLight != light) {
+            s.filteredAt=-2;
+            s.cachedSurface=nullptr;
+            s.cachedInput=nullptr;
+            // Both shaders use the same output layout. Reuse its allocation
+            // across Light/Ultra; release it when the owning lease changes.
+            if(sr.app!=s.srModelApp) s.pSrInverseOutput=nullptr;
+            s.srModelApp=sr.app;
+            s.srModelLight=light;
+            s.srCascadeActive=false;
+            s.lastSrNs=0;
+            s.lastBladeNs=0;
+            s.lastFocusNs=0;
+            ++s.srModelEpoch;
+            s.srGpuOverBudget=false;
+            s.srUs=s.focusUs=s.bladeUs=-1;
+        }
+        if (!sr.app) s.srPathReason="off";
+        else if(sr.app!=uAppID) s.srPathReason="different_app";
+        else s.srPathReason="waiting_surface";
 		if (pFrameInfo->layers.count()) {
 			auto &base = pFrameInfo->layers.get(0);
-			const auto sr = SuperResolutionRequest();
-            if (sr.app != s.srBudgetApp || s.srBudgetLight != cv_kfg_sr_light.Get()) {
-                s.filteredAt = -2;
-                s.cachedSurface = nullptr;
-                s.pSrInverseOutput = nullptr;
-                s.srBudgetApp = sr.app;
-                s.srBudgetLight = cv_kfg_sr_light.Get();
-                s.lastSrNs = 0;
-                s.lastBladeNs = 0;
-                s.lastFocusNs = 0;
-                ++s.srBudgetEpoch;
-                s.srBudget = {};
-            }
 			if (base.tex) {
 				s.srWidth = base.tex->width();
 				s.srHeight = base.tex->height();
@@ -1384,11 +1419,13 @@ namespace kfg
                     outputWidth == 1280 && outputHeight == 800 &&
                     std::abs(base.scale.x - 0.8f) < 0.0001f && std::abs(base.scale.y - 0.8f) < 0.0001f;
 				if (s.srSelected) {
+                    s.srPathReason=s.srCascadeActive?"active":"waiting_dispatch";
 					base.filter = GamescopeUpscaleFilter::KEDAVRA;
 					pFrameInfo->useFSRLayer0 = pFrameInfo->useNISLayer0 = pFrameInfo->useSGSRLayer0 = false;
 				}
 			}
 		}
+        if(!s.srSelected) s.srCascadeActive=false;
 		s.uPaintAppID = uAppID;
 
 		// The game's own frame rate is counted whether generation is on or not: the HUD and
@@ -1766,7 +1803,7 @@ namespace kfg
         // spatial stack. A warp output may be overwritten, so texture identity
         // alone is insufficient: require an explicit hold or a known scene cut.
         const bool cacheable = bGenerate && bSizeOk && cascade && s.pLastShown &&
-            (!bPost || focusAfterSR) && !s.post.finish && (s.srBudgetLight || cv_kfg_sr_pg2.Get());
+            (!bPost || focusAfterSR) && !s.post.finish && (s.srModelLight || cv_kfg_sr_pg2.Get());
         const int detail = cv_kfg_sr_pg2_detail.Get();
         auto *input = layer0.tex.get();
         const bool held = s.pending.show == KFG_SHOW_REPEAT || s.cutRepeat;
@@ -1775,7 +1812,12 @@ namespace kfg
             s.cachedFocus == focusAfterSR && s.cachedBlade == bBlade &&
             s.cachedDetail == detail && s.cachedSurface;
         s.filteredAt = -2;
+        uint8_t spatialMask=0;
+        auto spatialStamp=[&](uint32_t n) {
+            if(oQuery) g_device.vk.CmdWriteTimestamp(pCmd->rawBuffer(),VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,s.queryPool,*oQuery*k_uTimingQueries+n);
+        };
         if (reuse) {
+            spatialStamp(2); spatialStamp(3); spatialStamp(4);
             const uint64_t now = get_time_in_nanos();
             s.lastSrNs = now;
             if (bBlade) s.lastBladeNs = now;
@@ -1787,15 +1829,24 @@ namespace kfg
             layer0.scale = {1.f,1.f};
             layer0.filter = GamescopeUpscaleFilter::LINEAR;
             s.srCascadeActive = true;
+            s.srPathReason="active";
             s.filteredAt = s.nPendingVBlank;
             ++s.filteredReuse;
         } else {
-            if(bPost && !s.bShownFiltered && !focusAfterSR)
-                RecordPost(pCmd,s,layer0);
-            if(cascade)
-                RecordSrCascade(pCmd,s,layer0);
+            if(bPost && !s.bShownFiltered && !focusAfterSR) {
+                if(RecordPost(pCmd,s,layer0) && kfg_post_after_generation(&s.post)) spatialMask|=8;
+            }
+            spatialStamp(2);
+            if(cascade) { RecordSrCascade(pCmd,s,layer0); spatialMask|=1; }
+            spatialStamp(3);
             bool focused = focusAfterSR && RecordPost(pCmd,s,layer0);
-            if(bBlade) RecordBlade(pCmd,s,layer0,cascade && (s.srBudgetLight || cv_kfg_sr_pg2.Get()),focused);
+            if(focused) spatialMask|=2;
+            spatialStamp(4);
+            if(bBlade) {
+                auto before=s.bladeFrames;
+                RecordBlade(pCmd,s,layer0,cascade && (s.srModelLight || cv_kfg_sr_pg2.Get()),focused);
+                if(s.bladeFrames!=before) spatialMask|=4;
+            }
             if (cacheable && focused == focusAfterSR && (!bBlade || layer0.tex.get() == s.bladeOutput.get())) {
                 s.cachedInput = input;
                 s.cachedSurface = layer0.tex;
@@ -1810,10 +1861,9 @@ namespace kfg
         }
 		if ( oQuery )
 		{
-			g_device.vk.CmdWriteTimestamp( pCmd->rawBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queryPool, *oQuery * k_uTimingQueries + 2 );
-			s.srQueryUsed[*oQuery]=s.srCascadeActive && !reuse;
-            s.srQueryApp[*oQuery]=s.srBudgetApp;
-            s.srQueryEpoch[*oQuery]=s.srBudgetEpoch;
+            spatialStamp(5);
+            s.spatialQueryMask[*oQuery]=spatialMask;
+            s.srQueryEpoch[*oQuery]=s.srModelEpoch;
 			s.pendingQueries.push_back( *oQuery );
 		}
 	}
