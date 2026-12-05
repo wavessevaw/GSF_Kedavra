@@ -7,6 +7,7 @@
 #include "kfg_analysis_timing.hpp"
 #include "kfg_resource_policy.hpp"
 #include "kfg_hud_file.hpp"
+#include "kfg_plan_bindings.hpp"
 #include "kfg.hpp"
 
 #include <algorithm>
@@ -670,18 +671,14 @@ namespace kfg
 
 	static void RecordPlan( CVulkanCmdBuffer *pCmd, const kfg_plan &plan, Resolve_t &r, uint32_t uFirst = 0, uint32_t uEnd = ~0u )
 	{
+        KfgPlanBindings<CVulkanTexture, KFG_MAX_SLOTS> bindings;
 		for ( uint32_t i = uFirst; i < std::min( plan.n, uEnd ); i++ )
 		{
 			const kfg_pass &pass = plan.pass[ i ];
 			pCmd->bindPipeline( g_device.pipeline( ShaderFor( pass.shader ) ) );
-			for ( uint32_t slot = 0; slot < KFG_MAX_SLOTS; slot++ )
-			{
-				CVulkanTexture *pTex = slot < pass.nslots ? ResolveRef( r, pass.slots[ slot ] ) : nullptr;
-				pCmd->bindTexture( slot, pTex );
-				pCmd->setTextureSrgb( slot, true );  // raw values, see RecordCopy
-				pCmd->setSamplerNearest( slot, ( pass.nearest_mask >> slot ) & 1u );
-				pCmd->setSamplerUnnormalized( slot, false );
-			}
+            bindings.bind(pCmd, pass.nearest_mask, [&](uint32_t slot) {
+                return slot < pass.nslots ? ResolveRef(r, pass.slots[slot]) : nullptr;
+            });
 			pCmd->bindTarget( ResolveRef( r, pass.dst ) );
 			UploadParams( pCmd, pass.params );
 			pCmd->dispatch( pass.groups[ 0 ], pass.groups[ 1 ] );
