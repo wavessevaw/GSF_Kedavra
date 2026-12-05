@@ -91,9 +91,6 @@ namespace kfg
 	gamescope::ConVar<std::string> cv_kfg_trace{ "kfg_trace", "", "CSV trace of every KMS flip while frame generation is on (kedavra/tools/kfg_pacing.py). Empty = off.", CopyTo( g_sTracePath ) };
 	gamescope::ConVar<std::string> cv_kfg_status{ "kfg_status", "", "JSON status file, rewritten once per second. Empty = $XDG_RUNTIME_DIR/kedavra-status.json.", CopyTo( g_sStatusPath ) };
 	gamescope::ConVar<bool> cv_kfg_blade{ "kfg_blade", false, "Kedavra Blade SDR surface reconstruction." };
-	gamescope::ConVar<int> cv_kfg_sr_pg2_detail{ "kfg_sr_pg2_detail", 2, "PG2 texture detail: 0 original, 1 soft, 2 default, 3 sharp." };
-	gamescope::ConVar<bool> cv_kfg_sr_light{ "kfg_sr_light", false, "Select SEP6 Light instead of the original Ultra reconstruction." };
-	gamescope::ConVar<bool> cv_kfg_sr_pg2{ "kfg_sr_pg2", true, "Experimental direct spatial pixel generation. false = original SR.8.1." };
 	gamescope::ConVar<bool> cv_kfg_debug_marker{ "kfg_debug_marker", false, "Mark generated frames with a corner square, for camera checks." };
 	gamescope::ConVar<int> cv_kfg_budget_us{ "kfg_budget_us", 4000, "GPU time of KEDAVRA passes per composite above which a frame counts as over budget." };
 	gamescope::ConVar<std::string> cv_kfg_post{ "kfg_post", "", "KEDAVRA filters on the frame each vblank shows, after generation (kfg_post.h), e.g. \"vibrance,cas=0.5,smaa\". Empty = off.", CopyTo( g_sPost ) };
@@ -204,9 +201,8 @@ namespace kfg
         gamescope::OwningRc<CVulkanTexture> pSrInverseOutput;
         uint64_t srCacheBuilds=0;
         uint32_t srModelApp=0;
-        bool srModelLight=false;
         uint64_t srModelEpoch=0, srQueryEpoch[k_uTimingSlots]={};
-        uint64_t srLightFrames=0, srUltraFrames=0;
+        uint64_t srReconstructionFrames=0;
         const char *srPathReason="off";
         bool srGpuOverBudget=false;
         uint8_t spatialQueryMask[k_uTimingSlots]={}; // SR, Focus after SR, Blade, Focus before SR
@@ -248,7 +244,6 @@ namespace kfg
         gamescope::Rc<CVulkanTexture> cachedSurface;
         CVulkanTexture *cachedInput = nullptr; // held by pLastShown while eligible
         bool cachedBlade = false, cachedFocus = false;
-        int cachedDetail = -1;
         std::string cachedPost;
         uint64_t bladeFrames = 0, lastBladeNs = 0, lastSrNs = 0, lastFocusNs = 0;
         uint32_t lastBladeApp = 0, lastSrApp = 0, lastFocusApp = 0;
@@ -1084,17 +1079,16 @@ namespace kfg
         kfg_params p={};
         p.dst_size[0]=1280;p.dst_size[1]=800;
         p.src_size[0]=1024;p.src_size[1]=640;
-        p.level=cv_kfg_sr_pg2.Get()?9:8;p.flags=3;
-        if(p.level==9)p.flags|=std::clamp(cv_kfg_sr_pg2_detail.Get(),0,3)<<8;
-        pCmd->bindPipeline(g_device.pipeline(s.srModelLight ? SHADER_TYPE_KFG_SEP6 : SHADER_TYPE_KFG_SR_MERGE));
+        p.level=9;p.flags=3|(2<<8);
+        pCmd->bindPipeline(g_device.pipeline(SHADER_TYPE_KFG_SEP6));
         SrBind(pCmd,0,layer.tex,true);
         for(uint32_t k=1;k<KFG_MAX_SLOTS;k++) pCmd->bindTexture(k,nullptr);
         pCmd->bindTarget(s.pSrInverseOutput.get());
-        UploadParams(pCmd,p);pCmd->dispatch(s.srModelLight ? 128 : 64,40);
+        UploadParams(pCmd,p);pCmd->dispatch(128,40);
         layer.tex=s.pSrInverseOutput.get();
         layer.scale={1.0f,1.0f};layer.filter=GamescopeUpscaleFilter::LINEAR;
         s.srCascadeActive=true;s.srCascadeFrames++;
-        if(s.srModelLight) ++s.srLightFrames; else ++s.srUltraFrames;
+        ++s.srReconstructionFrames;
         s.srPathReason="active";
         s.lastSrNs = get_time_in_nanos();
         s.lastSrApp = s.uPaintAppID;
@@ -1270,9 +1264,8 @@ namespace kfg
             srLive ? "true" : "false",
             kfg_post_after_generation(&s.post) && s.lastFocusApp == s.uPaintAppID && s.lastFocusNs && ulNow - s.lastFocusNs < 250000000 ? "true" : "false");
         fprintf(f, ",\"blade_active\":%s", cv_kfg_blade.Get() && s.lastBladeApp == s.uPaintAppID && s.lastBladeNs && ulNow - s.lastBladeNs < 250000000 ? "true" : "false");
-        fprintf(f, ",\"sr_dual_capable\":true,\"sr_light\":%s,\"sr_model_active\":\"%s\",\"sr_path_reason\":\"%s\",\"sr_light_frames\":%" PRIu64 ",\"sr_ultra_frames\":%" PRIu64 ",\"sr_gpu_over_budget\":%s",
-            s.srModelLight?"true":"false", srLive?(s.srModelLight?"light":"ultra"):"none",
-            s.srPathReason,s.srLightFrames,s.srUltraFrames,s.srGpuOverBudget?"true":"false");
+        fprintf(f, ",\"sr_single_capable\":true,\"sr_model_active\":\"%s\",\"sr_path_reason\":\"%s\",\"sr_reconstruction_frames\":%" PRIu64 ",\"sr_gpu_over_budget\":%s",
+            srLive?"sep6":"none",s.srPathReason,s.srReconstructionFrames,s.srGpuOverBudget?"true":"false");
         fprintf(f, ",\"gpu_sr_us_last\":%.3f,\"gpu_focus_chain_us_last\":%.3f,\"gpu_blade_us_last\":%.3f",
             s.srUs,s.focusUs,s.bladeUs);
         fprintf(f, ",\"blade_capable\":true,\"blade_enabled\":%s,\"blade_frames\":%" PRIu64 ",\"native_frame_ms\":[", cv_kfg_blade.Get()?"true":"false", s.bladeFrames);
@@ -1340,7 +1333,7 @@ namespace kfg
         const auto sr=SuperResolutionRequest();
         // Force one repaint on a model/lease transition, including FG OFF.
 		return RequestedMultiplier() > 1 || ( g_State.bInit && g_State.sched.state != KFG_STATE_OFF ) ||
-            sr.app != g_State.srModelApp || (sr.app && cv_kfg_sr_light.Get()!=g_State.srModelLight);
+            sr.app != g_State.srModelApp;
 	}
 
 	bool WantsComposite()
@@ -1385,16 +1378,13 @@ namespace kfg
 		s.srOutputWidth = outputWidth;
 		s.srOutputHeight = outputHeight;
         const auto sr = SuperResolutionRequest();
-        const bool light=sr.app && cv_kfg_sr_light.Get();
-        if (sr.app != s.srModelApp || s.srModelLight != light) {
+        if (sr.app != s.srModelApp) {
             s.filteredAt=-2;
             s.cachedSurface=nullptr;
             s.cachedInput=nullptr;
-            // Both shaders use the same output layout. Reuse its allocation
-            // across Light/Ultra; release it when the owning lease changes.
-            if(sr.app!=s.srModelApp) s.pSrInverseOutput=nullptr;
+            // Release the reconstruction surface when the owning lease changes.
+            s.pSrInverseOutput=nullptr;
             s.srModelApp=sr.app;
-            s.srModelLight=light;
             s.srCascadeActive=false;
             s.lastSrNs=0;
             s.lastBladeNs=0;
@@ -1803,14 +1793,13 @@ namespace kfg
         // spatial stack. A warp output may be overwritten, so texture identity
         // alone is insufficient: require an explicit hold or a known scene cut.
         const bool cacheable = bGenerate && bSizeOk && cascade && s.pLastShown &&
-            (!bPost || focusAfterSR) && !s.post.finish && (s.srModelLight || cv_kfg_sr_pg2.Get());
-        const int detail = cv_kfg_sr_pg2_detail.Get();
+            (!bPost || focusAfterSR) && !s.post.finish;
         auto *input = layer0.tex.get();
         const bool held = s.pending.show == KFG_SHOW_REPEAT || s.cutRepeat;
         const bool reuse = cacheable && !s.bNewSource && held && s.cachedInput == input &&
             s.filteredAt == s.nPendingVBlank - 1 && s.cachedPost == s.sPostSpec &&
             s.cachedFocus == focusAfterSR && s.cachedBlade == bBlade &&
-            s.cachedDetail == detail && s.cachedSurface;
+            s.cachedSurface;
         s.filteredAt = -2;
         uint8_t spatialMask=0;
         auto spatialStamp=[&](uint32_t n) {
@@ -1844,7 +1833,7 @@ namespace kfg
             spatialStamp(4);
             if(bBlade) {
                 auto before=s.bladeFrames;
-                RecordBlade(pCmd,s,layer0,cascade && (s.srModelLight || cv_kfg_sr_pg2.Get()),focused);
+                RecordBlade(pCmd,s,layer0,cascade,focused);
                 if(s.bladeFrames!=before) spatialMask|=4;
             }
             if (cacheable && focused == focusAfterSR && (!bBlade || layer0.tex.get() == s.bladeOutput.get())) {
@@ -1853,7 +1842,6 @@ namespace kfg
                 s.cachedFocus = focused;
                 s.cachedBlade = bBlade;
                 s.filteredAt = s.nPendingVBlank;
-                s.cachedDetail = detail;
                 s.cachedPost = s.sPostSpec;
             } else {
                 s.cachedSurface = nullptr;
