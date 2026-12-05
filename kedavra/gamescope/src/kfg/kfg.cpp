@@ -240,6 +240,9 @@ namespace kfg
         bool cutRepeat = false, unverified = false;
         bool bladePending = false;
         bool bladeRequested = false;
+        bool bladeRecorded = false, bladePresented = false;
+        bool bladePhase = false, bladeWithFocus = false;
+        uint64_t bladePresentedFrames=0;
         const char *bladePathReason="off";
         int64_t filteredAt = -2;
         uint64_t filteredReuse = 0;
@@ -1035,13 +1038,16 @@ namespace kfg
         cmd->setSamplerUnnormalized(slot,false);
     }
 
-    static void RecordBlade(CVulkanCmdBuffer *cmd, State_t &s, FrameInfo_t::Layer_t &layer,
+    static bool RecordBlade(CVulkanCmdBuffer *cmd, State_t &s, FrameInfo_t::Layer_t &layer,
                             bool phaseAligned, bool focused)
     {
         const uint32_t w=layer.tex->width(), h=layer.tex->height();
         if (!s.bladeOutput || s.bladeOutput->width()!=w || s.bladeOutput->height()!=h)
             s.bladeOutput=CreateImage(w,h,KFG_FORMAT_RGBA8);
-        if (!s.bladeOutput) { s.bladePathReason="allocation_failed"; return; }
+        if (!s.bladeOutput) { s.bladePathReason="allocation_failed"; return false; }
+        // Synchronize reads of the immediately preceding SR/Focus output, and
+        // previous writes to the reusable Blade target across submissions.
+        RecordHistoryBarrier(cmd);
         kfg_params p={};
         p.dst_size[0]=p.src_size[0]=w;
         p.dst_size[1]=p.src_size[1]=h;
@@ -1058,6 +1064,10 @@ namespace kfg
         s.bladePathReason="active";
         s.lastBladeNs = get_time_in_nanos();
         s.lastBladeApp = s.uPaintAppID;
+        s.bladeRecorded=true;
+        s.bladePhase=phaseAligned;
+        s.bladeWithFocus=focused;
+        return true;
     }
 
     static bool CanSrCascade(State_t &s, const FrameInfo_t::Layer_t &layer)
@@ -1266,7 +1276,8 @@ namespace kfg
         fprintf(f, ",\"sr_active\":%s,\"focus_active\":%s",
             srLive ? "true" : "false",
             kfg_post_after_generation(&s.post) && s.lastFocusApp == s.uPaintAppID && s.lastFocusNs && ulNow - s.lastFocusNs < 250000000 ? "true" : "false");
-        fprintf(f, ",\"blade_active\":%s,\"blade_path_reason\":\"%s\",\"blade_applied\":%s", cv_kfg_blade.Get() && s.bladeRequested && s.bladePending && s.lastBladeApp == s.uPaintAppID && s.lastBladeNs && ulNow - s.lastBladeNs < 250000000 ? "true" : "false", s.bladePathReason, s.bladeRequested?"true":"false");
+        fprintf(f, ",\"blade_active\":%s,\"blade_path_reason\":\"%s\",\"blade_applied\":%s", cv_kfg_blade.Get() && s.bladeRequested && s.bladePresented && s.lastBladeApp == s.uPaintAppID && s.lastBladeNs && ulNow - s.lastBladeNs < 250000000 ? "true" : "false", s.bladePathReason, s.bladeRequested?"true":"false");
+        fprintf(f, ",\"blade_presented_frames\":%" PRIu64 ",\"blade_phase\":%s,\"blade_with_focus\":%s", s.bladePresentedFrames,s.bladePhase?"true":"false",s.bladeWithFocus?"true":"false");
         fprintf(f, ",\"sr_single_capable\":true,\"sr_model_active\":\"%s\",\"sr_path_reason\":\"%s\",\"sr_reconstruction_frames\":%" PRIu64 ",\"sr_gpu_over_budget\":%s",
             srLive?"sep6":"none",s.srPathReason,s.srReconstructionFrames,s.srGpuOverBudget?"true":"false");
         fprintf(f, ",\"gpu_sr_us_last\":%.3f,\"gpu_focus_chain_us_last\":%.3f,\"gpu_blade_us_last\":%.3f",
@@ -1355,11 +1366,13 @@ namespace kfg
 		s.bPostPending = false;
         s.cutRepeat = s.unverified = false;
         s.bladePending=false;
+        s.bladeRecorded=false;
         const bool blade=cv_kfg_blade.Get();
         if (blade != s.bladeRequested) {
             // A standalone Blade toggle must schedule a new composite even
             // when FG and SR are off and the source is held.
             s.bladeRequested=blade;
+            s.bladePresented=false;
             s.lastBladeNs=0;
             s.bladeUs=-1;
             s.filteredAt=-2;
@@ -1432,6 +1445,7 @@ namespace kfg
 			}
 		}
         if(!s.srSelected) s.srCascadeActive=false;
+        if (s.srSelected) pFrameInfo->bRepeatFrame=false;
 		s.uPaintAppID = uAppID;
 
 		// The game's own frame rate is counted whether generation is on or not: the HUD and
@@ -1456,7 +1470,7 @@ namespace kfg
             ++s.ulSources;
         s.ulLastSourceNs = s.nativeCadence.lastNs;
         if (ulRefreshCycleNs) s.observedRefreshNs = ulRefreshCycleNs;
-        WriteStatus( s, ulNow );
+        // Status is published in OnPresented, after the final composite.
 		HudPoll( ulNow );
 		HudPushLayer( pFrameInfo );
 		if ( bSteamUI ) {
@@ -1465,6 +1479,9 @@ namespace kfg
 			return;
 		}
         if (blade) {
+            // Make the processed layer eligible for a real new composite even
+            // when the game presents a held source with frame generation off.
+            pFrameInfo->bRepeatFrame=false;
             if (!uAppID || !pFrameInfo->layers.count()) s.bladePathReason="waiting_surface";
             else if (pFrameInfo->blurLayer0 || pFrameInfo->bFadingOut) s.bladePathReason="transition";
             else {
@@ -1836,7 +1853,7 @@ namespace kfg
             spatialStamp(2); spatialStamp(3); spatialStamp(4);
             const uint64_t now = get_time_in_nanos();
             s.lastSrNs = now;
-            if (bBlade) { s.lastBladeNs = now; s.bladePathReason="active"; }
+            if (bBlade) { s.lastBladeNs = now; s.lastBladeApp=s.uPaintAppID; s.bladePathReason="active"; s.bladeRecorded=true; s.bladePhase=true; s.bladeWithFocus=focusAfterSR; }
             if (focusAfterSR) {
                 s.lastFocusNs = now;
                 s.pszFocusStatus = "processing";
@@ -1859,9 +1876,7 @@ namespace kfg
             if(focused) spatialMask|=2;
             spatialStamp(4);
             if(bBlade) {
-                auto before=s.bladeFrames;
-                RecordBlade(pCmd,s,layer0,cascade,focused);
-                if(s.bladeFrames!=before) spatialMask|=4;
+                if(RecordBlade(pCmd,s,layer0,cascade,focused)) spatialMask|=4;
             }
             if (cacheable && focused == focusAfterSR && (!bBlade || layer0.tex.get() == s.bladeOutput.get())) {
                 s.cachedInput = input;
@@ -1942,6 +1957,13 @@ namespace kfg
 	void OnPresented( bool bPresented )
 	{
 		State_t &s = g_State;
+        // A command recorded is not a displayed frame. Publish only after
+        // Present succeeds, including standalone/FG-off spatial composites.
+        s.bladePresented=bPresented && s.bladeRecorded && s.bladeRequested;
+        if (s.bladePresented) ++s.bladePresentedFrames;
+        else if(s.bladeRequested && s.bladePending && s.bladePathReason==std::string("active"))
+            s.bladePathReason="present_failed";
+        WriteStatus(s,get_time_in_nanos());
 		SubmitAnalysis( s );
 		if ( !s.bPending )
 			return;
