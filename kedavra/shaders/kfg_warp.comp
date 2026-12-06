@@ -50,14 +50,12 @@ vec4 sourceFlow(vec2 position, ivec2 grid)
 	return texelFetch(s_samplers[4], clamp(ivec2(floor(position * 0.25)), ivec2(0), grid - 1), 0);
 }
 
-// Screen-fixed strokes can be thinner than the motion block. Require two distinct
+// Screen-static_match strokes can be thinner than the motion block. Require two distinct
 // colours to agree in both real frames. A one-pixel outline may have its only
 // matching neighbour one pixel away; a two-pixel stroke may need the second tap.
-bool stableEdge(ivec2 p, ivec2 size, out vec3 color)
+bool stableEdge(ivec2 p, ivec2 size, vec3 a, vec3 b, out vec3 color)
 {
 	const vec3 tolerance = vec3(1.1 / 255.0);
-	vec3 a = texelFetch(s_samplers[0], p, 0).rgb;
-	vec3 b = texelFetch(s_samplers[1], p, 0).rgb;
 	if (any(greaterThan(abs(a - b), tolerance)))
 		return false;
 	color = mix(a, b, u_t);
@@ -104,9 +102,13 @@ void main()
 		// One step refined: average the vector here with the one where that step lands. A
 		// moving edge then splits between the two fields (lavapipe: best balance of camera
 		// worst frame against the climb sequence).
-		vec2 b1 = bp - (u_t - 0.5) * 0.25 * v0;
-		v0 = 0.5 * (v0 + texelFetch(s_samplers[2], clamp(ivec2(floor(b1 + 0.5)), ivec2(0), bsize - 1), 0).xy);
-		bp -= (u_t - 0.5) * 0.25 * v0;
+		// With zero motion the projected sample addresses the same texel.
+		// Retain the original arithmetic for all nonzero vectors.
+		if (v0 != vec2(0.0)) {
+			vec2 b1 = bp - (u_t - 0.5) * 0.25 * v0;
+			v0 = 0.5 * (v0 + texelFetch(s_samplers[2], clamp(ivec2(floor(b1 + 0.5)), ivec2(0), bsize - 1), 0).xy);
+			bp -= (u_t - 0.5) * 0.25 * v0;
+		}
 	}
 	ivec2 b0 = ivec2(floor(bp));
 	vec2 fr = bp - vec2(b0);
@@ -120,9 +122,15 @@ void main()
 	              any(notEqual(s01.xy, vec2(0))) || any(notEqual(s11.xy, vec2(0)));
 	bool marker = (u_flags & KFG_FLAG_DEBUG_MARKER) != 0 && p.x < 24 && p.y < 24;
 	vec3 stationary;
-	if (moving && !marker && (u_flags & (KFG_FLAG_PQ | KFG_FLAG_SCRGB)) == 0 && stableEdge(p, size, stationary)) {
-		imageStore(dst, p, vec4(stationary, 1.0));
-		return;
+	vec3 screenA = vec3(0.0), screenB = vec3(0.0);
+	bool haveScreenPair = moving && !marker && (u_flags & (KFG_FLAG_PQ | KFG_FLAG_SCRGB)) == 0;
+	if (haveScreenPair) {
+		screenA = texelFetch(s_samplers[0], p, 0).rgb;
+		screenB = texelFetch(s_samplers[1], p, 0).rgb;
+		if (stableEdge(p, size, screenA, screenB, stationary)) {
+			imageStore(dst, p, vec4(stationary, 1.0));
+			return;
+		}
 	}
 	vec4 sel;
 #ifdef KFG_EXPERIMENT_SOFT_SELECT
@@ -180,13 +188,24 @@ void main()
 	// stays where it is. Two reads gate it.
 	bool still = false;
 	if (pair && v != vec2(0.0) && still_near && spread2 >= 4.0) {
-		vec3 a0 = texelFetch(s_samplers[0], p, 0).rgb, b0 = texelFetch(s_samplers[1], p, 0).rgb;
+		// Reuse the exact screen-position RGB samples when stableEdge ran.
+		// HDR and marker paths retain the original lazy reads.
+		vec3 a0 = haveScreenPair ? screenA : texelFetch(s_samplers[0], p, 0).rgb;
+		vec3 b0 = haveScreenPair ? screenB : texelFetch(s_samplers[1], p, 0).rgb;
 		if (dot(abs(a0 - b0), vec3(1.0)) < 0.03) {
 			// Along each axis on its own: at a HUD's top row the vertical arm reaches the world.
-			float ezh = line_error(vec2(p), vec2(p), vec2(2.0, 0.0), size), ezv = line_error(vec2(p), vec2(p), vec2(0.0, 2.0), size);
-			float esh = line_error(pa, pb, vec2(2.0, 0.0), size), esv = line_error(pa, pb, vec2(0.0, 2.0), size);
-			// A tie goes to staying put: glyphs repeat, and the moved position often matches too.
-			if ((ezh < 0.015 && ezh <= esh) || (ezv < 0.015 && ezv <= esv)) {
+			// Preserve the original horizontal/vertical predicate and tie rule.
+			// A failed static threshold cannot benefit from the moved-position taps.
+			float ezh = line_error(vec2(p), vec2(p), vec2(2.0, 0.0), size);
+			bool static_match = false;
+			if (ezh < 0.015)
+				static_match = ezh <= line_error(pa, pb, vec2(2.0, 0.0), size);
+			if (!static_match) {
+				float ezv = line_error(vec2(p), vec2(p), vec2(0.0, 2.0), size);
+				if (ezv < 0.015)
+					static_match = ezv <= line_error(pa, pb, vec2(0.0, 2.0), size);
+			}
+			if (static_match) {
 				pa = vec2(p);
 				pb = vec2(p);
 				v = vec2(0.0);

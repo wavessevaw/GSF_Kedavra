@@ -15,18 +15,25 @@ layout(local_size_x = 8, local_size_y = 8) in;
 // where a texel is already a 4x4 pixel block and the window cost dominated the
 // analysis on the Deck (2.4 of 4.8 ms). Constant bounds keep both loops unrolled.
 // The block's own window does not move with the candidate: it is read once per search
-// (g_win) and only the displaced window is sampled per candidate, half the taps.
+// (shared halo) and only the displaced window is sampled per candidate.
 bool g_small = false;
 // Mean absolute luma difference under which a candidate is taken without searching further.
 const float k_good = 0.004;
-float g_win[25];
+// 24-float stride separates rows in the common 8x4 Wave32 layout.
+// Retain the original normalized linear sample even for out-of-image halo
+// coordinates: replacing it with a clamped texelFetch is a separate experiment.
+shared float g_ref[12][24];
 
-void load_window(int sa, vec2 q, ivec2 size)
+void load_window(int sa, ivec2 size)
 {
 	const int W = g_small ? 1 : 2;
-	for (int y = -W; y <= W; y++)
-		for (int x = -W; x <= W; x++)
-			g_win[(y + 2) * 5 + x + 2] = kfg_tap(sa, q + vec2(x, y), size).r;
+	const int dim = 8 + 2 * W;
+	ivec2 origin = ivec2(gl_WorkGroupID.xy) * 8;
+	for (int i = int(gl_LocalInvocationIndex); i < dim * dim; i += 64) {
+		int y = i / dim, x = i % dim;
+		g_ref[y][x] = kfg_tap(sa, vec2(origin + ivec2(x - W, y - W)), size).r;
+	}
+	barrier();
 }
 
 float sad_w(int sb, vec2 q, vec2 d, ivec2 size, const int W)
@@ -34,7 +41,7 @@ float sad_w(int sb, vec2 q, vec2 d, ivec2 size, const int W)
 	float e = 0.0;
 	for (int y = -W; y <= W; y++)
 		for (int x = -W; x <= W; x++)
-			e += abs(g_win[(y + 2) * 5 + x + 2] - kfg_tap(sb, q + vec2(x, y) + d, size).r);
+			e += abs(g_ref[int(gl_LocalInvocationID.y) + y + W][int(gl_LocalInvocationID.x) + x + W] - kfg_tap(sb, q + vec2(x, y) + d, size).r);
 	return e * (1.0 / float((2 * W + 1) * (2 * W + 1)));
 }
 
@@ -68,10 +75,13 @@ vec2 search_coarsest(int sa, int sb, vec2 q, ivec2 size, vec2 seeds[7], int nsee
 	best_cost = sad(sa, sb, q, vec2(0.0), size);
 	if (best_cost < k_good)
 		return vec2(0.0);  // static: no search (HUD, sky, a paused scene)
+	// Keep the raw SAD for the same predictor: the later penalty is unchanged.
+	float seedCosts[7];
 	float predictedCost = best_cost;
 	for (int i = 0; i < nseed; i++) {
 		// A temporal seed that already matches almost perfectly: the camera kept its motion.
 		float c = sad(sa, sb, q, seeds[i], size);
+		seedCosts[i] = c;
 		predictedCost = min(predictedCost, c);
 		if (c < k_good) {
 			best_cost = c;
@@ -93,7 +103,7 @@ vec2 search_coarsest(int sa, int sb, vec2 q, ivec2 size, vec2 seeds[7], int nsee
 	vec2 origin = vec2(0.0);
 	for (int i = 0; i < nseed; i++) {
 		vec2 o = i == nseed - 1 ? seeds[i] : seeds[0];  // the last seed is the global motion
-		float c = sad(sa, sb, q, seeds[i], size) + pen * (abs(seeds[i].x - o.x) + abs(seeds[i].y - o.y));
+		float c = seedCosts[i] + pen * (abs(seeds[i].x - o.x) + abs(seeds[i].y - o.y));
 		if (c < best_cost) {
 			best_cost = c;
 			best = seeds[i];
@@ -121,7 +131,6 @@ vec2 search(int sa, int sb, vec2 q, ivec2 size, vec2 preds[7], int npred, bool c
 	vec2 best = vec2(0.0);
 	float best_cost = 1e9;
 	vec2 base = preds[0];
-	load_window(sa, q, size);
 	if (coarsest) {
 		best = search_coarsest(sa, sb, q, size, preds, npred, best_cost);
 		base = best;
@@ -132,6 +141,22 @@ vec2 search(int sa, int sb, vec2 q, ivec2 size, vec2 preds[7], int npred, bool c
 		// texture) takes the camera motion when it fits as well.
 		vec2 origin = base;
 		for (int i = 0; i < npred; i++) {
+			// Earlier spatial predictors use the same penalty origin. The final
+			// camera predictor has a different origin; only skip it when it
+			// equals base (whose penalty was also zero). Keep strict tie order.
+			bool duplicate = false;
+			if (i < npred - 1) {
+				for (int m = 0; m < i; m++) {
+					if (preds[m] == preds[i]) {
+						duplicate = true;
+						break;
+					}
+				}
+			} else if (npred > 1 && preds[i] == base) {
+				duplicate = true;
+			}
+			if (duplicate)
+				continue;
 			vec2 o = i == npred - 1 ? preds[i] : base;
 			float c = sad(sa, sb, q, preds[i], size) + u_lambda * 0.1 * (abs(preds[i].x - o.x) + abs(preds[i].y - o.y));
 			if (c < best_cost) {
@@ -179,8 +204,7 @@ vec2 search(int sa, int sb, vec2 q, ivec2 size, vec2 preds[7], int npred, bool c
 void main()
 {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-	if (any(greaterThanEqual(p, u_dstSize)))
-		return;
+	const bool in_bounds = all(lessThan(p, u_dstSize));
 	ivec2 size = u_srcSize;            // luma size at this level == flow grid size
 	float scale = float(1 << u_level); // pixels per texel
 	vec2 q = vec2(p);
@@ -190,6 +214,7 @@ void main()
 	vec2 pf[7];
 	vec2 pb[7];
 	int npred = 0;
+	if (in_bounds) {
 	if (!coarsest) {
 		ivec2 csize = (u_dstSize + 1) / 2;
 		ivec2 cp = p / 2;
@@ -242,7 +267,17 @@ void main()
 		npred = 7;
 	}
 
-	vec2 fwd = search(0, 1, q, size, pf, npred, coarsest);
-	vec2 bwd = search(1, 0, q, size, pb, npred, coarsest);
-	imageStore(dst, p, vec4(fwd * scale, bwd * scale));
+	}
+	// All lanes, including the partial edge workgroups, reach all three
+	// barriers. No lane may overwrite A's halo while another still reads it.
+	load_window(0, size);
+	vec2 fwd = vec2(0.0);
+	if (in_bounds)
+		fwd = search(0, 1, q, size, pf, npred, coarsest);
+	barrier();
+	load_window(1, size);
+	if (in_bounds) {
+		vec2 bwd = search(1, 0, q, size, pb, npred, coarsest);
+		imageStore(dst, p, vec4(fwd * scale, bwd * scale));
+	}
 }
