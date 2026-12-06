@@ -10,6 +10,9 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 ivec2 lsize;
+shared uint repairNeedsNeighbours[64];
+shared uint repairCount;
+shared vec4 repairTile[10][10];
 
 float cost(vec2 c1, vec2 v)
 {
@@ -63,21 +66,59 @@ float consistency(vec2 cpix, vec2 v, ivec2 fsize)
 // eight disagreements and is replaced by its neighbours' vector as soon as that matches
 // about as well; a real motion edge keeps its vectors, since the other side's vector does
 // not match there. Static blocks (HUD) stay static: their zero vector matches far better.
-void repair(ivec2 p, vec2 c1)
+void repair(ivec2 p, vec2 c1, bool inBounds)
 {
 	ivec2 bsize = u_dstSize;
+	uint lid = gl_LocalInvocationIndex;
+	ivec2 local = ivec2(gl_LocalInvocationID.xy);
+	ivec2 origin = ivec2(gl_WorkGroupID.xy) * 8;
 	vec4 nb[9];
-	// The existing good-match predicate needs only the centre. Do not fetch
-	// eight neighbours for a block that would be copied through anyway.
-	nb[4] = texelFetch(s_samplers[2], p, 0);
-	if (nb[4].w < 0.02) {
-		imageStore(dst, p, nb[4]);
+	// All valid lanes read their centre once. Invalid lanes never sample or write
+	// outside the dispatch domain, but participate in every uniform barrier.
+	vec4 center = vec4(0.0);
+	if (inBounds)
+		center = texelFetch(s_samplers[2], p, 0);
+	bool needs = inBounds && !(center.w < 0.02);
+	repairNeedsNeighbours[lid] = needs ? 1u : 0u;
+	repairTile[local.y + 1][local.x + 1] = center;
+	barrier();
+	if (lid == 0u) {
+		uint count = 0u;
+		for (uint i = 0u; i < 64u; ++i)
+			count += repairNeedsNeighbours[i];
+		repairCount = count;
+	}
+	barrier();
+	// If few lanes need neighbours, keep the original private-window path.
+	// Dense groups reuse the already loaded 8x8 centres and load only the
+	// 36 halo cells plus missing centres at partial dispatch edges.
+	// 8*8 reads versus at most 36 halo reads: threshold is a hypothesis.
+	if (repairCount >= 8u) {
+		for (int i = int(lid); i < 100; i += 64) {
+			ivec2 t = ivec2(i % 10, i / 10);
+			ivec2 pos = origin + t - 1;
+			bool interior = all(greaterThan(t, ivec2(0))) && all(lessThan(t, ivec2(9)));
+			if (!interior || any(greaterThanEqual(pos, bsize)))
+				repairTile[t.y][t.x] = texelFetch(s_samplers[2], clamp(pos, ivec2(0), bsize - 1), 0);
+		}
+		barrier();
+	}
+	if (!inBounds)
+		return;
+	if (!needs) {
+		imageStore(dst, p, center);
 		return;
 	}
+	nb[4] = center;
 	float spread2 = 0.0;
 	for (int i = 0; i < 9; i++) {
-		if (i != 4)
-			nb[i] = texelFetch(s_samplers[2], clamp(p + ivec2(i % 3 - 1, i / 3 - 1), ivec2(0), bsize - 1), 0);
+		if (i == 4)
+			continue;
+		ivec2 d = ivec2(i % 3 - 1, i / 3 - 1);
+		if (repairCount >= 8u)
+			nb[i] = repairTile[local.y + d.y + 1][local.x + d.x + 1];
+		else
+			nb[i] = texelFetch(s_samplers[2], clamp(p + d, ivec2(0), bsize - 1), 0);
 	}
 	// Load all neighbours first: nb[4] was uninitialized for i=0..3.
 	for (int i = 0; i < 9; i++) {
@@ -127,13 +168,14 @@ void repair(ivec2 p, vec2 c1)
 void main()
 {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-	if (any(greaterThanEqual(p, u_dstSize)))
-		return;
+	bool inBounds = all(lessThan(p, u_dstSize));
 	lsize = u_srcSize;
 	if ((u_flags & KFG_FLAG_REPAIR) != 0) {
-		repair(p, vec2(2 * p) + vec2(0.5));
+		repair(p, vec2(2 * p) + vec2(0.5), inBounds);
 		return;
 	}
+	if (!inBounds)
+		return;
 	ivec2 fsize = u_dstSize;
 	vec2 cpix = vec2(4 * p) + vec2(1.5);   // block centre in pixels
 	vec2 c1 = vec2(2 * p) + vec2(0.5);     // same point in level-1 texels
