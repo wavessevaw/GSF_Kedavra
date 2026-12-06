@@ -159,8 +159,8 @@ void main()
 	// goes to. (A second step, from there, measured no better and cost a HUD scene at x3.75
 	// 0.1 dB.) They pay a fee, so they win only where the motion changes over that
 	// distance, and not for content entering or leaving the frame (clamped edge flow there).
-	cand[10] = flow_at(cpix - u_t * cand[1], fsize).xy;
-	cand[11] = -flow_at(cpix + (1.0 - u_t) * cand[2], fsize).zw;
+	cand[10] = cand[1] == vec2(0.0) ? cand[1] : flow_at(cpix - u_t * cand[1], fsize).xy;
+	cand[11] = cand[2] == vec2(0.0) ? cand[2] : -flow_at(cpix + (1.0 - u_t) * cand[2], fsize).zw;
 	{
 		const vec2 full = vec2(2 * lsize);  // analysis pixels
 		const vec2 q[4] = vec2[4](cpix - u_t * cand[1], cpix + (1.0 - u_t) * cand[2], cpix - u_t * cand[10], cpix + (1.0 - u_t) * cand[11]);
@@ -180,7 +180,8 @@ void main()
 	// once (raw[] keeps its match error, match[] that plus consistency; the fees differ).
 	float raw[12], match[12];
 	raw[0] = cost(c1, vec2(0.0));
-	match[0] = raw[0] + consistency(cpix, vec2(0.0), fsize);
+	// At zero displacement both flow_at calls resolve to the already loaded f.
+	match[0] = raw[0] + 0.003 * min(min(length(f.xy), length(-f.zw)), 10.0);
 	vec2 best = vec2(0.0);
 	float best_cost = match[0] - 0.004; // static pixels (HUD) stay static on ties
 	float best_raw = raw[0];
