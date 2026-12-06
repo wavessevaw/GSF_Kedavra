@@ -135,6 +135,22 @@ vec2 search(int sa, int sb, vec2 q, ivec2 size, vec2 preds[7], int npred, bool c
 		// texture) takes the camera motion when it fits as well.
 		vec2 origin = base;
 		for (int i = 0; i < npred; i++) {
+			// Earlier spatial predictors use the same penalty origin. The final
+			// camera predictor has a different origin; only skip it when it
+			// equals base (whose penalty was also zero). Keep strict tie order.
+			bool duplicate = false;
+			if (i < npred - 1) {
+				for (int m = 0; m < i; m++) {
+					if (preds[m] == preds[i]) {
+						duplicate = true;
+						break;
+					}
+				}
+			} else if (npred > 1 && preds[i] == base) {
+				duplicate = true;
+			}
+			if (duplicate)
+				continue;
 			vec2 o = i == npred - 1 ? preds[i] : base;
 			float c = sad(sa, sb, q, preds[i], size) + u_lambda * 0.1 * (abs(preds[i].x - o.x) + abs(preds[i].y - o.y));
 			if (c < best_cost) {
