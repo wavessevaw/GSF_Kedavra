@@ -14,26 +14,35 @@ layout(local_size_x = 8, local_size_y = 8) in;
 // SAD window: 5x5 texels on the coarse levels, 3x3 on the finest searched level (2),
 // where a texel is already a 4x4 pixel block and the window cost dominated the
 // analysis on the Deck (2.4 of 4.8 ms). Constant bounds keep both loops unrolled.
-// The block's own window does not move with the candidate: it is read once per search
-// (shared halo) and only the displaced window is sampled per candidate.
+// Both directions share one tile. Fractional or distant candidates retain the
+// original texture sampler and its border and interpolation behavior.
 bool g_small = false;
 // Mean absolute luma difference under which a candidate is taken without searching further.
 const float k_good = 0.004;
-// 24-float stride separates rows in the common 8x4 Wave32 layout.
-// Retain the original normalized linear sample even for out-of-image halo
-// coordinates: replacing it with a clamped texelFetch is a separate experiment.
-shared float g_ref[12][24];
+// 8 output blocks + six displacement texels and two support texels on each side.
+shared vec2 latticeTile[24][24];
 
-void load_window(int sa, ivec2 size)
+void load_lattice(ivec2 size)
 {
-	const int W = g_small ? 1 : 2;
-	const int dim = 8 + 2 * W;
-	ivec2 origin = ivec2(gl_WorkGroupID.xy) * 8;
-	for (int i = int(gl_LocalInvocationIndex); i < dim * dim; i += 64) {
-		int y = i / dim, x = i % dim;
-		g_ref[y][x] = kfg_tap(sa, vec2(origin + ivec2(x - W, y - W)), size).r;
+	ivec2 origin = ivec2(gl_WorkGroupID.xy) * 8 - 8;
+	for (int i = int(gl_LocalInvocationIndex); i < 576; i += 64) {
+		ivec2 t = ivec2(i % 24, i / 24);
+		vec2 p = vec2(origin + t);
+		latticeTile[t.y][t.x] = vec2(kfg_tap(0, p, size).r, kfg_tap(1, p, size).r);
 	}
 	barrier();
+}
+
+float tile_sad(int sa, int sb, ivec2 d, const int W)
+{
+	ivec2 c = ivec2(gl_LocalInvocationID.xy) + 8;
+	float e = 0.0;
+	for (int y = -W; y <= W; y++)
+		for (int x = -W; x <= W; x++) {
+			ivec2 t = c + ivec2(x, y);
+			e += abs(latticeTile[t.y][t.x][sa] - latticeTile[t.y + d.y][t.x + d.x][sb]);
+		}
+	return e * (1.0 / float((2 * W + 1) * (2 * W + 1)));
 }
 
 float sad_w(int sb, vec2 q, vec2 d, ivec2 size, const int W)
@@ -41,12 +50,14 @@ float sad_w(int sb, vec2 q, vec2 d, ivec2 size, const int W)
 	float e = 0.0;
 	for (int y = -W; y <= W; y++)
 		for (int x = -W; x <= W; x++)
-			e += abs(g_ref[int(gl_LocalInvocationID.y) + y + W][int(gl_LocalInvocationID.x) + x + W] - kfg_tap(sb, q + vec2(x, y) + d, size).r);
+			e += abs(latticeTile[int(gl_LocalInvocationID.y) + y + 8][int(gl_LocalInvocationID.x) + x + 8][1 - sb] - kfg_tap(sb, q + vec2(x, y) + d, size).r);
 	return e * (1.0 / float((2 * W + 1) * (2 * W + 1)));
 }
 
 float sad(int sa, int sb, vec2 q, vec2 d, ivec2 size)
 {
+	if (all(lessThanEqual(abs(d), vec2(6.0))) && d == trunc(d))
+		return g_small ? tile_sad(sa, sb, ivec2(d), 1) : tile_sad(sa, sb, ivec2(d), 2);
 	return g_small ? sad_w(sb, q, d, size, 1) : sad_w(sb, q, d, size, 2);
 }
 
@@ -268,14 +279,12 @@ void main()
 	}
 
 	}
-	// All lanes, including the partial edge workgroups, reach all three
-	// barriers. No lane may overwrite A's halo while another still reads it.
-	load_window(0, size);
+	// Edge lanes also load and synchronize the tile before any lane searches.
+	load_lattice(size);
 	vec2 fwd = vec2(0.0);
 	if (in_bounds)
 		fwd = search(0, 1, q, size, pf, npred, coarsest);
-	barrier();
-	load_window(1, size);
+
 	if (in_bounds) {
 		vec2 bwd = search(1, 0, q, size, pb, npred, coarsest);
 		imageStore(dst, p, vec4(fwd * scale, bwd * scale));

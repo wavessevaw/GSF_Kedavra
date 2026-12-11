@@ -10,10 +10,6 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 ivec2 lsize;
-shared uint repairNeedsNeighbours[64];
-shared uint repairCount;
-shared vec4 repairTile[10][10];
-
 float cost(vec2 c1, vec2 v)
 {
 	// c1: block centre in level-1 texels; v: candidate motion in pixels.
@@ -69,42 +65,11 @@ float consistency(vec2 cpix, vec2 v, ivec2 fsize)
 void repair(ivec2 p, vec2 c1, bool inBounds)
 {
 	ivec2 bsize = u_dstSize;
-	uint lid = gl_LocalInvocationIndex;
-	ivec2 local = ivec2(gl_LocalInvocationID.xy);
-	ivec2 origin = ivec2(gl_WorkGroupID.xy) * 8;
-	vec4 nb[9];
-	// All valid lanes read their centre once. Invalid lanes never sample or write
-	// outside the dispatch domain, but participate in every uniform barrier.
-	vec4 center = vec4(0.0);
-	if (inBounds)
-		center = texelFetch(s_samplers[2], p, 0);
-	bool needs = inBounds && !(center.w < 0.02);
-	repairNeedsNeighbours[lid] = needs ? 1u : 0u;
-	repairTile[local.y + 1][local.x + 1] = center;
-	barrier();
-	if (lid == 0u) {
-		uint count = 0u;
-		for (uint i = 0u; i < 64u; ++i)
-			count += repairNeedsNeighbours[i];
-		repairCount = count;
-	}
-	barrier();
-	// If few lanes need neighbours, keep the original private-window path.
-	// Dense groups reuse the already loaded 8x8 centres and load only the
-	// 36 halo cells plus missing centres at partial dispatch edges.
-	// 8*8 reads versus at most 36 halo reads: threshold is a hypothesis.
-	if (repairCount >= 8u) {
-		for (int i = int(lid); i < 100; i += 64) {
-			ivec2 t = ivec2(i % 10, i / 10);
-			ivec2 pos = origin + t - 1;
-			bool interior = all(greaterThan(t, ivec2(0))) && all(lessThan(t, ivec2(9)));
-			if (!interior || any(greaterThanEqual(pos, bsize)))
-				repairTile[t.y][t.x] = texelFetch(s_samplers[2], clamp(pos, ivec2(0), bsize - 1), 0);
-		}
-		barrier();
-	}
 	if (!inBounds)
 		return;
+	vec4 nb[9];
+	vec4 center = texelFetch(s_samplers[2], p, 0);
+	bool needs = !(center.w < 0.02);
 	if (!needs) {
 		imageStore(dst, p, center);
 		return;
@@ -115,10 +80,7 @@ void repair(ivec2 p, vec2 c1, bool inBounds)
 		if (i == 4)
 			continue;
 		ivec2 d = ivec2(i % 3 - 1, i / 3 - 1);
-		if (repairCount >= 8u)
-			nb[i] = repairTile[local.y + d.y + 1][local.x + d.x + 1];
-		else
-			nb[i] = texelFetch(s_samplers[2], clamp(p + d, ivec2(0), bsize - 1), 0);
+		nb[i] = texelFetch(s_samplers[2], clamp(p + d, ivec2(0), bsize - 1), 0);
 	}
 	// Load all neighbours first: nb[4] was uninitialized for i=0..3.
 	for (int i = 0; i < 9; i++) {
@@ -227,7 +189,12 @@ void main()
 	vec2 best = vec2(0.0);
 	float best_cost = match[0] - 0.004; // static pixels (HUD) stay static on ties
 	float best_raw = raw[0];
-	for (int i = 1; i < 12; i++) {
+	// A uniform neighbourhood supplies the same motion in all eleven slots.
+	// Candidate 1 pays zero fee, so every later copy is dominated on ties.
+	bool uniformMotion = true;
+	for (int i = 2; i < 12; i++)
+		uniformMotion = uniformMotion && cand[i] == cand[1];
+	for (int i = 1; i < (uniformMotion ? 2 : 12); i++) {
 		int same = -1;
 		for (int m = 0; m < i; m++)
 			same = (same < 0 && cand[m] == cand[i]) ? m : same;
@@ -265,8 +232,8 @@ void main()
 			const vec2 n2 = texelFetch(s_samplers[2], clamp(p + 2 * offs[k - 3], ivec2(0), fsize - 1), 0).xy;
 			if (length(n - n2) < 6.0) {
 				best = n;
-				best_cost = match[k] + 0.01;  // matched across the edge: no sub-pixel refinement
-				best_raw = raw[k];
+				best_cost = match[uniformMotion ? 1 : k] + 0.01;  // matched across the edge: no sub-pixel refinement
+				best_raw = raw[uniformMotion ? 1 : k];
 			}
 		}
 	}
