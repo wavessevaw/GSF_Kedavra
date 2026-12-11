@@ -8,6 +8,7 @@
 #include "kfg_analysis_timing.hpp"
 #include "kfg_resource_policy.hpp"
 #include "kfg_plan_bindings.hpp"
+#include "kfg_hud_file.hpp"
 #include "kfg.hpp"
 
 #include <algorithm>
@@ -308,6 +309,8 @@ namespace kfg
 		uint64_t ulLastPollNs = 0;
 		int64_t nMtimeNs = -1;
         std::string sPath;
+        KfgHudFile file{nullptr, &std::fclose};
+        struct stat identity{};
 		bool bVisible = false;
 		bool bUpload = false;  // pixels changed, copy them in the next composite
 	};
@@ -325,6 +328,7 @@ namespace kfg
 		h.ulLastPollNs = ulNow;
 		const std::string sPath = CvarCopy( g_sHudPath );
         if (sPath != h.sPath) {
+            h.file.reset();
             h.sPath = sPath;
             h.nMtimeNs = -1;
             h.bVisible = h.bUpload = false;
@@ -340,6 +344,7 @@ namespace kfg
 		{
 			h.bVisible = false;
             h.nMtimeNs = -1;
+            h.file.reset();
 			return;
 		}
 		const int64_t nMtime = int64_t( st.st_mtim.tv_sec ) * 1'000'000'000ll + st.st_mtim.tv_nsec;
@@ -350,20 +355,26 @@ namespace kfg
 		{
 			h.bVisible = false;  // the plugin stopped refreshing it
             h.nMtimeNs = -1;
+            h.file.reset();
 			return;
 		}
-		if ( nMtime == h.nMtimeNs )
+		// The Pro producer atomically replaces changed images and touches
+		// unchanged ones. Custom kfg_hud paths retain mtime-based reads.
+		const bool immutable = sPath == "/dev/shm/gfg-extreme-hud.raw";
+		if ( immutable && h.bVisible && h.file && KfgHudSameFile(st, h.identity) )
+			return;
+		if ( !immutable && nMtime == h.nMtimeNs )
 			return;
 
-		FILE *f = fopen( sPath.c_str(), "rb" );
-		if ( !f )
+		KfgHudFile f{fopen( sPath.c_str(), "rb" ), &std::fclose};
+		if ( !f || fstat(fileno(f.get()), &st) != 0 )
 			return;
 		uint32_t hdr[ 8 ] = {};
-		bool bOk = fread( hdr, sizeof( hdr ), 1, f ) == 1 && hdr[ 0 ] == k_uHudMagic && hdr[ 1 ] == 1;
+		bool bOk = fread( hdr, sizeof( hdr ), 1, f.get() ) == 1 && hdr[ 0 ] == k_uHudMagic && hdr[ 1 ] == 1;
 		const uint64_t ulBytes = uint64_t( hdr[ 2 ] ) * hdr[ 3 ] * 4u;
 		if ( bOk && ( hdr[ 2 ] == 0 || hdr[ 3 ] == 0 ) )
 		{
-			fclose( f );
+			h.file.reset();
 			h.nMtimeNs = nMtime;
 			h.bVisible = h.bUpload = false;
             h.pTex = nullptr;
@@ -376,9 +387,8 @@ namespace kfg
 		if ( bOk )
 		{
 			px.resize( ulBytes );
-			bOk = fread( px.data(), 1, ulBytes, f ) == ulBytes;
+			bOk = fread( px.data(), 1, ulBytes, f.get() ) == ulBytes;
 		}
-		fclose( f );
 		if ( !bOk )
 			return;
         const bool newTexture = !h.pTex || h.uWidth != hdr[2] || h.uHeight != hdr[3];
@@ -400,6 +410,7 @@ namespace kfg
 		h.nMtimeNs = nMtime;
         // Python touches the file to keep an unchanged HUD alive. An identical
         // bitmap needs no GPU transfer, even if its geometry or input mode changed.
+        if (immutable) { h.identity = st; h.file = std::move(f); }
         const bool changed = newTexture || px != h.pixels;
         h.bUpload = KfgHudNeedsUpload(h.bUpload, newTexture, changed);
         if (changed) h.pixels = std::move(px);
