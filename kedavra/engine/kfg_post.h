@@ -23,6 +23,7 @@
 #ifndef KFG_POST_H
 #define KFG_POST_H
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -233,6 +234,16 @@ static inline kfg_pass *kfg_post_pass(kfg_plan *p, enum kfg_shader sh, kfg_image
 	x->params.src_size[1] = x->params.full_size[1] = (int32_t)h;
 	kfg_set_domain(x, full, 8, 8);
 	return x;
+}
+
+// The post plan starts at ring zero. A second target is needed only if a
+// pass writes ring one. SMAA edge and weight passes have their own images.
+static inline bool kfg_post_uses_second_target(const kfg_plan *plan)
+{
+	for (uint32_t i = 0; i < plan->n; ++i)
+		if (plan->pass[i].dst.role == KFG_ROLE_POST && plan->pass[i].dst.ring == 1)
+			return true;
+	return false;
 }
 
 // Filter passes for a w x h frame. grain_phase in [0, 1) moves the film grain each frame.

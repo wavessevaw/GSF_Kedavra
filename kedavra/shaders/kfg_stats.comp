@@ -174,9 +174,14 @@ void main()
 	float bad = 0.0, mc = 0.0, zero = 0.0, inc = 0.0, n = 0.0;
 	ivec2 cell = ivec2(int(lid) % 16, int(lid) / 16);
     ivec2 start = size * cell / 16, end = size * (cell + 1) / 16;
-    for (int y = start.y; y < end.y; ++y) for (int x = start.x; x < end.x; ++x) {
+    for (int y = start.y; y < end.y; ++y) {
+        if (start.x >= end.x)
+            continue;
+        // The previous right neighbour is the current vector. Keep the
+        // exact FP operations and accumulation order of the cut detector.
+        vec2 f = texelFetch(s_samplers[2], ivec2(start.x, y), 0).xy * 0.25;
+        for (int x = start.x; x < end.x; ++x) {
         ivec2 q = ivec2(x, y);
-        vec2 f = texelFetch(s_samplers[2], q, 0).xy * 0.25; // pixels -> level-2 texels
 		float a = texelFetch(s_samplers[0], q, 0).r;
 		float e_mc = abs(a - kfg_tap(1, vec2(q) + f, size).r);
 		float e_zero = abs(a - texelFetch(s_samplers[1], q, 0).r);
@@ -190,6 +195,8 @@ void main()
 		zero += e_zero;
 		bad += e_mc > 0.1 ? 1.0 : 0.0;
 		n += 1.0;
+        f = f1;
+        }
 	}
 	// Distributed support for motion; a single static HUD or a coincidentally
     // matching block cannot certify a moving scene.

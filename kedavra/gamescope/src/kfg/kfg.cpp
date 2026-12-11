@@ -7,6 +7,7 @@
 #include "kfg_present_match.hpp"
 #include "kfg_analysis_timing.hpp"
 #include "kfg_resource_policy.hpp"
+#include "kfg_plan_bindings.hpp"
 #include "kfg.hpp"
 
 #include <algorithm>
@@ -806,18 +807,14 @@ namespace kfg
 
 	static void RecordPlan( CVulkanCmdBuffer *pCmd, const kfg_plan &plan, Resolve_t &r, uint32_t uFirst = 0, uint32_t uEnd = ~0u )
 	{
+        KfgPlanBindings<CVulkanTexture, KFG_MAX_SLOTS> bindings;
 		for ( uint32_t i = uFirst; i < std::min( plan.n, uEnd ); i++ )
 		{
 			const kfg_pass &pass = plan.pass[ i ];
 			pCmd->bindPipeline( g_device.pipeline( ShaderFor( pass.shader ) ) );
-			for ( uint32_t slot = 0; slot < KFG_MAX_SLOTS; slot++ )
-			{
-				CVulkanTexture *pTex = slot < pass.nslots ? ResolveRef( r, pass.slots[ slot ] ) : nullptr;
-				pCmd->bindTexture( slot, pTex );
-				pCmd->setTextureSrgb( slot, true );  // raw values, see RecordCopy
-				pCmd->setSamplerNearest( slot, ( pass.nearest_mask >> slot ) & 1u );
-				pCmd->setSamplerUnnormalized( slot, false );
-			}
+            bindings.bind(pCmd, pass.nearest_mask, [&](uint32_t slot) {
+                return slot < pass.nslots ? ResolveRef(r, pass.slots[slot]) : nullptr;
+            });
 			pCmd->bindTarget( ResolveRef( r, pass.dst ) );
 			UploadParams( pCmd, pass.params );
 			pCmd->dispatch( pass.groups[ 0 ], pass.groups[ 1 ] );
@@ -906,15 +903,15 @@ namespace kfg
 		}
 	}
 
-	static bool EnsurePostImages( State_t &s, uint32_t uWidth, uint32_t uHeight, bool bSmaa, int nTransfer )
+	static bool EnsurePostImages( State_t &s, uint32_t uWidth, uint32_t uHeight, bool bSmaa, bool secondTarget, int nTransfer )
 	{
 		if ( s.uPostWidth != uWidth || s.uPostHeight != uHeight || !s.pPost[ 0 ] || s.nPostTransfer != nTransfer )
 		{
 			s.pSmaaEdges = s.pSmaaWeights = nullptr;
 			s.nPostTransfer = nTransfer;
 			s.pPost[ 0 ] = CreateImage( uWidth, uHeight, kfg_color_format( nTransfer ) );
-			s.pPost[ 1 ] = CreateImage( uWidth, uHeight, kfg_color_format( nTransfer ) );
-			if ( !s.pPost[ 0 ] || !s.pPost[ 1 ] )
+			s.pPost[ 1 ] = nullptr;
+			if ( !s.pPost[ 0 ] )
 			{
 				s.pPost[ 0 ] = s.pPost[ 1 ] = nullptr;
 				s.uPostWidth = s.uPostHeight = 0;
@@ -923,6 +920,14 @@ namespace kfg
 			s.uPostWidth = uWidth;
 			s.uPostHeight = uHeight;
 		}
+		if ( secondTarget && !s.pPost[ 1 ] )
+		{
+			s.pPost[ 1 ] = CreateImage( uWidth, uHeight, kfg_color_format( nTransfer ) );
+			if ( !s.pPost[ 1 ] )
+				return false;
+		}
+		else if ( !secondTarget )
+			s.pPost[ 1 ] = nullptr;
 		if ( !bSmaa )
 			return true;
 		if ( !s.pSmaaEdges || !s.pSmaaWeights )
@@ -995,7 +1000,14 @@ namespace kfg
 			s.ulPostSkipped++;
 			return false;
 		}
-		if ( !EnsurePostImages( s, uWidth, uHeight, post.aa == KFG_AA_SMAA, nTransfer ) )
+		// Film grain moves with time, like SweetFX's Timer * 0.0022337 (Timer in ms).
+		const double flMs = double( get_time_in_nanos() ) / 1e6;
+		const float flPhase = float( std::fmod( flMs * 0.0022337, 1.0 ) );
+		kfg_plan plan;
+		const int nRing = kfg_plan_post( &plan, uWidth, uHeight, &post, flPhase );
+		if ( nRing < 0 )
+			return false;
+		if ( !EnsurePostImages( s, uWidth, uHeight, post.aa == KFG_AA_SMAA, kfg_post_uses_second_target( &plan ), nTransfer ) )
 		{
 			s.ulPostSkipped++;
 			s.pszLastProblem = "post_allocation_failed";
@@ -1005,13 +1017,6 @@ namespace kfg
 		if ( post.aa == KFG_AA_SMAA )
 			RecordSmaaUpload( pCmd, s );
 		RecordHistoryBarrier( pCmd );  // the post images were last written by the previous composite
-		// Film grain moves with time, like SweetFX's Timer * 0.0022337 (Timer in ms).
-		const double flMs = double( get_time_in_nanos() ) / 1e6;
-		const float flPhase = float( std::fmod( flMs * 0.0022337, 1.0 ) );
-		kfg_plan plan;
-		const int nRing = kfg_plan_post( &plan, uWidth, uHeight, &post, flPhase );
-		if ( nRing < 0 )
-			return false;
 		Resolve_t r = { &s, nullptr, s.uNextOutput, layer0.tex.get() };
 		RecordPlan( pCmd, plan, r );
 		if ( pInto )
