@@ -1882,14 +1882,20 @@ namespace kfg
             s.filteredAt = s.nPendingVBlank;
             ++s.filteredReuse;
         } else {
+            // Blade must see the actual input, including native / SR fallback
+            // Focus. A configured filter may have failed to allocate a target.
+            bool focused = false;
             if(bPost && !s.bShownFiltered && !focusAfterSR) {
-                if(RecordPost(pCmd,s,layer0) && kfg_post_after_generation(&s.post)) spatialMask|=8;
+                focused = RecordPost(pCmd,s,layer0) && kfg_post_after_generation(&s.post);
+                if(focused) spatialMask|=8;
             }
             spatialStamp(2);
             if(cascade) { RecordSrCascade(pCmd,s,layer0); spatialMask|=1; }
             spatialStamp(3);
-            bool focused = focusAfterSR && RecordPost(pCmd,s,layer0);
-            if(focused) spatialMask|=2;
+            if(focusAfterSR) {
+                focused = RecordPost(pCmd,s,layer0);
+                if(focused) spatialMask|=2;
+            }
             spatialStamp(4);
             if(bBlade) {
                 if(RecordBlade(pCmd,s,layer0,cascade,focused)) spatialMask|=4;

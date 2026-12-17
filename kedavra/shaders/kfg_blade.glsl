@@ -166,6 +166,19 @@ void bladeStore() {
             float ry=sign(cy)*max(0.,min(abs(cy),min(sign(cy)*(v2.w-.5*(v1.z+v3.w)),sign(cy)*(v3.x-.5*(v2.x+v4.y)))));
             correction=(rx*abs(rx)+ry*abs(ry))/(abs(rx)+abs(ry)+.002);
         }
+        // A 5:4 fit can try to undo Focus. Keep Blade's existing 16%
+        // near-band term and accept only reinforcing fit residuals, up to
+        // another such term. Limit excursions on the already sharpened input.
+        // On native surfaces keep the ridge estimator but veto opposite signs.
+        if ((u_flags&2)!=0) {
+            if ((u_flags&1)!=0) {
+                float band=clamp(.16*nearBand,-.016,.016);
+                correction=clamp(correction,min(band,2.*band),max(band,2.*band));
+            } else {
+                float limit=.5*nearBand;
+                correction=clamp(correction,min(limit,0.),max(limit,0.));
+            }
+        }
         float delta=clamp(gate*correction,-.07,.07);
         c.rgb+=clamp(delta,-min(c.r,min(c.g,c.b)),1.-max(c.r,max(c.g,c.b)));
     }
