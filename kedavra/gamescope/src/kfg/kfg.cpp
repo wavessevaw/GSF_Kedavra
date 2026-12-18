@@ -32,6 +32,8 @@
 #include "kfg_plan.h"
 #include "kfg_auto.h"
 #include "kfg_sched.h"
+#include "kfg_forecast.hpp"
+#include "kfg_predict.h"
 
 uint64_t get_time_in_nanos();
 
@@ -76,9 +78,8 @@ namespace kfg
 	gamescope::ConVar<bool> cv_kfg_hdr{ "kfg_hdr", true, "Generate HDR games too (HDR10 PQ and scRGB, in float frames). false = HDR games pass through untouched." };
 	gamescope::ConVar<int> cv_kfg_policy{ "kfg_policy", 0, "Policy revision of the controller that set the kfg convars, echoed in the status file." };
 
-	// Frames kept on the GPU. The scheduler may show content up to max_delay vblanks
-	// behind the newest latch, which at x3 is up to five source frames.
-	static constexpr uint32_t k_uRing = 6;
+    // Current native, previous native and one rotating slot. Outputs never seed motion.
+    static constexpr uint32_t k_uRing = 3;
 	static constexpr uint32_t k_uTimingSlots = 16;
 	static constexpr uint32_t k_uTimingQueries = 2;  // generation start and end
 	static constexpr uint32_t k_uAnalysisSlots = 8;  // analysis submissions timed in flight (start, end each)
@@ -88,7 +89,6 @@ namespace kfg
 		uint64_t ulID = 0;
 		uint64_t ulLatchNs = 0;
 		uint64_t ulIntervalNs = 0;
-		unsigned uResponseHold = 0;
 		uint64_t ulPrevID = 0;      // the frame the pair analysis of this one used; 0 = none
 		bool bValid = false;
         bool bAnalysisReady = false;
@@ -114,6 +114,7 @@ namespace kfg
 
 	struct State_t
 	{
+        KfgForecast forecast;
 		kfg_sched sched;
 		bool bInit = false;
 		uint32_t uMultiplier = 1;
@@ -131,7 +132,6 @@ namespace kfg
 
 		Frame_t frames[ k_uRing ];
 		uint32_t uNextFrame = 0;
-		gamescope::OwningRc<CVulkanTexture> pSelect[ 2 ];  // selection field and its repair ping-pong
 		gamescope::OwningRc<CVulkanTexture> pOutput[ 2 ];
 		uint32_t uNextOutput = 0;
 		gamescope::Rc<CVulkanTexture> pLastShown;  // what REPEAT shows again
@@ -139,8 +139,6 @@ namespace kfg
 		// Paint in progress.
 		bool bPending = false;
 		// Motion analysis of the newest source, submitted after this paint's composite.
-		// It is split in two submissions on consecutive vblanks (k_uAnalysisSplit), so no
-		// single one holds the queue long enough to delay the next composite.
 		kfg_plan analysisPlan = {};
 		bool bAnalysisQueued = false;
 		uint32_t uAnalysisNext = 0;  // first pass not yet submitted
@@ -179,7 +177,10 @@ namespace kfg
 		double flPeriodNs = 1.0;
 		uint64_t ulValidMask = ~0ull;
 		uint32_t uNextQuery = 0;
-		std::deque<uint32_t> pendingQueries;
+		struct PendingTiming { uint32_t slot; bool prediction; };
+        std::deque<PendingTiming> pendingQueries;
+        uint64_t predictedSamples = 0;
+        double predictedUsSum = 0., predictedUsLast = 0.;
 		// Analysis submissions (not in gpu_us): their own pool, {slot, part 2} in flight.
 		VkQueryPool analysisPool = VK_NULL_HANDLE;
 		uint32_t uNextAnalysisQuery = 0;
@@ -229,7 +230,6 @@ namespace kfg
 		bool bUpload = false;  // pixels changed, copy them in the next composite
 	};
 	static Hud_t g_Hud;
-	static constexpr uint32_t k_uAnalysisSplit = KFG_LEVELS + 3;  // reduce x4, motion level 4, global, motion level 3
 	static constexpr uint32_t k_uHudMagic = 0x4847464b;  // "KFGH"
 	static constexpr uint32_t k_uHudMaxBytes = 1024u * 1024u;
 	static constexpr int k_nHudZpos = 4;  // with the cursor, above the game and overlays
@@ -446,7 +446,6 @@ namespace kfg
 	{
 		for ( Frame_t &f : s.frames )
 			f = Frame_t{};
-		s.pSelect[ 0 ] = s.pSelect[ 1 ] = nullptr;
 		s.pOutput[ 0 ] = s.pOutput[ 1 ] = nullptr;
 		s.pLastShown = nullptr;
 		s.bAnalysisQueued = false;
@@ -498,11 +497,9 @@ namespace kfg
 			if ( !f.pPairSelect )
 				return false;
 		}
-		s.pSelect[ 0 ] = CreateImage( bs[ 0 ], bs[ 1 ], KFG_FORMAT_RGBA16F );
-		s.pSelect[ 1 ] = CreateImage( bs[ 0 ], bs[ 1 ], KFG_FORMAT_RGBA16F );
 		s.pOutput[ 0 ] = CreateImage( uWidth, uHeight, kfg_color_format( s.nTransfer ) );
 		s.pOutput[ 1 ] = CreateImage( uWidth, uHeight, kfg_color_format( s.nTransfer ) );
-		if ( !s.pSelect[ 0 ] || !s.pSelect[ 1 ] || !s.pOutput[ 0 ] || !s.pOutput[ 1 ] )
+		if ( !s.pOutput[ 0 ] || !s.pOutput[ 1 ] )
 			return false;
 		s.uWidth = uWidth;
 		s.uHeight = uHeight;
@@ -539,6 +536,8 @@ namespace kfg
 		if ( s.bInit )
 			kfg_sched_reset_history( &s.sched );
 		s.ulLastCommitID = 0;
+        s.forecast.reset();
+        ++s.analysisSerial;
 		kfg_auto_reset_source( &s.autoc );
 		kfg_log.debugf( "history reset: %s", pszWhy );
 	}
@@ -609,6 +608,7 @@ namespace kfg
 			const double flUs = double( ( ulResults[ 2 ] - ulResults[ 0 ] ) & s.ulValidMask ) * s.flPeriodNs / 1000.0;
             if (auto total = s.analysisTiming.sample(serial, first, last, pair, flUs)) {
                 s.flAnalysisUsLast = *total;
+                if (serial == s.analysisSerial) s.forecast.sample(*total, s.ulGridPeriod);
                 s.flAnalysisUsSum += *total;
                 s.ulAnalysisPairs++;
             }
@@ -619,7 +619,7 @@ namespace kfg
 	{
 		while ( !s.pendingQueries.empty() )
 		{
-			const uint32_t uSlot = s.pendingQueries.front();
+			const auto [uSlot,prediction] = s.pendingQueries.front();
 			// {value, available} for generation start and end.
 			uint64_t ulResults[ 2 * k_uTimingQueries ] = {};
 			VkResult res = g_device.vk.GetQueryPoolResults( g_device.device(), s.queryPool, uSlot * k_uTimingQueries, k_uTimingQueries,
@@ -636,7 +636,13 @@ namespace kfg
 			s.pendingQueries.pop_front();
 			const uint64_t ulTicks = ( ulResults[ 2 ] - ulResults[ 0 ] ) & s.ulValidMask;
 			const double flUs = double( ulTicks ) * s.flPeriodNs / 1000.0;
-			s.flGpuUsLast = flUs;
+			if (prediction) {
+                ++s.predictedSamples;
+                s.predictedUsSum += flUs;
+                s.predictedUsLast = flUs;
+                s.forecast.warpSample(flUs,s.ulGridPeriod);
+            }
+            s.flGpuUsLast = flUs;
 			s.flGpuUsMax = std::max( s.flGpuUsMax, flUs );
 			s.flGpuUsSum += flUs;
 			s.ulGpuSamples++;
@@ -663,7 +669,7 @@ namespace kfg
 			case KFG_ROLE_LUMA:   return s.frames[ ref.ring ].pLuma[ ref.level ].get();
 			case KFG_ROLE_FLOW:   return s.frames[ ref.ring ].pFlow[ ref.level ].get();
 			case KFG_ROLE_STATS:  return s.frames[ ref.ring ].pStats.get();
-			case KFG_ROLE_SELECT: return s.pSelect[ ref.ring & 1 ].get();
+			case KFG_ROLE_SELECT: return nullptr; // interpolation scratch is never allocated
 			case KFG_ROLE_PAIR_SELECT: return s.frames[ ref.ring ].pPairSelect.get();
 			case KFG_ROLE_OUTPUT: return s.pOutput[ r.uOutput ].get();
 			default:              return nullptr;
@@ -790,6 +796,13 @@ namespace kfg
 			asz[ 0 ], asz[ 1 ], s.bVRRHeld ? "true" : "false", g_Hud.uOutputHeight );
         fprintf(f, ",\"flip_real\":%" PRIu64 ",\"flip_gen\":%" PRIu64 ",\"flip_repeat\":%" PRIu64 ",\"flip_unknown\":%" PRIu64 ",\"flip_missed\":%" PRIu64 ",\"flip_uneven\":%" PRIu64 ",\"flip_cut\":%" PRIu64,
             realFlips,genFlips,repeatFlips,unknownFlips,missedFlips,unevenFlips,cutFlips);
+        fprintf(f,",\"predict_us_sum\":%.1f,\"predict_us_last\":%.1f,\"predict_samples\":%" PRIu64,
+            s.predictedUsSum,s.predictedUsLast,s.predictedSamples);
+        const auto &fc=s.forecast;
+        fprintf(f, ",\"predictive\":true,\"predict_late\":%" PRIu64 ",\"predict_pressure\":%" PRIu64
+            ",\"predict_skipped\":%" PRIu64 ",\"predict_quiet\":%" PRIu64 ",\"predict_cut\":%" PRIu64
+            ",\"predict_span\":%u,\"predict_cooldown\":%u",
+            fc.late,fc.throttles,fc.skipped,fc.quiet,fc.refused,fc.span,fc.cooldown);
         fprintf(f, "}\n");
 		fclose( f );
 		rename( sTmp.c_str(), sPath.c_str() );
@@ -899,10 +912,6 @@ namespace kfg
 		HudPoll( ulNow );
 		HudPushLayer( pFrameInfo );
 		if ( bSteamUI ) return;
-		const bool bNewCommit = ulBaseCommitID != 0 && ulBaseCommitID != s.ulLastCommitID;
-		if ( bNewCommit )
-			s.ulLastCommitID = ulBaseCommitID;
-
 		const uint32_t uMult = RequestedMultiplier();
         if(uMult==1&&!s.bInit&&s.uWidth) ReleaseImages(s);
 		if ( !s.bInit )
@@ -917,6 +926,8 @@ namespace kfg
 		if ( uMult != s.uMultiplier )
 		{
 			kfg_sched_set_multiplier( &s.sched, uMult );
+            ResetHistory(s, "multiplier");
+            if (uMult == 1) s.sched.state = KFG_STATE_OFF;
 			s.uMultiplier = uMult;
 			kfg_log.infof( "multiplier %u", uMult );
 		}
@@ -953,8 +964,8 @@ namespace kfg
 		}
 		const double flSteps = ( double( int64_t( ulTargetVBlankNs - s.ulGridOrigin ) ) ) / double( s.ulGridPeriod );
 		int64_t nVBlank = s.nGridBase + int64_t( std::llround( flSteps ) );
-		if ( nVBlank <= s.nLastVBlank )
-			nVBlank = s.nLastVBlank + 1;  // two paints for one vblank: keep indices strictly increasing
+        // Two paints for one target cannot create a new phase.
+        nVBlank = std::max(nVBlank, s.nLastVBlank);
 		s.nLastVBlank = nVBlank;
 
 		if ( cv_kfg_multiplier.Get() == 1 && !ManualBaseFPS( RefreshHz() ) )
@@ -1005,22 +1016,16 @@ namespace kfg
 			}
 		}
 
-		s.bNewSource = bNewCommit;
-		if ( s.bNewSource )
-		{
-			kfg_sched_on_latch( &s.sched, ulBaseCommitID, nVBlank );
-			if ( s.bAutoInit )
-				kfg_auto_on_latch( &s.autoc, nVBlank );
-			// Analysis runs in its own submission after this paint's composite (see
-			// SubmitAnalysis), in two parts, so the pair is usable two vblanks later.
-			kfg_sched_on_me( &s.sched, ulBaseCommitID, nVBlank + 2, true, false );
-		}
-
-		s.sched.cfg.prefer_real_60 = ulRefreshCycleNs >= 16500000 && ulRefreshCycleNs <= 16800000 &&
-			!pFrameInfo->allowVRR && s.uMultiplier == 2 && SourceCapFPS( 60 ) == 30;
-		s.sched.cfg.prefer_real_90 = ulRefreshCycleNs >= 11050000 && ulRefreshCycleNs <= 11175000 &&
-			!pFrameInfo->allowVRR && s.uMultiplier == 3 && SourceCapFPS( 90 ) == 30;
-		s.pending = kfg_sched_decide( &s.sched, nVBlank );
+        if (!ulBaseCommitID) {
+            if (s.forecast.id) ResetHistory(s,"empty source");
+            return;
+        }
+        s.bNewSource = ulBaseCommitID != s.ulLastCommitID;
+        if (s.bNewSource && s.bAutoInit)
+            kfg_auto_on_latch(&s.autoc, nVBlank);
+        s.sched.state = KFG_STATE_ACTIVE;
+        s.pending = {};
+        s.pending.state = KFG_STATE_ACTIVE;
 		s.ulPendingID = ulBaseCommitID;
 		s.nPendingVBlank = nVBlank;
 		s.bPending = true;
@@ -1033,130 +1038,79 @@ namespace kfg
 	// Generation: picks or generates the frame of this vblank and puts it in layer 0.
 	static void RecordGenerate( CVulkanCmdBuffer *pCmd, State_t &s, FrameInfo_t::Layer_t &layer0 )
 	{
-		RecordHistoryBarrier( pCmd );
-
-		Resolve_t r = { &s, layer0.tex, s.uNextOutput };
-		kfg_tuning tune = kfg_default_tuning();
-		tune.transfer = s.nTransfer;
-		kfg_plan plan;
-
-		if ( s.bNewSource )
-		{
-			Frame_t *pPrev = nullptr;
-			// The newest valid frame is the previous source (ids increase).
-			for ( Frame_t &f : s.frames )
-			{
-				if ( f.bValid && f.ulID < s.ulPendingID && ( !pPrev || f.ulID > pPrev->ulID ) )
-					pPrev = &f;
-			}
-			Frame_t &cur = s.frames[ s.uNextFrame ];
-			s.uNextFrame = ( s.uNextFrame + 1 ) % k_uRing;
-			if ( pPrev == &cur )
-				pPrev = nullptr;
-
-			// A source faster than the cap can arrive before the previous analysis is fully
-			// submitted: its rest goes into this composite, ahead of the new frame's.
-			if ( s.bAnalysisQueued )
-			{
-				RecordPlan( pCmd, s.analysisPlan, r, s.uAnalysisNext );
-                if(auto *done=FindFrame(s,s.analysisFrameID)) {done->bAnalysisReady=true; done->analysisSeq=0;}
-				s.bAnalysisQueued = false;
-			}
-			RecordCopy( pCmd, layer0.tex, cur.pColor.get() );
-			cur.ulLatchNs = s.ulLastSourceNs;
-			cur.ulIntervalNs = pPrev && cur.ulLatchNs > pPrev->ulLatchNs ? cur.ulLatchNs - pPrev->ulLatchNs : 0;
-			tune.camera_ratio = pPrev && pPrev->ulPrevID ? kfg_camera_ratio( pPrev->ulIntervalNs, cur.ulIntervalNs ) : 0.0f;
-			tune.variable_interval = pPrev && s.nTransfer == KFG_TRANSFER_SDR &&
-				kfg_variable_interval( pPrev->ulIntervalNs, cur.ulIntervalNs );
-			cur.uResponseHold = pPrev && s.nTransfer == KFG_TRANSFER_SDR
-				? kfg_response_hold( pPrev->ulIntervalNs, cur.ulIntervalNs, pPrev->uResponseHold ) : 0;
-			if ( cur.uResponseHold )
-				tune.interval_ratio = float( cur.ulIntervalNs ) / float( pPrev->ulIntervalNs );
-			cur.ulID = s.ulPendingID;
-			cur.bValid = true;
-            cur.bAnalysisReady=false; cur.analysisSeq=0;
-			cur.ulPrevID = pPrev ? pPrev->ulID : 0;
-			const uint32_t fb = FrameIndex( s, &cur );
-			const uint32_t fa = pPrev ? FrameIndex( s, pPrev ) : fb;
-			// Not recorded here: ~5 ms of analysis inside the composite made the flip miss
-			// its vblank (on the Deck a third of the vblanks had no flip).
-			// The previous pair (ending at A) seeds the coarse search when A had its own pair.
-			const int prevPair = pPrev && pPrev->ulPrevID ? int( fa ) : -1;
-			kfg_plan_analyze( &s.analysisPlan, s.uWidth, s.uHeight, fa, fb, fb, pPrev ? 1 : 0, prevPair, &tune );
-			s.bAnalysisQueued = true;
-            s.analysisFrameID=cur.ulID;
+        RecordHistoryBarrier(pCmd);
+        Resolve_t r = { &s, layer0.tex, s.uNextOutput };
+        auto &fc = s.forecast;
+        if (s.bNewSource) {
+            // Do not drain stale analysis here. Even an early source preempts
+            // any unissued phase. Leave the original layer in the composite.
+            Frame_t *prev = FindFrame(s, fc.id);
+            Frame_t &cur = s.frames[s.uNextFrame];
+            s.uNextFrame = (s.uNextFrame+1)%k_uRing;
+            if (prev == &cur) prev = nullptr;
+            const bool pair = fc.latch(s.ulPendingID, s.nPendingVBlank,
+                                        prev && prev->bAnalysisReady && prev->analysisSeq);
+            s.ulLastCommitID = s.ulPendingID;
+            RecordCopy(pCmd, layer0.tex, cur.pColor.get());
+            cur.ulLatchNs = s.ulLastSourceNs;
+            cur.ulIntervalNs = pair && cur.ulLatchNs > prev->ulLatchNs ? cur.ulLatchNs-prev->ulLatchNs : 0;
+            cur.ulID = s.ulPendingID;
+            cur.ulPrevID = pair ? prev->ulID : 0;
+            cur.bValid = true;
+            cur.bAnalysisReady = false;
+            cur.analysisSeq = 0;
+            const uint32_t fb = FrameIndex(s,&cur);
+            const uint32_t fa = pair ? FrameIndex(s,prev) : fb;
+            const int seed = pair && prev->ulPrevID ? int(fa) : -1;
+            kfg_tuning tune = kfg_default_tuning();
+            tune.transfer = s.nTransfer;
+            tune.camera_ratio = seed >= 0 ? kfg_camera_ratio(prev->ulIntervalNs,cur.ulIntervalNs) : 0.f;
+            kfg_predict_analyze(&s.analysisPlan,s.uWidth,s.uHeight,fa,fb,pair,seed,&tune);
+            s.bAnalysisQueued = true;
+            s.analysisFrameID = cur.ulID;
             ++s.analysisSerial;
-            s.analysisHasPair = pPrev != nullptr;
-			s.uAnalysisNext = 0;
-		}
-		const kfg_decision &d = s.pending;
-		gamescope::Rc<CVulkanTexture> pShow;
-		switch ( d.show )
-		{
-			case KFG_SHOW_REAL:
-			{
-				Frame_t *pA = FindFrame( s, d.src_a );
-				if ( pA ) {
-                    pShow=pA->pColor.get();
-                }
-				else
-					s.ulRingMiss++, s.pszLastProblem = "ring_miss_real";
-				break;
-			}
-			case KFG_SHOW_GEN:
-			{
-				Frame_t *pA = FindFrame( s, d.src_a );
-				Frame_t *pB = FindFrame( s, d.src_b );
-				if (pA && pB && pB->bAnalysisReady && pB->ulPrevID == pA->ulID)
-				{
-					const bool readable = pB->pStats->mappedData() && pB->analysisSeq &&
-                        g_device.completedSeqNo() >= pB->analysisSeq;
-                    if (readable) {
-                        uint16_t halfCut;
-                        memcpy(&halfCut, pB->pStats->mappedData() + pB->statsOffset, sizeof(halfCut));
-                        if (halfCut == 0x3c00) { // binary16 1.0; warp would copy A exactly
-                            s.cutRepeat = true;
-                            pShow = pA->pColor.get();
-                            break;
-                        }
-                    } else s.unverified = true;
-                    kfg_plan_generate( &plan, s.uWidth, s.uHeight, FrameIndex( s, pA ), FrameIndex( s, pB ), FrameIndex( s, pB ),
-						float( d.phase_num ) / float( d.phase_den ),
-						kfg_transfer_flags( s.nTransfer ) | ( pB->uResponseHold ? KFG_FLAG_VARIABLE_INTERVAL : 0 ) );
-					RecordPlan( pCmd, plan, r );
-					pShow = s.pOutput[ s.uNextOutput ].get();
-					s.uNextOutput ^= 1u;
-				}
-				else
-				{
-					s.ulRingMiss++;
-					s.unverified = true;
-                    s.pszLastProblem = "ring_miss_pair";
-					if ( pB ) {
-                        pShow=pB->pColor.get();
-                    }
-				}
-				break;
-			}
-			case KFG_SHOW_REPEAT:
-				pShow = s.pLastShown;
-				break;
-			case KFG_SHOW_NONE:
-			default:
-				break;
-		}
-
-		if ( d.state == KFG_STATE_OFF || !pShow )
-		{
-			// Passthrough: the newest commit as Gamescope would show it.
-		s.pLastShown = nullptr;
-			return;
-		}
-		s.bApplied = true;
-		layer0.tex = pShow;
-		s.pLastShown = pShow;
-		s.ulApplied++;
-	}
+            s.analysisHasPair = pair;
+            s.uAnalysisNext = 0;
+            s.pending = fc.choose(s.nPendingVBlank,cur.ulID,true,s.uMultiplier,false,0,0,false,false,false);
+            ++s.sched.n_real;
+            s.pLastShown = cur.pColor.get();
+        } else {
+            auto *b = FindFrame(s,s.ulPendingID);
+            auto *a = b ? FindFrame(s,b->ulPrevID) : nullptr;
+            const uint64_t seq = a && b->bAnalysisReady ? b->analysisSeq : 0;
+            const uint64_t completed = seq ? g_device.completedSeqNo() : 0;
+            const bool readable = seq && completed >= seq && b->pStats->mappedData();
+            uint16_t stats[4] = {};
+            if (readable)
+                std::memcpy(stats,b->pStats->mappedData()+b->statsOffset,sizeof(stats));
+            const bool cut = stats[0] == 0x3c00;
+            const bool stationary = stats[3] == 0; // zero mean luma difference at analysis scale
+            s.pending = fc.choose(s.nPendingVBlank,s.ulPendingID,false,s.uMultiplier,
+                a != nullptr,seq,completed,readable,cut,stationary);
+            auto &d = s.pending;
+            if (d.show == KFG_SHOW_GEN) {
+                d.src_a = a->ulID;
+                d.src_b = b->ulID;
+                kfg_plan plan;
+                kfg_predict_output(&plan,s.uWidth,s.uHeight,FrameIndex(s,a),FrameIndex(s,b),
+                                   float(d.phase_num)/float(d.phase_den),s.nTransfer);
+                RecordPlan(pCmd,plan,r);
+                s.pLastShown = s.pOutput[s.uNextOutput].get();
+                s.uNextOutput ^= 1u;
+                ++s.sched.n_gen;
+            } else {
+                ++s.sched.n_repeat;
+                s.cutRepeat = cut;
+            }
+            if (!s.pLastShown) {
+                ++s.ulRingMiss;
+                return;
+            }
+            layer0.tex = s.pLastShown;
+        }
+        s.bApplied = true;
+        ++s.ulApplied;
+    }
 
 	void RecordComposite( CVulkanCmdBuffer *pCmd, FrameInfo_t *pFrameInfo )
 	{
@@ -1169,6 +1123,8 @@ namespace kfg
 			layer0.tex->height()!=s.uHeight || SourceTransfer(layer0)!=s.nTransfer) return;
 		const bool timing=TimingInit(s);
 		if(timing) TimingDrain(s);
+        if(s.analysisPool != VK_NULL_HANDLE && !s.analysisTimingFailed)
+            AnalysisTimingDrain(s);
 		std::optional<uint32_t> query;
 		if(timing && !s.bQueryUnsupported && s.pendingQueries.size()<k_uTimingSlots) {
 			query=s.uNextQuery;
@@ -1179,12 +1135,12 @@ namespace kfg
 		RecordGenerate(pCmd,s,layer0);
 		if(query) {
 			g_device.vk.CmdWriteTimestamp(pCmd->rawBuffer(),VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,s.queryPool,*query*k_uTimingQueries+1);
-			s.pendingQueries.push_back(*query);
+			s.pendingQueries.push_back({*query,s.bApplied && s.pending.show==KFG_SHOW_GEN});
 		}
 	}
 
-	// The composite for this vblank is submitted and waited for; analysis goes behind it
-	// on the same queue, so it is complete before the next composite reads its results.
+    // After composite submission, on the same queue. Forecasting checks
+    // timeline completion separately and never waits on the CPU.
 	static bool SubmitAnalysis( State_t &s )
 	{
 		if ( !s.bAnalysisQueued )
@@ -1194,13 +1150,11 @@ namespace kfg
 			s.bAnalysisQueued = false;
 			return false;
 		}
-		// Part 1: luma pyramid and the two coarse motion levels (~1.6 ms on the Deck);
-		// part 2, one vblank later: the finest motion level and the cut statistics.
-		const uint32_t uEnd = s.uAnalysisNext == 0 ? std::min( s.analysisPlan.n, k_uAnalysisSplit ) : s.analysisPlan.n;
+        const uint32_t uEnd = s.analysisPlan.n;
 		auto pCmd = g_device.commandBuffer();
         if (!pCmd) {
             // No submission occurred. Retain the pending plan for the next
-            // paint (or the existing inline completion on a new source).
+            // paint. A newer source supersedes it and starts unpaired.
             s.pszLastProblem = "analysis_command_buffer_unavailable";
             return false;
         }
@@ -1259,8 +1213,9 @@ namespace kfg
 		if ( !s.bPending )
 			return;
 		s.bPending = false;
-		if ( !bPresented )
-			return;
+		if ( !bPresented || !s.bApplied )
+            ResetHistory(s,"presentation incomplete");
+        if (!bPresented) return;
 		const bool bBypass = !s.bApplied && s.pending.state != KFG_STATE_OFF;
 		if ( bBypass )
 		{

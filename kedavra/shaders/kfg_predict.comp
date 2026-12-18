@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Predict B+h(B-A) from a B-anchored inverse field.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "kfg_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// Catmull-Rom resampling in 5 bilinear taps (the four corner taps dropped). Bilinear softens
+// every fractional position, so generated frames came out blurrier than the real ones around
+// them and fine texture pulsed at the generation cadence during slow turns.
+vec4 tap_sharp(int slot, vec2 pos, ivec2 size)
+{
+	vec2 tc = pos + 0.5;
+	vec2 c = floor(tc - 0.5) + 0.5;
+	vec2 f = tc - c;
+	vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+	vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+	vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+	vec2 w3 = f * f * (-0.5 + 0.5 * f);
+	vec2 w12 = w1 + w2;
+	vec2 o12 = w2 / w12;
+	vec2 inv = 1.0 / vec2(size);
+	vec2 p0 = (c - 1.0) * inv, p3 = (c + 2.0) * inv, p12 = (c + o12) * inv;
+	vec4 r = textureLod(s_samplers[slot], vec2(p12.x, p0.y), 0.0) * (w12.x * w0.y)
+	       + textureLod(s_samplers[slot], vec2(p0.x, p12.y), 0.0) * (w0.x * w12.y)
+	       + textureLod(s_samplers[slot], p12, 0.0) * (w12.x * w12.y)
+	       + textureLod(s_samplers[slot], vec2(p3.x, p12.y), 0.0) * (w3.x * w12.y)
+	       + textureLod(s_samplers[slot], vec2(p12.x, p3.y), 0.0) * (w12.x * w3.y);
+	float wsum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+	r /= wsum;
+	// Catmull-Rom overshoots below zero at edges. scRGB keeps negative values: they are
+	// colours outside BT.709, not overshoot, and clamping them would shift wide-gamut colour.
+	return (u_flags & KFG_FLAG_SCRGB) != 0 ? r : max(r, vec4(0.0));
+}
+#ifndef PREDICT_METHOD
+#define PREDICT_METHOD 5
+#endif
+vec4 field(vec2 pix) {
+    return textureLod(s_samplers[2],(pix+0.5)/(4.*u_scale*vec2(textureSize(s_samplers[2],0))),0);
+}
+vec3 here(int slot,ivec2 p){return texelFetch(s_samplers[slot],p,0).rgb;}
+float diff(vec3 a,vec3 b){vec3 d=abs(a-b);return max(d.r,max(d.g,d.b));}
+void main() {
+    ivec2 ip=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(ip,u_dstSize)))return;
+    vec2 p=vec2(ip);
+    vec3 b=here(1,ip);
+    if(texelFetch(s_samplers[3],ivec2(0),0).x>0.5){imageStore(dst,ip,vec4(b,1));return;}
+    vec4 v=field(p);
+    vec2 d=v.xy*u_scale;
+#if PREDICT_METHOD >= 3
+    if(v.z<0.15 || dot(d,d)<0.04){ imageStore(dst,ip,vec4(b,1));return; }
+    #if PREDICT_METHOD >= 4
+    // Only pin a persistent high-contrast feature. Flat backgrounds may be
+    // about to become occupied by a moving object.
+    if(diff(b,here(0,ip))<0.003){
+        ivec2 a=max(ip-ivec2(1),ivec2(0)),c=min(ip+ivec2(1),u_fullSize-1);
+        vec3 l=here(1,a),r=here(1,c);
+        if(max(diff(l,b),diff(r,b))>0.08 && diff(here(0,a),l)<0.003 && diff(here(0,c),r)<0.003){
+            imageStore(dst,ip,vec4(b,1));return;
+        }
+    }
+    #else
+    // Guard stationary screen-space elements using temporal agreement on a cross.
+    float tol=(u_flags&KFG_FLAG_SCRGB)!=0?0.002:0.005;
+    if(diff(b,here(0,ip))<tol) {
+        ivec2 a=max(ip-ivec2(1,0),ivec2(0)),c=min(ip+ivec2(1,0),u_fullSize-1);
+        if(diff(here(0,a),here(1,a))<tol && diff(here(0,c),here(1,c))<tol){
+            imageStore(dst,ip,vec4(b,1));return;
+        }
+    }
+    #endif
+    // One fixed point correction for nonuniform motion. Don't average unrelated surfaces.
+    vec4 src=field(p+u_t*d);
+    vec2 alt=src.xy*u_scale;
+    float residue=length(d-alt);
+    if((PREDICT_METHOD!=5 || length(d)<12.) && residue<max(2.,0.22*length(d)) && src.z>0.4)d=alt;
+    else if(PREDICT_METHOD == 3 && residue>5. && src.z>0.7 && length(alt)<1.)d=vec2(0);
+    d*=smoothstep(0.12,0.76,v.z);
+#endif
+    vec2 q=clamp(p+u_t*d,vec2(0),vec2(u_fullSize-1));
+    vec3 rgb=tap_sharp(1,q,u_fullSize).rgb;
+    imageStore(dst,ip,vec4(rgb,1));
+}

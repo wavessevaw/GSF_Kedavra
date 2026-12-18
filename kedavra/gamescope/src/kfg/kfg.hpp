@@ -4,14 +4,9 @@
 //
 // Gamescope owns the realtime compute queue, the vblank timer and the KMS page
 // flips, so frame generation runs here instead of in the game process:
-//   * every base-plane commit of the focused window is copied into a ring and
-//     analysed (motion between it and the previous commit) in the composite
-//     command buffer of the paint that latches it;
-//   * while generation is on, steamcompmgr paints and composites on every vblank
-//     and the vblank-indexed scheduler (kedavra/sched/kfg_sched.h) decides which
-//     real or generated frame that vblank shows;
-//   * the page-flip handler stamps every decision with its KMS flip time, which is
-//     the trace kedavra/tools/kfg_pacing.py analyses.
+//   * the newest commit passes through on its first paint and seeds history.
+//   * analysis follows that composite. Only held commits can be forecast.
+//   * a flip is credited to a forecast only for a matching DRM present.
 // Control: gamescopectl kfg_multiplier 0|1|2|3, kfg_base_fps,
 // kfg_policy <revision>, kfg_trace <csv path>, kfg_status <json path>.
 #pragma once
@@ -42,8 +37,7 @@ namespace kfg
 	// immediately before the existing DRM page-flip wait.
 	void BeforeFlipWait();
 
-	// vulkan_composite, before the upscalers: records copy, analysis and generation
-	// passes into the composite command buffer and substitutes layer 0.
+	// vulkan_composite, before the upscalers: records a native copy or predicts a held layer.
 	void RecordComposite( CVulkanCmdBuffer *pCmd, FrameInfo_t *pFrameInfo );
 
 	// KMS thread: page flip completed at ulVBlankNs (kernel timestamp).

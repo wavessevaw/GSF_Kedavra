@@ -330,7 +330,7 @@ static inline void kfg_plan_selection(kfg_plan *p, uint32_t w, uint32_t h, uint3
 // prev_pair = pair ring of the previous pair (the one ending at frame A) when its flow is
 // valid, else -1. Its coarse flow seeds the coarsest search, so a camera that keeps turning
 // is tracked beyond the search radius and the vectors stay steady from pair to pair.
-static inline void kfg_plan_analyze(kfg_plan *p, uint32_t w, uint32_t h, uint32_t fa, uint32_t fb, uint32_t pr,
+static inline void kfg_plan_flow(kfg_plan *p, uint32_t w, uint32_t h, uint32_t fa, uint32_t fb, uint32_t pr,
 				    int have_prev, int prev_pair, const kfg_tuning *tune)
 {
 	p->n = 0;
@@ -418,6 +418,17 @@ static inline void kfg_plan_analyze(kfg_plan *p, uint32_t w, uint32_t h, uint32_
 	x->params.dst_size[1] = 1;
 	x->groups[0] = 1;
 	x->groups[1] = 1;
+}
+
+static inline void kfg_plan_analyze(kfg_plan *p, uint32_t w, uint32_t h, uint32_t fa, uint32_t fb, uint32_t pr,
+                                    int have_prev, int prev_pair, const kfg_tuning *tune)
+{
+    kfg_plan_flow(p,w,h,fa,fb,pr,have_prev,prev_pair,tune);
+    if (!have_prev) return;
+    uint32_t asz[2];
+    kfg_analysis_size(w,h,asz);
+    w = asz[0];
+    h = asz[1];
 	if (!kfg_per_phase_select)
 		kfg_plan_selection(p, w, h, fa, fb, pr, 0.5f, KFG_FLAG_PAIR | (tune->variable_interval ? KFG_FLAG_VARIABLE_INTERVAL : 0), kfg_ref(KFG_ROLE_PAIR_SELECT, pr, 0));
 }

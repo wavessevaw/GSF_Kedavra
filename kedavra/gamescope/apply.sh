@@ -25,9 +25,12 @@ elif ! git -C "$G" apply --reverse --check "$HERE/hooks.patch" 2>/dev/null; then
 fi
 mkdir -p "$G/src/kfg"
 cp "$HERE/src/kfg/"kfg*.hpp "$HERE/src/kfg/kfg.cpp" "$G/src/kfg/"
-cp "$K/engine/kfg_plan.h" "$K/sched/kfg_sched.h" "$K/sched/kfg_auto.h" "$G/src/kfg/"
+cp "$K/engine/kfg_predict.h" "$K/engine/kfg_plan.h" "$K/sched/kfg_sched.h" "$K/sched/kfg_auto.h" "$G/src/kfg/"
 cp "$K/shaders/kfg_common.glsl" "$G/src/shaders/"
 for s in copy reduce me stats select warp; do
     cp "$K/shaders/kfg_$s.comp" "$G/src/shaders/cs_kfg_$s.comp"
 done
-echo "KEDAVRA generation-only sources copied into $G"
+# Reuse Gamescope's descriptor layouts, compile the causal pair instead of interpolators.
+cp "$K/shaders/kfg_velocity.comp" "$G/src/shaders/cs_kfg_select.comp"
+cp "$K/shaders/kfg_predict.comp" "$G/src/shaders/cs_kfg_warp.comp"
+echo "KEDAVRA predictive sources copied into $G"

@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// A,B are real frames. Estimate departure vectors anchored at B (pointing to A).
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "kfg_common.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+#ifndef PREDICT_METHOD
+#define PREDICT_METHOD 5
+#endif
+vec2 uv;
+vec4 patchAt(int slot, vec2 c) {
+    vec2 h = 1.0 / vec2(u_srcSize);
+    return vec4(textureLod(s_samplers[slot],c+h*vec2(-1,-1),0).r,
+                textureLod(s_samplers[slot],c+h*vec2(1,-1),0).r,
+                textureLod(s_samplers[slot],c+h*vec2(-1,1),0).r,
+                textureLod(s_samplers[slot],c+h*vec2(1,1),0).r);
+}
+vec4 current;
+float errorAt(vec2 v) {
+    return dot(abs(current-patchAt(0,uv+v*(0.5/vec2(u_srcSize)))),vec4(0.25));
+}
+float vertex(float l,float c,float r) {
+    return clamp((l-r)/max(l+r-2*c,0.008),-1.,1.);
+}
+void main() {
+    ivec2 block=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(block,u_dstSize))) return;
+    if(texelFetch(s_samplers[3],ivec2(0),0).x>0.5){imageStore(dst,block,vec4(0));return;}
+    vec2 p=4.*vec2(block)+1.5;
+    vec2 camera=kfg_global_at(3,p).zw;
+    vec2 local=texelFetch(s_samplers[2],block,0).zw;
+#if PREDICT_METHOD == 1
+    imageStore(dst,block,vec4(camera,1,0));
+#elif PREDICT_METHOD == 2
+    imageStore(dst,block,vec4(local,1,0));
+#else
+#if PREDICT_METHOD >= 4
+    vec4 stat=texelFetch(s_samplers[3],ivec2(0),0);
+    if(PREDICT_METHOD==4 || stat.z<=max(0.004,0.42*stat.w)) {
+    // Keep motion through flat patches. Only smooth neighbors from the same
+    // motion cluster. Reserve the cycle check for isolated outliers.
+    vec2 accum=local; float count=1.;
+    float radius=1.5+0.07*length(local);
+    for(int i=0;i<4;i++){
+        ivec2 offset=ivec2(i==0?1:i==1?-1:0,i==2?1:i==3?-1:0);
+        vec2 candidate=texelFetch(s_samplers[2],clamp(block+offset,ivec2(0),u_dstSize-1),0).zw;
+        if(length(candidate-local)<radius){accum+=candidate;count+=1.;}
+    }
+    vec2 v=accum/count;
+    float trust=1.;
+    if(count<=2.){
+        uv=(p+0.5)/(2.*vec2(u_srcSize));
+        current=patchAt(1,uv);
+        float err=errorAt(v);
+        float still=errorAt(vec2(0));
+        if(still+0.006<err)v=vec2(0);
+        else if(err>0.025 && errorAt(camera)+0.01<err)v=camera;
+        else {
+            vec2 back=textureLod(s_samplers[2],(p+0.5+v)/(4.*vec2(u_dstSize)),0).xy;
+            trust=1.-smoothstep(0.055,0.17,err+0.004*min(length(back+v),12.));
+        }
+    }
+    imageStore(dst,block,vec4(v,trust,0));
+    return;
+    }
+#endif
+    uv=(p+0.5)/(2.*vec2(u_srcSize));
+    current=patchAt(1,uv);
+    float still=errorAt(vec2(0));
+    if(still<0.003 && local==vec2(0)){imageStore(dst,block,vec4(0,0,1,still));return;}
+    // Evaluate different explanations of the same B patch. A short forward-backward
+    // cycle rules out aliases, but cannot prove visibility on the next scan.
+    vec2 best=vec2(0);
+    float score=still-0.003, raw=still;
+    for(int i=0;i<4;i++) {
+        vec2 v=i==0?local:i==1?camera:
+            texelFetch(s_samplers[2],clamp(block+ivec2(i==2?1:-1,0),ivec2(0),u_dstSize-1),0).zw;
+        if(v==vec2(0)||v==best)continue;
+        float err=errorAt(v);
+        vec2 back=textureLod(s_samplers[2],(p+0.5+v)/(4.*vec2(u_dstSize)),0).xy;
+        float cost=err+0.003*min(length(back+v),8.)+0.001*min(length(v-local),10.);
+        if(cost<score){score=cost;best=v;raw=err;}
+    }
+    if(best!=vec2(0)){
+        vec2 delta=vec2(vertex(errorAt(best-vec2(2,0)),raw,errorAt(best+vec2(2,0))),
+                        vertex(errorAt(best-vec2(0,2)),raw,errorAt(best+vec2(0,2))));
+        if(errorAt(best+delta)<raw)best+=delta;
+    }
+    float trust=1.-smoothstep(0.06,0.19,score);
+    imageStore(dst,block,vec4(best,trust,still));
+#endif
+}
