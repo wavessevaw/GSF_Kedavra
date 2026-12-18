@@ -131,6 +131,12 @@ void main()
 {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 	bool inBounds = all(lessThan(p, u_dstSize));
+	// Warp reads only source A on a cut. No subsequent pair consumes
+	// this selection field. Keep a defined value for debug readback.
+	if (texelFetch(s_samplers[3], ivec2(0), 0).x > 0.5) {
+		if (inBounds) imageStore(dst, p, vec4(0.0));
+		return;
+	}
 	lsize = u_srcSize;
 	if ((u_flags & KFG_FLAG_REPAIR) != 0) {
 		repair(p, vec2(2 * p) + vec2(0.5), inBounds);
@@ -180,33 +186,59 @@ void main()
 	// flat bands (stair treads) a wrong vector can match pale to pale on both sides, stepping
 	// over a thin dark edge (a riser) and erasing it; the field there, estimated over a wider
 	// window, still knows where the edge went.
-	// Neighbouring blocks mostly carry the same vector: each distinct candidate is matched
-	// once (raw[] keeps its match error, match[] that plus consistency; the fees differ).
-	float raw[12], match[12];
-	raw[0] = cost(c1, vec2(0.0));
-	// At zero displacement both flow_at calls resolve to the already loaded f.
-	match[0] = raw[0] + 0.003 * min(min(length(f.xy), length(-f.zw)), 10.0);
+	// The border rule may need the unpenalised score of the inward neighbour.
+	const vec2 full = vec2(2 * lsize);
+	const vec2 dlo = cpix, dhi = full - cpix;
+	const float dxEdge = min(dlo.x, dhi.x), dyEdge = min(dlo.y, dhi.y);
+	const int k = dxEdge <= dyEdge ? (dlo.x <= dhi.x ? 4 : 3) : (dlo.y <= dhi.y ? 6 : 5);
+	const vec2 n = cand[k];
+
+	// Evaluate one displacement at a time. Lanes with different duplicate
+	// patterns now issue their next distinct window together. The mask is
+	// private to a lane and makes no assumption about the subgroup width.
+	float best_raw = cost(c1, vec2(0.0));
+	float zeroMatch = best_raw + 0.003 * min(min(length(f.xy), length(-f.zw)), 10.0);
+	float best_cost = zeroMatch - 0.004;
 	vec2 best = vec2(0.0);
-	float best_cost = match[0] - 0.004; // static pixels (HUD) stay static on ties
-	float best_raw = raw[0];
-	// A uniform neighbourhood supplies the same motion in all eleven slots.
-	// Candidate 1 pays zero fee, so every later copy is dominated on ties.
-	bool uniformMotion = true;
-	for (int i = 2; i < 12; i++)
-		uniformMotion = uniformMotion && cand[i] == cand[1];
-	for (int i = 1; i < (uniformMotion ? 2 : 12); i++) {
-		int same = -1;
-		for (int m = 0; m < i; m++)
-			same = (same < 0 && cand[m] == cand[i]) ? m : same;
-		raw[i] = same >= 0 ? raw[same] : cost(c1, cand[i]);
-		match[i] = same >= 0 ? match[same] : raw[i] + consistency(cpix, cand[i], fsize);
-		// The camera motion pays a flat fee instead of its distance from the block's vector,
-		// so static content (HUD) keeps winning ties against it.
-		float c = match[i] + (i == 9 ? 0.002 : i >= 10 ? 0.015 : 0.0005 * length(cand[i] - f.xy));
-		if (c < best_cost) {
-			best_cost = c;
-			best = cand[i];
-			best_raw = raw[i];
+	float edgeRaw = best_raw, edgeMatch = zeroMatch;
+	int winner = 0;
+	uint pending = 0u;
+	for (int j = 1; j < 12; ++j)
+		pending |= cand[j] != vec2(0.0) ? 1u << j : 0u;
+
+	// All later fees and data terms are nonnegative. At a nonpositive
+	// score static already wins, and the border rule requires > 0.03.
+	while (pending != 0u && best_cost > 0.0) {
+		int i = findLSB(pending);
+		vec2 v = cand[i];
+		uint group = 0u;
+		for (int j = 1; j < 12; ++j)
+			group |= cand[j] == v ? 1u << j : 0u;
+		pending &= ~(group | (1u << i));
+		float raw = cost(c1, v);
+		float matchCost = raw + consistency(cpix, v, fsize);
+		if (v == n) {
+			edgeRaw = raw;
+			edgeMatch = matchCost;
+		}
+		// Spatial copies share a fee. The camera and projected copies
+		// have their own fees. Compare *rounded scores*, then the
+		// original slot index, preserving the old strict traversal order.
+		int slot = i;
+		float score = matchCost + (i == 9 ? 0.002 : i >= 10 ? 0.015 : 0.0005 * length(v - f.xy));
+		if ((group & (1u << 9)) != 0u && matchCost + 0.002 < score) {
+			score = matchCost + 0.002;
+			slot = 9;
+		}
+		if ((group & (3u << 10)) != 0u && matchCost + 0.015 < score) {
+			score = matchCost + 0.015;
+			slot = (group & (1u << 10)) != 0u ? 10 : 11;
+		}
+		if (score < best_cost || (score == best_cost && slot < winner)) {
+			winner = slot;
+			best_cost = score;
+			best = cand[slot];
+			best_raw = raw;
 		}
 	}
 
@@ -217,11 +249,6 @@ void main()
 	// motion carries it out of one source (not the camera fit: a zoom or a large static HUD
 	// pulls the fit off at the edges).
 	{
-		const vec2 full = vec2(2 * lsize);  // analysis pixels
-		const vec2 dlo = cpix, dhi = full - cpix;
-		const float dx = min(dlo.x, dhi.x), dy = min(dlo.y, dhi.y);
-		const int k = dx <= dy ? (dlo.x <= dhi.x ? 4 : 3) : (dlo.y <= dhi.y ? 6 : 5);
-		const vec2 n = cand[k];
 		// Only where the motion is about the same further in (a pan or a turn): in a zoom the
 		// vectors grow towards the edge and the neighbour's is short by the gradient (walking
 		// forward at 24 FPS, x3.75: -0.5 dB).
@@ -232,8 +259,8 @@ void main()
 			const vec2 n2 = texelFetch(s_samplers[2], clamp(p + 2 * offs[k - 3], ivec2(0), fsize - 1), 0).xy;
 			if (length(n - n2) < 6.0) {
 				best = n;
-				best_cost = match[uniformMotion ? 1 : k] + 0.01;  // matched across the edge: no sub-pixel refinement
-				best_raw = raw[uniformMotion ? 1 : k];
+				best_cost = edgeMatch + 0.01;  // matched across the edge: no sub-pixel refinement
+				best_raw = edgeRaw;
 			}
 		}
 	}

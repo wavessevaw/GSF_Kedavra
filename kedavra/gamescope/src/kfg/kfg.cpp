@@ -186,6 +186,7 @@ namespace kfg
         struct AnalysisQuery { uint32_t slot; uint64_t serial; bool first, last, pair; };
         std::deque<AnalysisQuery> pendingAnalysis;
         KfgAnalysisTiming analysisTiming;
+        KfgAnalysisWindow analysisWindow;
         bool analysisTimingFailed = false;
 		double flAnalysisUsLast = 0, flAnalysisUsSum = 0;
 		uint64_t ulAnalysisPairs = 0;
@@ -767,6 +768,7 @@ namespace kfg
 			"\"last_problem\":\"%s\","
 			"\"policy\":%d,\"req_multiplier\":%d,\"req_base_fps\":%d,\"req_auto_floor\":%d,\"auto_floor\":%u,"
 			"\"gpu_analysis_us_last\":%.1f,\"gpu_analysis_us_avg\":%.1f,\"analysis_pairs\":%" PRIu64 ","
+			"\"analysis_before_wait\":%" PRIu64 ",\"analysis_after_present\":%" PRIu64 ",\"analysis_head_start_us_avg\":%.1f,"
 			"\"hdr_enabled\":%s,\"transfer\":\"%s\","
 			"\"analysis_width\":%u,\"analysis_height\":%u,\"vrr_held\":%s,\"output_height\":%u",
 			ulNow, s.uMultiplier, s.bInit ? kfg_state_name( q.state ) : "off",
@@ -782,6 +784,8 @@ namespace kfg
 			cv_kfg_policy.Get(), cv_kfg_multiplier.Get(), cv_kfg_base_fps.Get(), cv_kfg_auto_floor.Get(),
 			s.bAutoInit ? s.autoc.levels[0] : 0u,
 			s.flAnalysisUsLast, s.ulAnalysisPairs ? s.flAnalysisUsSum / double( s.ulAnalysisPairs ) : 0.0, s.ulAnalysisPairs,
+			s.analysisWindow.early, s.analysisWindow.fallback,
+			s.analysisWindow.early ? double( s.analysisWindow.elapsedNs ) / ( 1000.0 * s.analysisWindow.early ) : 0.0,
 			cv_kfg_hdr ? "true" : "false", kfg_transfer_names[ s.nTransfer ],
 			asz[ 0 ], asz[ 1 ], s.bVRRHeld ? "true" : "false", g_Hud.uOutputHeight );
         fprintf(f, ",\"flip_real\":%" PRIu64 ",\"flip_gen\":%" PRIu64 ",\"flip_repeat\":%" PRIu64 ",\"flip_unknown\":%" PRIu64 ",\"flip_missed\":%" PRIu64 ",\"flip_uneven\":%" PRIu64 ",\"flip_cut\":%" PRIu64,
@@ -1181,14 +1185,14 @@ namespace kfg
 
 	// The composite for this vblank is submitted and waited for; analysis goes behind it
 	// on the same queue, so it is complete before the next composite reads its results.
-	static void SubmitAnalysis( State_t &s )
+	static bool SubmitAnalysis( State_t &s )
 	{
 		if ( !s.bAnalysisQueued )
-			return;
+			return false;
 		if ( !s.uWidth )
 		{
 			s.bAnalysisQueued = false;
-			return;
+			return false;
 		}
 		// Part 1: luma pyramid and the two coarse motion levels (~1.6 ms on the Deck);
 		// part 2, one vblank later: the finest motion level and the cut statistics.
@@ -1198,7 +1202,7 @@ namespace kfg
             // No submission occurred. Retain the pending plan for the next
             // paint (or the existing inline completion on a new source).
             s.pszLastProblem = "analysis_command_buffer_unavailable";
-            return;
+            return false;
         }
 		std::optional<uint32_t> oQuery;
 		if ( s.analysisPool != VK_NULL_HANDLE && !s.analysisTimingFailed )
@@ -1233,13 +1237,25 @@ namespace kfg
             if(auto *done=FindFrame(s,s.analysisFrameID)) {done->bAnalysisReady=true; done->analysisSeq=seq;}
 			s.bAnalysisQueued = false;
         }
+		return true;
+	}
+
+	// A successful DRM commit has already handed off the completed composite.
+	// Use the page-flip wait to start the same queue work that otherwise
+	// runs after Present. Do not advance the scheduler or touch the scanout.
+	void BeforeFlipWait()
+	{
+		State_t &s = g_State;
+		s.analysisWindow.beforeWait( s.bPending && s.bApplied && s.bAnalysisQueued,
+			[&] { return SubmitAnalysis( s ); }, [] { return get_time_in_nanos(); } );
 	}
 
 	void OnPresented( bool bPresented )
 	{
 		State_t &s = g_State;
-        WriteStatus(s,get_time_in_nanos());
-		SubmitAnalysis( s );
+		s.analysisWindow.afterPresent( [&] { return SubmitAnalysis( s ); },
+			[] { return get_time_in_nanos(); } );
+		WriteStatus( s, get_time_in_nanos() );
 		if ( !s.bPending )
 			return;
 		s.bPending = false;

@@ -38,6 +38,9 @@ namespace kfg
 	void OnPaint( FrameInfo_t *pFrameInfo, uint64_t ulBaseCommitID, uint32_t uAppID, uint64_t ulTargetVBlankNs, uint64_t ulRefreshCycleNs );
 	// steamcompmgr paint_all, after the present: whether it reached the backend.
 	void OnPresented( bool bPresented );
+	// Compositor thread only. Called after a successful physical commit,
+	// immediately before the existing DRM page-flip wait.
+	void BeforeFlipWait();
 
 	// vulkan_composite, before the upscalers: records copy, analysis and generation
 	// passes into the composite command buffer and substitutes layer 0.

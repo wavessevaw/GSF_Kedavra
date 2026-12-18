@@ -36,6 +36,15 @@ index c9034b7..4a48f8b 100644
  			{
 +				if ( isPageFlip ) kfg::OnDrmCommitFailed( &m_PresentCtxs[uCurrentPresentCtx], m_PresentCtxs[uCurrentPresentCtx].ulPendingFlipCount );
  				drm_log.errorf_errno( "flip error" );
+@@ -4465,6 +4470,8 @@ namespace gamescope
+ 			if ( isPageFlip )
+ 			{
++				if ( drm->uPendingFlipCount.load() == uNewPendingFlipCount )
++					kfg::BeforeFlipWait();
+ 				// Wait for bPendingFlip to change from true -> false.
+ 				drm->uPendingFlipCount.wait( uNewPendingFlipCount );
+ 				assert( drm->uPendingFlipCount == 0 );
+ 			}
 diff --git a/src/meson.build b/src/meson.build
 index 498bca6..cb8d92a 100644
 --- a/src/meson.build

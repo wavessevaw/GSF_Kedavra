@@ -151,30 +151,36 @@ vec2 search(int sa, int sb, vec2 q, ivec2 size, vec2 preds[7], int npred, bool c
 		// whose coarse vector landed on a wrong but similar-looking match (flat or repeating
 		// texture) takes the camera motion when it fits as well.
 		vec2 origin = base;
-		for (int i = 0; i < npred; i++) {
-			// Earlier spatial predictors use the same penalty origin. The final
-			// camera predictor has a different origin; only skip it when it
-			// equals base (whose penalty was also zero). Keep strict tie order.
-			bool duplicate = false;
-			if (i < npred - 1) {
-				for (int m = 0; m < i; m++) {
-					if (preds[m] == preds[i]) {
-						duplicate = true;
-						break;
-					}
-				}
-			} else if (npred > 1 && preds[i] == base) {
-				duplicate = true;
-			}
-			if (duplicate)
-				continue;
-			vec2 o = i == npred - 1 ? preds[i] : base;
-			float c = sad(sa, sb, q, preds[i], size) + u_lambda * 0.1 * (abs(preds[i].x - o.x) + abs(preds[i].y - o.y));
+		// Spatial and temporal predictors are scored against base. Pack
+		// their first occurrences in ascending order, so lanes with the
+		// same number of unique vectors perform the same number of SADs.
+		// The camera competes last, without the spatial penalty. If it
+		// coincides with a predictor we already know its unpenalised SAD.
+		vec2 camera = preds[npred - 1];
+		uint pending = (1u << (npred - 1)) - 1u;
+		float cameraCost = -1.0;
+		while (pending != 0u) {
+			int i = findLSB(pending);
+			vec2 v = preds[i];
+			uint group = 1u << i;
+			for (int j = 1; j <= 5; j++)
+				group |= preds[j] == v ? 1u << j : 0u;
+			pending &= ~group;
+			float raw = sad(sa, sb, q, v, size);
+			if (v == camera)
+				cameraCost = raw;
+			float c = raw + u_lambda * 0.1 * (abs(v.x - base.x) + abs(v.y - base.y));
 			if (c < best_cost) {
 				best_cost = c;
-				best = preds[i];
-				origin = o;
+				best = v;
 			}
+		}
+		if (cameraCost < 0.0)
+			cameraCost = sad(sa, sb, q, camera, size);
+		if (cameraCost < best_cost) {
+			best_cost = cameraCost;
+			best = camera;
+			origin = camera;
 		}
 		// A predictor that already matches almost perfectly (static content, the camera
 		// motion of a turn that the coarser level found) needs no search around it.
