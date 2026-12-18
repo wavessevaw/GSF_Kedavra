@@ -231,6 +231,7 @@ namespace kfg
         struct AnalysisQuery { uint32_t slot; uint64_t serial; bool first, last, pair; };
         std::deque<AnalysisQuery> pendingAnalysis;
         KfgAnalysisTiming analysisTiming;
+        KfgAnalysisWindow analysisWindow;
         bool analysisTimingFailed = false;
 		double flAnalysisUsLast = 0, flAnalysisUsSum = 0;
 		uint64_t ulAnalysisPairs = 0;
@@ -1257,6 +1258,7 @@ namespace kfg
 			"\"policy\":%d,\"req_multiplier\":%d,\"req_base_fps\":%d,\"req_auto_floor\":%d,\"auto_floor\":%u,"
 			"\"post\":\"%s\",\"post_active\":%s,\"post_error\":\"%s\",\"post_frames\":%" PRIu64 ",\"post_skipped\":%" PRIu64 ","
 			"\"gpu_post_us_last\":%.1f,\"gpu_post_us_avg\":%.1f,\"gpu_analysis_us_last\":%.1f,\"gpu_analysis_us_avg\":%.1f,\"analysis_pairs\":%" PRIu64 ","
+			"\"analysis_before_wait\":%" PRIu64 ",\"analysis_after_present\":%" PRIu64 ",\"analysis_head_start_us_avg\":%.1f,"
 			"\"hdr_enabled\":%s,\"transfer\":\"%s\",\"post_hdr_limited\":%s,"
 			"\"analysis_width\":%u,\"analysis_height\":%u,\"vrr_held\":%s,\"output_height\":%u,\"focus_status\":\"%s\",\"focus_frames\":%" PRIu64 "}\n",
 			s.srManagedApp, s.srVirtualWidth, s.srVirtualHeight, s.srSelected ? "true" : "false", (s.srSelected && s.srCascadeActive) ? "true" : "false", s.srCascadeFrames, s.srHistoryFrames, "false", s.srCacheBuilds, s.srWidth, s.srHeight, s.srOutputWidth, s.srOutputHeight,
@@ -1276,6 +1278,8 @@ namespace kfg
 			s.ulPostFrames, s.ulPostSkipped,
 			s.flPostUsLast, s.ulPostSamples ? s.flPostUsSum / double( s.ulPostSamples ) : 0.0,
 			s.flAnalysisUsLast, s.ulAnalysisPairs ? s.flAnalysisUsSum / double( s.ulAnalysisPairs ) : 0.0, s.ulAnalysisPairs,
+			s.analysisWindow.early, s.analysisWindow.fallback,
+			s.analysisWindow.early ? double( s.analysisWindow.elapsedNs ) / ( 1000.0 * s.analysisWindow.early ) : 0.0,
 			cv_kfg_hdr ? "true" : "false", kfg_transfer_names[ s.nTransfer ], s.bPostLimited ? "true" : "false",
 			asz[ 0 ], asz[ 1 ], s.bVRRHeld ? "true" : "false", g_Hud.uOutputHeight, s.pszFocusStatus, s.ulFocusFrames );
         // Extend the JSON object just written, replacing its final closing brace.
@@ -1922,14 +1926,14 @@ namespace kfg
 
 	// The composite for this vblank is submitted and waited for; analysis goes behind it
 	// on the same queue, so it is complete before the next composite reads its results.
-	static void SubmitAnalysis( State_t &s )
+	static bool SubmitAnalysis( State_t &s )
 	{
 		if ( !s.bAnalysisQueued )
-			return;
+			return false;
 		if ( !s.uWidth )
 		{
 			s.bAnalysisQueued = false;
-			return;
+			return false;
 		}
 		// Part 1: luma pyramid and the two coarse motion levels (~1.6 ms on the Deck);
 		// part 2, one vblank later: the finest motion level and the cut statistics.
@@ -1939,7 +1943,7 @@ namespace kfg
             // No submission occurred. Retain the pending plan for the next
             // paint (or the existing inline completion on a new source).
             s.pszLastProblem = "analysis_command_buffer_unavailable";
-            return;
+            return false;
         }
 		std::optional<uint32_t> oQuery;
 		if ( s.analysisPool != VK_NULL_HANDLE && !s.analysisTimingFailed )
@@ -1974,6 +1978,17 @@ namespace kfg
             if(auto *done=FindFrame(s,s.analysisFrameID)) {done->bAnalysisReady=true; done->analysisSeq=seq;}
 			s.bAnalysisQueued = false;
         }
+		return true;
+	}
+
+	// A successful DRM commit has already handed off the completed composite.
+	// Use the page-flip wait to start the same queue work that otherwise
+	// runs after Present. Do not advance the scheduler or touch the scanout.
+	void BeforeFlipWait()
+	{
+		State_t &s = g_State;
+		s.analysisWindow.beforeWait( s.bPending && s.bApplied && s.bAnalysisQueued,
+			[&] { return SubmitAnalysis( s ); }, [] { return get_time_in_nanos(); } );
 	}
 
 	void OnPresented( bool bPresented )
@@ -1985,8 +2000,9 @@ namespace kfg
         if (s.bladePresented) ++s.bladePresentedFrames;
         else if(s.bladeRequested && s.bladePending && s.bladePathReason==std::string("active"))
             s.bladePathReason="present_failed";
-        WriteStatus(s,get_time_in_nanos());
-		SubmitAnalysis( s );
+		s.analysisWindow.afterPresent( [&] { return SubmitAnalysis( s ); },
+			[] { return get_time_in_nanos(); } );
+		WriteStatus( s, get_time_in_nanos() );
 		if ( !s.bPending )
 			return;
 		s.bPending = false;

@@ -74,6 +74,19 @@ bool stableEdge(ivec2 p, ivec2 size, vec3 a, vec3 b, out vec3 color)
 	return false;
 }
 
+float phaseWeight(vec4 sel, bool pair)
+{
+	float w_b = sel.z;
+	if (pair) {
+		// Side ratio at mid-phase -> weight of B at this phase, then lean an unreliable match
+		// towards the nearer frame rather than a ghost (as the per-phase selection did).
+		float wa = (1.0 - u_t) * (1.0 - w_b), wb = u_t * w_b;
+		w_b = wb / max(wa + wb, 1e-6);
+		w_b = mix(w_b, u_t < 0.5 ? 0.0 : 1.0, smoothstep(0.10, 0.20, sel.w));
+	}
+	return w_b;
+}
+
 void main()
 {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -121,6 +134,20 @@ void main()
 	bool moving = any(notEqual(s00.xy, vec2(0))) || any(notEqual(s10.xy, vec2(0))) ||
 	              any(notEqual(s01.xy, vec2(0))) || any(notEqual(s11.xy, vec2(0)));
 	bool marker = (u_flags & KFG_FLAG_DEBUG_MARKER) != 0 && p.x < 24 && p.y < 24;
+	// Four zero vectors imply zero spread, identical source coordinates
+	// at all phases and no temporal or blur correction. Visibility and
+	// error may still vary across blocks, so retain BOTH interpolations.
+#ifndef KFG_EXPERIMENT_SOFT_SELECT
+	if (!moving) {
+		vec4 field = mix(mix(s00, s10, fr.x), mix(s01, s11, fr.x), fr.y);
+		float w = phaseWeight(field, pair);
+		vec3 a = texelFetch(s_samplers[0], p, 0).rgb;
+		vec3 b = texelFetch(s_samplers[1], p, 0).rgb;
+		vec3 rgb = mix(a, b, w);
+		imageStore(dst, p, vec4(marker ? vec3(u_t) : rgb, 1.0));
+		return;
+	}
+#endif
 	vec3 stationary;
 	vec3 screenA = vec3(0.0), screenB = vec3(0.0);
 	bool haveScreenPair = moving && !marker && (u_flags & (KFG_FLAG_PQ | KFG_FLAG_SCRGB)) == 0;
@@ -270,14 +297,7 @@ void main()
 	// Out-of-frame samples: take the other side when only one is inside the image.
 	bool ina = all(greaterThanEqual(pa, vec2(0.0))) && all(lessThan(pa, vec2(size)));
 	bool inb = all(greaterThanEqual(pb, vec2(0.0))) && all(lessThan(pb, vec2(size)));
-	float w_b = sel.z;
-	if (pair) {
-		// Side ratio at mid-phase -> weight of B at this phase, then lean an unreliable match
-		// towards the nearer frame rather than a ghost (as the per-phase selection did).
-		float wa = (1.0 - u_t) * (1.0 - w_b), wb = u_t * w_b;
-		w_b = wb / max(wa + wb, 1e-6);
-		w_b = mix(w_b, u_t < 0.5 ? 0.0 : 1.0, smoothstep(0.10, 0.20, sel.w));
-	}
+	float w_b = phaseWeight(sel, pair);
 	if (ina && !inb)
 		w_b = 0.0;
 	else if (inb && !ina)

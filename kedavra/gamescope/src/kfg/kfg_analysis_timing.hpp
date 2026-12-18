@@ -29,3 +29,29 @@ struct KfgAnalysisTiming {
         return firstUs+us;
     }
 };
+
+// Owned by the compositor thread, never the DRM event thread. Keep the
+// two-part plan split across paints even if Present retries its commit.
+// A failed allocation has not advanced the plan and may be retried.
+struct KfgAnalysisWindow {
+    bool issued = false;
+    uint64_t submittedNs = 0, early = 0, fallback = 0, elapsedNs = 0;
+
+    template<class Submit, class Clock>
+    void beforeWait(bool applied, Submit submit, Clock now) {
+        if (!applied || issued || !submit()) return;
+        issued = true;
+        submittedNs = now();
+        ++early;
+    }
+    template<class Submit, class Clock>
+    void afterPresent(Submit submit, Clock now) {
+        if (issued) {
+            const uint64_t end = now();
+            if (end > submittedNs) elapsedNs += end - submittedNs;
+        } else if (submit()) {
+            ++fallback;
+        }
+        issued = false;
+    }
+};
