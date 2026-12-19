@@ -29,7 +29,7 @@ struct KfgForecast {
     unsigned span=0,delay=0,misses=0,slow=0,slowWarp=0,cooldown=0;
     bool due=false,lateSeen=false;
     uint64_t late=0,skipped=0,quiet=0,refused=0,throttles=0;
-    uint64_t bridges=0,settles=0,projects=0,duplicates=0,expired=0;
+    uint64_t bridges=0,settles=0,projects=0,duplicates=0,expired=0,queued=0;
     void reset() {
         id=0; span=delay=misses=slow=slowWarp=cooldown=0;
         anchor=0;last=-1;due=lateSeen=false;
@@ -97,7 +97,14 @@ struct KfgForecast {
         last=slot;
         int64_t age=slot-anchor;
         if(due) {
-            if(age<delay && usable(pair)){
+            // The final in-pair correction has two real endpoints. Its
+            // producer is already ahead of the composite on this same
+            // queue, with a history barrier. Let the GPU test cut/quiet
+            // there. Never read unfinished host data or predict this way.
+            const bool ordered=pair.valid && pair.mapped && pair.seq>pair.completed &&
+                               !cooldown && !slow && !slowWarp;
+            if(age<delay && (ordered || usable(pair))){
+                if(ordered)++queued;
                 ++settles;
                 return {Phase::Settle,unsigned(span-delay+age),span};
             }
@@ -108,11 +115,13 @@ struct KfgForecast {
         // input can fill additional display slots, never initiate a chain.
         if(!span || cooldown || age<=delay || age>5 || !cap || !hz)return repeat;
         unsigned elapsed=unsigned(age)-delay;
-        if(3*elapsed*cap>2*hz || !usable(pair))return repeat;
-        ++projects;
+        const unsigned nominal=(hz+cap-1)/cap;
+        if(unsigned(age)>nominal)return repeat;
         // By now we know this interval is at least age+1 ticks. At
         // 35 and 40 Hz this resolves the 2/3 ambiguity without a guess.
-        unsigned ticks=std::max(unsigned(age+1),(hz+cap-1)/cap);
+        unsigned ticks=std::max(unsigned(age+1),nominal);
+        if(3*elapsed>2*ticks || !usable(pair))return repeat;
+        ++projects;
         return {Phase::Project,elapsed,ticks};
     }
 };

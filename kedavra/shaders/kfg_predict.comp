@@ -69,7 +69,10 @@ void main() {
     vec2 p=vec2(ip);
     vec3 b=here(1,ip);
     vec3 anchor=bridge?here(0,ip):b;
-    if(!bridge && texelFetch(s_samplers[3],ivec2(0),0).x>0.5){imageStore(dst,ip,vec4(b,1));return;}
+    if(!bridge || u_level==1){
+        vec4 state=texelFetch(s_samplers[3],ivec2(0),0);
+        if(state.x>.5 || state.w==0.){imageStore(dst,ip,vec4(b,1));return;}
+    }
     vec4 v=field(p);
     vec2 d=v.xy*u_scale;
     if(v.z<0.15 || dot(d,d)<0.04){ imageStore(dst,ip,vec4(anchor,1));return; }

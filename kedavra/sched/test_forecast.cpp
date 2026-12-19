@@ -42,8 +42,8 @@ int main(){
     auto cut=good;cut.cut=true;
     auto quiet=good;quiet.quiet=true;
     assert(f.arrive(6,18,30,90,true,good).phase==P::Bridge);
-    assert(f.held(6,19,30,90,late).phase==P::Native);
-    assert(f.held(6,20,30,90,good).phase==P::Repeat);
+    assert(f.held(6,19,30,90,late).phase==P::Settle && f.queued==1);
+    assert(f.held(6,20,30,90,good).phase==P::Native);
     assert(f.arrive(7,21,30,90,true,cut).phase==P::Native);
     assert(f.arrive(8,24,30,90,true,quiet).phase==P::Native);
     assert(f.arrive(9,27,30,90,true,good).phase==P::Bridge);
@@ -55,6 +55,19 @@ int main(){
     assert(f.cooldown==4);
     for(int i=1;i<=4;i++)assert(!f.arrive(13+i,37+3*i,30,90,true,good).analyze);
     assert(f.arrive(18,52,30,90,true,{}).analyze);
+    // Fail closed on missing submission, no mapped stats or overload.
+    for(int k=0;k<3;++k){
+        F clock;
+        clock.arrive(1,0,30,90,false,{});
+        clock.arrive(2,3,30,90,true,{});
+        assert(clock.arrive(3,6,30,90,true,good).phase==P::Bridge);
+        auto missing=late;
+        if(k==0)missing.seq=0;
+        if(k==1)missing.mapped=false;
+        if(k==2)clock.sample(9000.,11111111);
+        assert(clock.held(3,7,30,90,missing).phase==P::Native);
+        assert(!clock.queued);
+    }
     f.reset();
     assert(f.held(18,53,30,90,good).phase==P::Repeat);
     for(int i=0;i<3;i++)f.sample(9000.,11111111);

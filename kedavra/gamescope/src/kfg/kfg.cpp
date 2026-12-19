@@ -809,6 +809,7 @@ namespace kfg
         fprintf(f,",\"predict_us_sum\":%.1f,\"predict_us_last\":%.1f,\"predict_samples\":%" PRIu64,
             s.predictedUsSum,s.predictedUsLast,s.predictedSamples);
         const auto &fc=s.forecast;
+        fprintf(f,",\"predict_queued_settle\":%" PRIu64,fc.queued);
         fprintf(f,",\"predict_bridge\":%" PRIu64 ",\"predict_settle\":%" PRIu64
             ",\"predict_project\":%" PRIu64 ",\"predict_duplicate\":%" PRIu64
             ",\"predict_expired\":%" PRIu64 ",\"predict_delay_slots\":%u",
