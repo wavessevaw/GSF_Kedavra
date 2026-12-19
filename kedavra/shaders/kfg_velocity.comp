@@ -35,13 +35,28 @@ float bridgeCost(vec2 p, vec2 d) {
     }
     return e*.25;
 }
+// Evaluate the measured backward displacement at a point in the new
+// image. Re-evaluate there because a bridge is in neither source space.
+vec2 cameraAt(vec2 x,vec2 c,vec4 m,vec4 lens) {
+    vec2 uv=2.*(x/vec2(u_srcSize)) -1.;
+    vec2 d=(x-.5*vec2(u_srcSize))*(2./float(u_srcSize.x));
+    vec2 v=c+vec2(dot(m.xy,uv),dot(m.zw,uv));
+    vec2 axis=lens.xy*inversesqrt(max(.01,dot(lens.xy,lens.xy)));
+    float k=dot(d,lens.xy);
+    return (v+d*k+(d-axis*dot(d,axis))*lens.w)/max(.6,1.-k*2./float(u_srcSize.x));
+}
 vec4 corrected(ivec2 block){
     vec2 p=(4.*vec2(block)+2.)*u_scale-.5;
     float zero=bridgeCost(p,vec2(0));
     if(zero<0.0001)return vec4(0,0,1,0);
     vec2 v=texelFetch(s_samplers[2],block,0).xy;
-    vec2 cam=kfg_global_at(3,(p+.5)/u_scale).zw;
-    cam=kfg_global_at(3,(p+.5)/u_scale+(u_t-1.)*cam).zw;
+    vec4 lens=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0);
+    vec2 c=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
+    vec4 grad=texelFetch(s_samplers[3],ivec2(3,0),0);
+    vec2 cp=(p+.5)/u_scale;
+    vec2 cam=cameraAt(cp,c,grad,lens);
+    cam=cameraAt(cp+(u_t-1.)*cam,c,grad,lens);
+    if(dot(lens.xy,lens.xy)>9.)cam=cameraAt(cp+(u_t-1.)*cam,c,grad,lens);
     vec2 adv=textureLod(s_samplers[2],(vec2(block)+.5+u_t*v*.25)/vec2(u_dstSize),0).xy;
     if(length(adv-v)>max(4.,.25*length(v)))adv=v;
     vec2 best=vec2(0);
@@ -54,7 +69,13 @@ vec4 corrected(ivec2 block){
         if(trial==vec2(0)||trial==best||(i==1&&adv==cam)||(i==2&&(v==cam||v==adv))||(i==3&&u_lambda==1.))continue;
         float cost=bridgeCost(p,trial);
         // Preserve the advected prior on poorly textured surfaces.
-        if(cost<e){best=trial;e=cost;}
+        if(cost<e){
+            best=trial;
+            e=cost;
+            // Do not jump between repeats of a texture when a validated
+            // common rotation explains this block nearly as well.
+            if(i==0 && dot(lens.xy,lens.xy)>1.)e=max(.0,cost*.76-.003);
+        }
     }
     float confidence=1.-smoothstep(.6,1.55,e/max(.016,zero));
     return vec4(best,confidence,e);
@@ -67,6 +88,58 @@ void storeMotion(ivec2 at, vec4 v) {
 // A negative confidence in texel zero is a veto for this bridge only.
 // The subsequent full solve writes the entire field anew before Settle.
 shared uint unexplained[64];
+// A pan can speed up between real frames. Estimate a SINGLE change
+// from 64 distributed endpoint pairs, with no CPU readback or added pass.
+// A trimmed error and an absolute bound reject scene changes and flashes.
+shared uint errors[18];
+shared float winner;
+float turnGain(uint lid) {
+    vec4 lens=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0);
+    vec2 c=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
+    float speed=length(c);
+    // Keep every lane on exactly the same barrier sequence.
+    if(length(lens.xy)<1. || speed<4. || texelFetch(s_samplers[3],ivec2(0),0).x>.5)return 1.;
+    vec2 p=(vec2(lid%8u,lid/8u)+.5)*.125;
+    vec2 at=(p-.5)*vec2(u_srcSize)*(2./float(u_srcSize.x));
+    float k=dot(at,lens.xy);
+    vec2 d=(c+at*k)/vec2(u_srcSize);
+    vec2 side=(at-lens.xy*k/dot(lens.xy,lens.xy))*lens.w/vec2(u_srcSize);
+    float proj=2.*k/float(u_srcSize.x);
+    vec3 now=textureLod(s_samplers[1],p,0).rgb;
+    float start=1.;
+    float base=1.;
+    for(int stage=0;stage<2;stage++){
+        if(lid<18u)errors[lid]=0u;
+        barrier();
+        if(stage==0){
+            float still=kfg_luma(abs(now-textureLod(s_samplers[0],p,0).rgb));
+            atomicAdd(errors[17],uint(min(.075,still)*8192.));
+        }
+        float stepSize=(stage==0?2.:.25)/speed;
+        for(int k=0;k<17;k++){
+            float r=start+float(k-8)*stepSize;
+            vec2 q=p+r*(d+r*side)/max(.6,1.-proj*r);
+            float e=kfg_luma(abs(now-textureLod(s_samplers[0],q,0).rgb));
+            bool valid=all(lessThan(abs(q-.5),vec2(.5))) && r>.38 && r<2.8;
+            atomicAdd(errors[k],uint((valid?min(e,.075):.075)*8192.));
+        }
+        barrier();
+        if(lid==0u){
+            uint best=8u;
+            for(uint k=0u;k<17u;k++)if(errors[k]<errors[best])best=k;
+            if(stage==0)base=float(min(errors[8],errors[17]));
+            float r=start+(float(best)-8.)*stepSize;
+            // Even a clear winner must explain the viewport in absolute
+            // terms (clipped average residual below 0.0326).
+            bool fits=float(errors[best])<min(.76*base,17100.);
+            winner=(stage==0 || (fits && abs(r-1.)*speed>1.25))?r:1.;
+        }
+        barrier();
+        start=winner;
+        barrier();
+    }
+    return start;
+}
 void confirm(ivec2 block){
     bool probe=all(equal(gl_WorkGroupID.xy,uvec2(0)));
     uint lid=gl_LocalInvocationIndex;
@@ -83,7 +156,15 @@ void confirm(ivec2 block){
             }
         }
     }
-    if(probe && lid==0u && unexplained[0]>=58u)v.z=-1.;
+    if(probe){
+        float gain=turnGain(lid);
+        if(lid==0u){
+            // A negative second moment is reserved for a measured speed
+            // correction. It only suppresses mixed-surface testing at (0,0).
+            if(gain!=1.) {imageStore(dst,block,vec4(v.xyz,-gain));return;}
+            if(unexplained[0]>=58u)v.z=-1.;
+        }
+    }
     if(all(lessThan(block,u_dstSize)))storeMotion(block,v);
 }
 
@@ -93,8 +174,13 @@ void main() {
     if(any(greaterThanEqual(block,u_dstSize))) return;
     if(texelFetch(s_samplers[3],ivec2(0),0).x>0.5){storeMotion(block,vec4(0));return;}
     vec2 p=4.*vec2(block)+1.5;
-    vec2 camera=kfg_global_at(3,p).zw;
+    vec4 lens=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0);
+    vec2 camera=cameraAt(p+.5,texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw,
+        texelFetch(s_samplers[3],ivec2(3,0),0),lens);
     vec2 local=texelFetch(s_samplers[2],block,0).zw;
+    if(dot(lens.xy,lens.xy)>1. && length(local-camera)<max(3.,.12*length(camera))) {
+        storeMotion(block,vec4(camera,1,0));return;
+    }
 #if PREDICT_METHOD == 1
     storeMotion(block,vec4(camera,1,0));
 #elif PREDICT_METHOD == 2

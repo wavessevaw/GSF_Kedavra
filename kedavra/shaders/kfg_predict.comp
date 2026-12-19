@@ -89,6 +89,43 @@ vec4 selectSurface(vec2 p,vec4 v) {
     if((u_flags&KFG_FLAG_BRIDGE)==0)return near;
     return costAt(p,other)+.013<costAt(p,near)?other:near;
 }
+// Evaluate both rays directly. k = tan(theta)^2. The cubic expansion
+// of tan(t*atan(sqrt(k))) / sqrt(k) avoids a per-pixel angle solve.
+vec2 ray(vec2 at, vec2 c, vec2 lens, float t, float ih) {
+    float k=ih*ih*dot(c,lens);
+    float r=t*(1.+(t*t-1.)*(k/3.));
+    float v=dot(at,lens)*r;
+    vec2 transverse=at-lens*dot(at,lens)/max(.01,dot(lens,lens));
+    return (c*r+at*v+transverse*(.5*k*r*r/ih))/max(.6,1.-v*ih);
+}
+// A point on a moving silhouette often sees a different surface in
+// each real image. A low-confidence block alone cannot tell which one
+// is visible. Test the motion on either side of the silhouette using
+// both endpoints at the requested time. No colour-class or HUD mask.
+float agreement(vec2 p,vec2 v) {
+    vec2 d=v*u_scale;
+    vec3 a=kfg_tap(0,p+u_t*d,u_fullSize).rgb;
+    vec3 b=kfg_tap(1,p+(u_t-1.)*d,u_fullSize).rgb;
+    return diff(a,b);
+}
+vec4 resolveEdge(vec2 p,vec4 v) {
+    float err=agreement(p,v.xy);
+    if(err<.065 && v.z>.45)return v;
+    vec2 axis=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
+    vec2 off=axis*inversesqrt(max(1.,dot(axis,axis)));
+    vec4 pick=v;
+    float best=max(err,.07);
+    for(int i=0;i<4;i++){
+        float r=i<2?9.:21.;
+        vec4 u=field(p+(i%2==0?r:-r)*off);
+        if(u.z<.3||separated(u)||length(u.xy-v.xy)<1.||dot(u.xy,u.xy)<.16)continue;
+        float test=agreement(p,u.xy);
+        if(test+.022<best && test<.125){
+            pick=u;best=test;
+        }
+    }
+    return pick;
+}
 void main() {
     ivec2 ip=ivec2(gl_GlobalInvocationID.xy);
     if(any(greaterThanEqual(ip,u_dstSize)))return;
@@ -96,7 +133,9 @@ void main() {
     vec2 p=vec2(ip);
     vec3 b=here(1,ip);
     vec3 anchor=bridge?here(0,ip):b;
-    if(bridge && u_level==0 && texelFetch(s_samplers[2],ivec2(0),0).z<0.){
+    vec4 meta=texelFetch(s_samplers[2],ivec2(0),0);
+    float gain=bridge && u_level==0 && meta.w<0.?-meta.w:1.;
+    if(bridge && u_level==0 && meta.z<0.){
         imageStore(dst,ip,vec4(anchor,1));return;
     }
     if(!bridge || u_level==1){
@@ -105,8 +144,9 @@ void main() {
     }
     vec4 v=field(p);
     v=selectSurface(p,v);
+    if(bridge && diff(b,anchor)>.20)v=resolveEdge(p,v);
     vec2 d=v.xy*u_scale;
-    if(v.z<0.15 || dot(d,d)<0.04){ imageStore(dst,ip,vec4(anchor,1));return; }
+    if(gain==1. && (v.z<0.15 || dot(d,d)<0.04)){ imageStore(dst,ip,vec4(anchor,1));return; }
     if(centre(p)&&ink(ip)) { imageStore(dst,ip,vec4(anchor,1));return; }
     if(diff(b,here(0,ip))<.003){
         // A single-pixel line can be surrounded by moving content. Keep
@@ -144,9 +184,32 @@ void main() {
     // For rotational camera motion the midpoint lies outside its chord.
     // Approximate the arc only for motion supported by the camera fit.
     if(bridge){
+        vec4 lens=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0);
         vec4 m=texelFetch(s_samplers[3],ivec2(3,0),0);
         float spin=2.*m.z/float(u_srcSize.x);
-        if(abs(spin)>.005){
+        if(dot(lens.xy,lens.xy)>1.){
+            vec2 c=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
+            float ih=2./float(u_srcSize.x);
+            vec2 at=((p+.5)/u_scale-.5*vec2(u_srcSize))*ih;
+            float bend=u_level==1?lens.z:clamp(1.-1./gain,-.65,.65);
+            if(u_level==0 && abs(gain-u_lambda)<.06)bend=0.;
+            float time=u_t-.5*u_t*(1.-u_t)*bend;
+            vec2 before=ray(at,c*gain,lens.xy*gain,time,ih)*u_scale;
+            vec2 after=ray(at,c*gain,lens.xy*gain,time-1.,ih)*u_scale;
+            vec2 span=before-after;
+            float offset=length(span-d);
+            bool match=offset<max(2.4,.11*length(d)) && length(m.xz)<2.;
+            if(gain!=1. || match){
+                bool ok=true;
+                if(gain!=1. || offset>1.75){
+                    vec3 r0=kfg_tap(0,p+before,u_fullSize).rgb;
+                    vec3 r1=kfg_tap(1,p+after,u_fullSize).rgb;
+                    ok=diff(r0,r1)<.09 || (gain!=1. && diff(r0,r1)<diff(anchor,b));
+                }
+                if(ok){q1=p+after;d=span;}
+                else if(v.z<.15 || dot(d,d)<.04){imageStore(dst,ip,vec4(anchor,1));return;}
+            }
+        }else if(abs(spin)>.005){
             vec2 uv=2.*((q1+.5)/u_scale)/vec2(u_srcSize)-1.;
             vec2 camera=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw
                         +vec2(dot(m.xy,uv),dot(m.zw,uv));
@@ -166,19 +229,38 @@ void main() {
     }else rgb=tap_sharp(1,clamp(q1,vec2(0),hi),u_fullSize).rgb;
     // Fuse only for matching colours. Hard occlusions, the protected sight,
     // a mismatch and absence of either source all retain one sharp surface.
-    if(bridge && !outside && !centre(q0) && !centre(q1)
+    if(bridge && !outside
         && all(greaterThanEqual(q0,vec2(0))) && all(lessThanEqual(q0,hi))){
         vec3 other=preferPast?kfg_tap(1,q1,u_fullSize).rgb:kfg_tap(0,q0,u_fullSize).rgb;
         float limit=(u_flags&KFG_FLAG_SCRGB)!=0?.12*max(1.,kfg_luma(abs(rgb))):.12;
         float mismatch=diff(other,rgb);
-        if(mismatch>limit){
-            // A stationary stroke at a displaced address belongs to the
-            // screen. Reconstruct the background using the opposite side.
-            ivec2 at=safe(ivec2(round(preferPast?q0:q1)));
-            vec3 a=here(0,at),b0=here(1,at);
-            if(diff(a,b0)<.004 && diff(a,rgb)<.32)
-                rgb=other;
-        }else{
+        float farColour=min(diff(anchor,rgb),diff(b,rgb));
+        if(mismatch>limit || farColour>limit*1.35){
+            // A thin gap between two screen-locked objects can have both
+            // transported samples hidden. Do not copy either silhouette.
+            vec2 qa=preferPast?q0:q1;
+            ivec2 at=safe(ivec2(round(qa)));
+            vec3 c0=here(0,at),c1=here(1,at);
+            float first=diff(c0,c1);
+            float second=min(diff(other,anchor),diff(other,b));
+            if(first<.007 && diff(c0,rgb)<.38) {
+                ivec2 bt=safe(ivec2(round(preferPast?q1:q0)));
+                bool both=diff(here(0,bt),here(1,bt))<.007;
+                rgb=both && second>.095 ? (preferPast?anchor:b) : other;
+            }else if(mismatch>limit && farColour>second+.08 && second<.15)rgb=other;
+            else if(mismatch>1.7*limit && farColour>.08){
+                // The transported point can be on a different moving layer.
+                // Only discard that side if its own trajectory explains it.
+                vec4 layer=field(qa);
+                vec2 flow=layer.xy*u_scale;
+                if(layer.z>.4 && !separated(layer) && length(flow-d)>3.){
+                    vec2 address=qa+(preferPast?-flow:flow);
+                    vec3 test=preferPast?kfg_tap(1,address,u_fullSize).rgb:
+                                        kfg_tap(0,address,u_fullSize).rgb;
+                    if(diff(rgb,test)<.06 && second<farColour+.05)rgb=other;
+                }
+            }
+        }else if(!centre(q0) && !centre(q1)){
             float w=1.-smoothstep(.4*limit,limit,mismatch);
             rgb=mix(rgb,other,w*min(u_t,1.-u_t));
         }

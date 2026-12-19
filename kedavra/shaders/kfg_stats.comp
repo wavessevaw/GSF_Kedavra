@@ -146,12 +146,28 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
     vec2 d=((vec2(q)+.5)-.5*vec2(size))*(2./float(size.x));
     vec2 v=texelFetch(s_samplers[2],q,0).zw;
     vec2 c=vec2(0),ab=vec2(0);
-    for(int it=0;it<5;++it){
-        float err=length(v-c-ab.x*d-ab.y*perp(d));
-        float w=it==0?1.:1.-smoothstep(0.75,it==1?24.:it==2?12.:it==3?6.:3.0,err);
-        // Two vec4 sums carried by disjoint portions of the histogram.
+    // For a yaw or pitch, displacement grows quadratically towards the
+    // borders. The observed endpoint d+v/H converts its rational denominator
+    // into a linear regressor. Eliminate the similarity columns first.
+    float ih=.5/float(size.x);
+    vec2 axis=vec2(0),lens=vec2(0);
+    for(int it=0;it<6;++it){
+        vec2 end=d+ih*v;
+        vec2 side=perp(axis);
+        vec2 extra=side*dot(side,d)*(.5*ih*dot(c,axis));
+        float err=length(v-c-ab.x*d-ab.y*perp(d)-end*dot(d,lens)-extra*length(lens));
+        axis=c/max(length(c),2.);
+        side=perp(axis);
+        vec2 h=end*dot(d,axis)+side*dot(side,d)*(.5*ih*dot(c,axis));
+        float w=it<=1?1.:1.-smoothstep(0.75,it==2?max(20.,length(c)*.56):it==3?12.:it==4?7.:3.8,err);
+        // Reuse disjoint regions of histogram memory for the normal equations.
         vec4 a=w*vec4(1.,d,dot(d,d));
         vec4 b=w*vec4(v,dot(d,v),dot(perp(d),v));
+        vec4 u=w*vec4(h,dot(d,h),dot(perp(d),h));
+        vec2 hh=w*vec2(dot(h,h),dot(h,v));
+        for(uint k=0u;k<4u;++k)s_hist[1024u+k*256u+lid]=floatBitsToUint(u[k]);
+        s_hist[2048u+lid]=floatBitsToUint(hh.x);
+        s_hist[2304u+lid]=floatBitsToUint(hh.y);
         s_acc[lid]=a.xyz;
         s_best[lid]=floatBitsToUint(a.w);
         for(uint k=0u;k<4u;++k)s_hist[k*256u+lid]=floatBitsToUint(b[k]);
@@ -160,21 +176,32 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
             if(lid<s){
                 s_acc[lid]+=s_acc[lid+s];
                 s_best[lid]=floatBitsToUint(uintBitsToFloat(s_best[lid])+uintBitsToFloat(s_best[lid+s]));
-                for(uint k=0u;k<4u;++k){
+                for(uint k=0u;k<10u;++k){
                     uint i=k*256u+lid;
                     s_hist[i]=floatBitsToUint(uintBitsToFloat(s_hist[i])+uintBitsToFloat(s_hist[i+s]));
                 }
             }
             barrier();
         }
+        for(uint k=0u;k<4u;++k)u[k]=uintBitsToFloat(s_hist[1024u+k*256u]);
+        hh=vec2(uintBitsToFloat(s_hist[2048]),uintBitsToFloat(s_hist[2304]));
         a=vec4(s_acc[0],uintBitsToFloat(s_best[0]));
         for(uint k=0u;k<4u;++k)b[k]=uintBitsToFloat(s_hist[k*256u]);
         barrier();
         float n=max(1.,a.x);
         vec2 centre=a.yz/n;
         float spread=a.w-dot(centre,a.yz);
-        if(n<40. || spread<.08*n || (it==4 && (n<118. || spread<.17*n)))return;
-        ab=(b.zw-vec2(dot(centre,b.xy),dot(perp(centre),b.xy)))/spread;
+        if(n<40. || spread<.08*n || (it==5 && (n<(length(lens)>6.?89.:118.) || spread<.15*n)))return;
+        vec2 crossV=b.zw-vec2(dot(centre,b.xy),dot(perp(centre),b.xy));
+        vec2 crossH=u.zw-vec2(dot(centre,u.xy),dot(perp(centre),u.xy));
+        float normH=hh.x-dot(u.xy,u.xy)/n-dot(crossH,crossH)/spread;
+        float gain=normH>.012*n?(hh.y-dot(u.xy,b.xy)/n-dot(crossH,crossV)/spread)/normH:0.;
+        gain=clamp(gain,0.,min(.19/ih,1.9*length(c)));
+        gain*=smoothstep(.38,1.2,gain);
+        lens=axis*gain;
+
+        ab=(crossV-gain*crossH)/spread;
+        b.xy-=gain*u.xy;
         c=b.xy/n-ab.x*centre-ab.y*perp(centre);
     }
     if(lid==0u){
@@ -184,6 +211,16 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
         vec2 f=-inv.x*c-inv.y*perp(c);
         float ar=float(size.y)/float(size.x);
         vec2 fa=vec2(inv.x-1.,inv.y)*float(size.x)*2.;
+        float bend=0.;
+        if((u_flags&KFG_FLAG_TEMPORAL)!=0 && length(lens)>1.){
+            vec2 old=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
+            vec2 prior=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).xy;
+            float gain=length(c)/max(1.,length(old));
+            if(texelFetch(s_samplers[3],ivec2(0),0).x<.5 && length(prior)>.75 && dot(c,old)>.98*length(c)*length(old) &&
+               abs(gain-u_t)>.06 && abs(gain-1.)>.06 && gain>.45 && gain<2.8)
+                bend=clamp(1.-1./gain,-.65,.65);
+        }
+        imageStore(dst,KFG_LENS_TEXEL,vec4(lens,bend,.5*ih*dot(c,lens)));
         imageStore(dst,KFG_GLOBAL_TEXEL,vec4(f,c));
         imageStore(dst,ivec2(2,0),vec4(fa.x,-fa.y*ar,fa.y,fa.x*ar));
         imageStore(dst,ivec2(3,0),vec4(ab.x,-ab.y*ar,ab.y,ab.x*ar));
@@ -241,6 +278,7 @@ void main()
 				curve = consistent * delta * (u_t / (1.0 + u_t)) * agreement * smoothstep(0.12, 0.35, change);
 			}
 			imageStore(dst, KFG_CURVE_TEXEL, vec4(rawChange, curve));
+            imageStore(dst, KFG_LENS_TEXEL, vec4(0));
 		}
 		return;
 	}
@@ -275,7 +313,18 @@ void main()
 	// Distributed support for motion; a single static HUD or a coincidentally
     // matching block cannot certify a moving scene.
     refineCamera(lid,cell,size);
+    // A very different new image inflates the zero-motion residual:
+    // even unrelated nearest matches can look good relative to it.
+    // Test a forward/backward cycle once per cell. Pack votes above
+    // the low 16-bit count (both reductions sum at most 256 votes).
+    ivec2 at=min((start+end)/2,size-1);
+    vec2 shift=texelFetch(s_samplers[2],at,0).xy*.25;
+    vec2 target=vec2(at)+shift;
+    vec2 back=kfg_tap(2,target,size).zw*.25;
+    bool valid=all(greaterThanEqual(target,vec2(0))) && all(lessThan(target,vec2(size)));
+    bool cycle=valid && length(shift+back)<1.5;
     s_supported[lid] = (n > 0.0 && zero > .025*n && mc < .36*zero && inc < .5*n) ? 1u : 0u;
+    if(cycle)s_supported[lid]+=65536u;
     s_bad[lid] = bad;
 	s_mc[lid] = mc;
 	s_zero[lid] = zero;
@@ -306,7 +355,11 @@ void main()
 		// field as scattered as a cut's, but motion removes four fifths of the difference.
 		float incoherent = s_inc[0] / total;
 		bool unexplained = mean_mc > 0.012 && ((incoherent > 0.4 && mean_mc > 0.26 * mean_zero) || mean_mc > 0.85 * mean_zero);
-		float cut = (frac_bad > u_cutThreshold || unexplained) && s_supported[0] * 4u < uint(min(size.x,16)*min(size.y,16)) ? 1.0 : 0.0;
+		uint supported=s_supported[0]&65535u;
+        uint cycles=s_supported[0]>>16u;
+        bool lost=cycles<36u && incoherent>.4 && mean_mc>.045;
+        float cut=(frac_bad>u_cutThreshold || unexplained || lost) &&
+                  supported*4u<uint(min(size.x,16)*min(size.y,16)) ? 1.0 : 0.0;
 		imageStore(dst, ivec2(0, 0), vec4(cut, frac_bad, s_mc[0] / total, s_zero[0] / total));
 	}
 }

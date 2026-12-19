@@ -38,7 +38,7 @@ extern "C" {
 #endif
 
 #define KFG_LEVELS 4      // luma levels 1..4
-#define KFG_STATS_WIDTH 5
+#define KFG_STATS_WIDTH 6  // 0..4 pair metadata, 5 perspective and turn rate
 #define KFG_RING 4        // frames / pairs kept so delayed outputs can still use their pair
 #define KFG_MAX_SLOTS 12 // preserve the shared push-constant ABI
 #define KFG_MAX_PASSES 16
@@ -411,6 +411,13 @@ static inline void kfg_plan_flow(kfg_plan *p, uint32_t w, uint32_t h, uint32_t f
 	x->slots[1] = kfg_ref(KFG_ROLE_LUMA, fb, 2);
 	x->slots[2] = kfg_ref(KFG_ROLE_FLOW, pr, 2);
 	x->nslots = 3;
+	// Only read the preceding completed pair, never the active stats target.
+	if (prev_pair >= 0 && tune->camera_ratio > 0.0f && prev_pair != (int)pr) {
+		x->slots[3] = kfg_ref(KFG_ROLE_STATS, (uint32_t)prev_pair, 0);
+		x->nslots = 4;
+		x->params.flags |= KFG_FLAG_TEMPORAL;
+		x->params.t = tune->camera_ratio;
+	}
 	x->params.src_size[0] = (int32_t)sz[2][0];
 	x->params.src_size[1] = (int32_t)sz[2][1];
 	x->params.cut_threshold = tune->cut_threshold;
