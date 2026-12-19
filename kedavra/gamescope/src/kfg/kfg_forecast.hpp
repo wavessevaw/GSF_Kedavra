@@ -27,12 +27,12 @@ struct KfgForecast {
     uint64_t id=0;
     int64_t anchor=0, last=-1;
     unsigned span=0,delay=0,misses=0,slow=0,slowWarp=0,cooldown=0;
-    bool due=false,lateSeen=false;
+    bool due=false,lateSeen=false,primed=false;
     uint64_t late=0,skipped=0,quiet=0,refused=0,throttles=0;
     uint64_t bridges=0,settles=0,projects=0,duplicates=0,expired=0,queued=0;
     void reset() {
         id=0; span=delay=misses=slow=slowWarp=cooldown=0;
-        anchor=0;last=-1;due=lateSeen=false;
+        anchor=0;last=-1;due=lateSeen=primed=false;
     }
     void pressure(unsigned &streak) {
         if(++streak>=3){
@@ -65,16 +65,19 @@ struct KfgForecast {
         span=(id && source>id && adjacent && slot>anchor && slot-anchor<=5)?
             unsigned(slot-anchor):0;
         last=anchor=slot;id=source;due=false;
-        // A 30 Hz source at 90 Hz has two intervening display ticks. At
-        // fractional 35/40 Hz reserve just one, even across a longer interval.
-        delay=cap && hz>=3*cap && hz>=85 ? 2u : 1u;
-        if(span>0)delay=std::min(delay,span-1);
+        // A fractional cap alternates short and long source intervals.
+        // On the OLED, budget for the long interval to avoid extrapolating
+        // just before a timely stop. A short interval can retire the old
+        // native on arrival and continue inside the new pair next tick.
+        delay=cap && hz>=85 ? std::clamp((hz+cap-1)/cap,2u,4u)-1u : 1u;
+        if(span>0)delay=span==1?0u:std::min(delay,span);
+        else primed=false;
         bool paired=span!=0;
         if(cooldown){--cooldown;++skipped;paired=false;}
         Step s{Phase::Native,0,1,1.f,paired};
         // An early source may arrive on the exact tick owed to the pending
         // real image. Retire that image now and keep just the latest one.
-        if(pending && paired && span<=2){
+        if(pending && paired && (span==1 || span<=delay)){
             delay=span;
             due=true;
             lateSeen=false;
@@ -83,6 +86,14 @@ struct KfgForecast {
         if(pending)++expired;
         if(!pending && paired && delay && before && usable(prior) && !cooldown) {
             due=true;
+            if(primed && span==delay)--delay;
+            primed=true;
+            // Prime the whole interval only once. A phase of zero is the
+            // endpoint already on screen, never a new generated frame.
+            if(span==delay){
+                lateSeen=false;
+                return {Phase::Repeat,0,1,1.f,true};
+            }
             s.phase=Phase::Bridge;
             s.num=span-delay;s.den=span;
             s.ratio=std::clamp(float(span)/float(before),.5f,2.f);
@@ -116,9 +127,9 @@ struct KfgForecast {
         if(!span || cooldown || age<=delay || age>5 || !cap || !hz)return repeat;
         unsigned elapsed=unsigned(age)-delay;
         const unsigned nominal=(hz+cap-1)/cap;
-        if(elapsed>2 || (unsigned(age)>nominal && delay<2))return repeat;
-        // By now we know this interval is at least age+1 ticks. At
-        // 35 and 40 Hz this resolves the 2/3 ambiguity without a guess.
+        if((hz>=85 && unsigned(age)<nominal) || elapsed>2 || (unsigned(age)>nominal && delay<2))return repeat;
+        // An input arriving after the nominal interval must span at
+        // least age+1 slots. Only extrapolate the uncovered remainder.
         unsigned ticks=std::max(unsigned(age+1),nominal);
         if(3*elapsed>2*ticks || !usable(pair))return repeat;
         ++projects;

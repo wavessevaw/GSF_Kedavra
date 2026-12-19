@@ -18,13 +18,13 @@ int main(){
                 assert(step.num>0 && step.num<step.den);
                 if(step.phase==P::Project)assert(3*step.num<=2*step.den);
                 ++gen;
-            }else if(step.phase==P::Native)++real;
+            }else if(step.phase==P::Native || step.phase==P::Carry)++real;
             else ++repeat;
             assert(f.held(id,i,cap,90,good).phase==P::Repeat);
         }
         printf("90Hz cap=%u real=%u gen=%u repeat=%u bridge=%llu settle=%llu project=%llu\n",
             cap,real,gen,repeat,(unsigned long long)f.bridges,(unsigned long long)f.settles,(unsigned long long)f.projects);
-        assert(real==60*cap && gen+real>=5394 && gen+real+repeat==5400);
+        assert(real+unsigned(f.due)==60*cap && gen+real>=5394 && gen+real+repeat==5400);
         if(cap==30 || cap==45)assert(!f.projects);
     }
     F f;
