@@ -140,6 +140,27 @@ void camera(uint lid, ivec2 size, bool backward, out vec2 c, out vec4 m)
 void main()
 {
 	uint lid = gl_LocalInvocationID.x;
+    if ((u_flags & KFG_FLAG_WITNESS) != 0) {
+        // Stratified 64x40 samples. A negative result is conservative:
+        // very small moving regions may not intersect this sample set.
+        uint seen=0u;
+        for(uint i=lid; i<2560u; i+=256u){
+            ivec2 cell=ivec2(int(i%64u),int(i/64u));
+            ivec2 q=(cell*2+1)*u_fullSize/ivec2(128,80);
+            vec3 c=texelFetch(s_samplers[0],q,0).rgb;
+            if(any(notEqual(c,texelFetch(s_samplers[1],q,0).rgb)))seen|=1u;
+            if(any(notEqual(c,texelFetch(s_samplers[2],q,0).rgb)))seen|=2u;
+        }
+        s_supported[lid]=seen;
+        barrier();
+        for(uint s=128u;s>0u;s>>=1){
+            if(lid<s)s_supported[lid]|=s_supported[lid+s];
+            barrier();
+        }
+        if(lid==0u)imageStore(dst,ivec2(0),vec4(float(s_supported[0]&1u),float(s_supported[0]>>1u),0,1));
+        return;
+    }
+
 	if ((u_flags & KFG_FLAG_GLOBAL) != 0) {
 		vec2 cf, cb;
 		vec4 mf, mb;

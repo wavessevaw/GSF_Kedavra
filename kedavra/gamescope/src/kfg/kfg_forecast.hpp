@@ -1,37 +1,44 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include "kfg_sched.h"
 
-// Causal clock. Only game commits advance the anchor. A missing phase is
-// dropped, never enqueued for later. No generation can delay a real decision.
+// At most one real endpoint is pending. Reconstruct the time between two
+// commits on arrival; extrapolate only when a display slot lacks a new commit.
+// Anchors are display slots rather than paints. No CPU wait and no FIFO drain.
 struct KfgForecast {
+    enum class Phase { Native, Carry, Bridge, Settle, Project, Repeat };
+    struct Pair {
+        bool valid=false;
+        uint64_t seq=0, completed=0;
+        bool mapped=false, cut=false, quiet=false;
+        bool ready() const { return valid && seq && seq<=completed && mapped; }
+    };
+    struct Step {
+        Phase phase;
+        unsigned num=0,den=1;
+        float ratio=1.f;
+        bool analyze=false;
+        bool generated() const {
+            return phase==Phase::Bridge || phase==Phase::Settle || phase==Phase::Project;
+        }
+    };
     uint64_t id=0;
-    int64_t anchor=0, previous=0;
-    unsigned span=0, misses=0, slow=0, slowWarp=0, cooldown=0;
-    int64_t lastPhase=0;
-    bool attempted=false;
-    uint64_t late=0, skipped=0, quiet=0, refused=0, throttles=0;
+    int64_t anchor=0, last=-1;
+    unsigned span=0,delay=0,misses=0,slow=0,slowWarp=0,cooldown=0;
+    bool due=false,lateSeen=false;
+    uint64_t late=0,skipped=0,quiet=0,refused=0,throttles=0;
+    uint64_t bridges=0,settles=0,projects=0,duplicates=0,expired=0;
     void reset() {
-        id=0; span=misses=slow=slowWarp=cooldown=0; lastPhase=0; anchor=previous=0; attempted=false;
+        id=0; span=delay=misses=slow=slowWarp=cooldown=0;
+        anchor=0;last=-1;due=lateSeen=false;
     }
     void pressure(unsigned &streak) {
         if(++streak>=3){
-            cooldown=8; ++throttles; misses=slow=slowWarp=0;
+            cooldown=4; ++throttles; misses=slow=slowWarp=0;
         }
     }
-    // Called after the real composite for each accepted source. A source
-    // without an adjacent predecessor only seeds luma history.
-    bool latch(uint64_t source,int64_t slot,bool adjacent) {
-        previous=anchor;
-        span=(id && source>id && adjacent && slot>previous && slot-previous<=5)?
-            unsigned(slot-previous):0;
-        anchor=lastPhase=slot; id=source; attempted=false;
-        if(cooldown){--cooldown; ++skipped;return false;}
-        return span>1;
-    }
-    // One timing observation per completed analysis. Long submissions can
-    // compete with the game even when a phase wasn't requested.
     void sample(double us,uint64_t periodNs) {
         if(periodNs && us>0.75*(double(periodNs)/1000.0))pressure(slow);
         else slow=0;
@@ -40,34 +47,72 @@ struct KfgForecast {
         if(periodNs && us>0.35*(double(periodNs)/1000.0))pressure(slowWarp);
         else slowWarp=0;
     }
-    kfg_decision choose(int64_t slot,uint64_t current,bool fresh,unsigned mult,
-                        bool paired,uint64_t seq,uint64_t completed,bool readable,
-                        bool cut,bool stationary) {
-        kfg_decision d{};
-        d.state=KFG_STATE_ACTIVE;
-        d.content=slot; d.pos=slot*KFG_SCHED_SUB;
-        d.src_a=current;
-        if(fresh){d.show=KFG_SHOW_REAL;return d;}
-        d.show=KFG_SHOW_REPEAT;
-        d.reason=KFG_REPEAT_CADENCE;
-        if(!id || current!=id || !paired || !span || slot<=lastPhase ||
-           slot-anchor>=int64_t(mult))return d;
-        const auto age=unsigned(slot-anchor);
-        // Keep the extrapolation horizon within 2/3 of the last real interval.
-        if(3*age>2*span)return d;
-        lastPhase=slot;
-        if(!seq || seq>completed || !readable){
-            if(!attempted){pressure(misses);attempted=true;}
-            ++late; d.reason=KFG_REPEAT_ME_LATE; return d;
+    bool usable(const Pair &pair) {
+        if(!pair.valid)return false;
+        if(!pair.ready()){
+            if(!lateSeen){pressure(misses);lateSeen=true;}
+            ++late;return false;
         }
-        if(!attempted)misses=0;
-        attempted=true;
-        if(cut || stationary){
-            if(cut)++refused;else ++quiet;
-            return d;
+        misses=0;
+        if(pair.cut){++refused;return false;}
+        if(pair.quiet){++quiet;return false;}
+        return true;
+    }
+    Step arrive(uint64_t source,int64_t slot,unsigned cap,unsigned hz,bool adjacent,
+                const Pair &prior) {
+        unsigned before=span;
+        bool pending=due;
+        span=(id && source>id && adjacent && slot>anchor && slot-anchor<=5)?
+            unsigned(slot-anchor):0;
+        last=anchor=slot;id=source;due=false;
+        // A 30 Hz source at 90 Hz has two intervening display ticks. At
+        // fractional 35/40 Hz reserve just one, even across a longer interval.
+        delay=cap && hz>=3*cap && hz>=85 ? 2u : 1u;
+        if(span>0)delay=std::min(delay,span-1);
+        bool paired=span!=0;
+        if(cooldown){--cooldown;++skipped;paired=false;}
+        Step s{Phase::Native,0,1,1.f,paired};
+        // An early source may arrive on the exact tick owed to the pending
+        // real image. Retire that image now and keep just the latest one.
+        if(pending && paired && span<=2){
+            delay=span;
+            due=true;
+            lateSeen=false;
+            return {Phase::Carry,0,1,1.f,true};
         }
-        d.phase_num=age; d.phase_den=span;
-        d.show=KFG_SHOW_GEN; d.reason=KFG_REPEAT_NONE;
-        return d;
+        if(pending)++expired;
+        if(!pending && paired && delay && before && usable(prior) && !cooldown) {
+            due=true;
+            s.phase=Phase::Bridge;
+            s.num=span-delay;s.den=span;
+            s.ratio=std::clamp(float(span)/float(before),.5f,2.f);
+            ++bridges;
+        }
+        lateSeen=false;
+        return s;
+    }
+    Step held(uint64_t current,int64_t slot,unsigned cap,unsigned hz,const Pair &pair){
+        Step repeat{Phase::Repeat};
+        if(!id || id!=current || slot<=last || slot<=anchor)return repeat;
+        last=slot;
+        int64_t age=slot-anchor;
+        if(due) {
+            if(age<delay && usable(pair)){
+                ++settles;
+                return {Phase::Settle,unsigned(span-delay+age),span};
+            }
+            due=false;
+            return {Phase::Native};
+        }
+        // Do not advance to the next source time speculatively. A missed
+        // input can fill additional display slots, never initiate a chain.
+        if(!span || cooldown || age<=delay || age>5 || !cap || !hz)return repeat;
+        unsigned elapsed=unsigned(age)-delay;
+        if(3*elapsed*cap>2*hz || !usable(pair))return repeat;
+        ++projects;
+        // By now we know this interval is at least age+1 ticks. At
+        // 35 and 40 Hz this resolves the 2/3 ambiguity without a guess.
+        unsigned ticks=std::max(unsigned(age+1),(hz+cap-1)/cap);
+        return {Phase::Project,elapsed,ticks};
     }
 };

@@ -192,7 +192,9 @@ namespace kfg
 		double flAnalysisUsLast = 0, flAnalysisUsSum = 0;
 		uint64_t ulAnalysisPairs = 0;
 
-        bool cutRepeat = false, unverified = false;
+        bool cutRepeat = false, unverified = false, checkChange=false;
+        gamescope::OwningRc<CVulkanTexture> pWitness;
+        VkDeviceSize witnessOffset=0;
 	};
 
 	static State_t g_State;
@@ -447,6 +449,7 @@ namespace kfg
 		for ( Frame_t &f : s.frames )
 			f = Frame_t{};
 		s.pOutput[ 0 ] = s.pOutput[ 1 ] = nullptr;
+        s.pWitness=nullptr;
 		s.pLastShown = nullptr;
 		s.bAnalysisQueued = false;
         s.analysisFrameID = 0;
@@ -497,7 +500,14 @@ namespace kfg
 			if ( !f.pPairSelect )
 				return false;
 		}
-		s.pOutput[ 0 ] = CreateImage( uWidth, uHeight, kfg_color_format( s.nTransfer ) );
+		s.pWitness=CreateImage(1,1,KFG_FORMAT_RGBA16F,true);
+        if(s.pWitness && s.pWitness->mappedData()){
+            VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT,0,0};
+            VkSubresourceLayout layout{};
+            g_device.vk.GetImageSubresourceLayout(g_device.device(),s.pWitness->vkImage(),&sub,&layout);
+            s.witnessOffset=layout.offset;
+        }else s.pWitness=nullptr;
+        s.pOutput[ 0 ] = CreateImage( uWidth, uHeight, kfg_color_format( s.nTransfer ) );
 		s.pOutput[ 1 ] = CreateImage( uWidth, uHeight, kfg_color_format( s.nTransfer ) );
 		if ( !s.pOutput[ 0 ] || !s.pOutput[ 1 ] )
 			return false;
@@ -799,6 +809,10 @@ namespace kfg
         fprintf(f,",\"predict_us_sum\":%.1f,\"predict_us_last\":%.1f,\"predict_samples\":%" PRIu64,
             s.predictedUsSum,s.predictedUsLast,s.predictedSamples);
         const auto &fc=s.forecast;
+        fprintf(f,",\"predict_bridge\":%" PRIu64 ",\"predict_settle\":%" PRIu64
+            ",\"predict_project\":%" PRIu64 ",\"predict_duplicate\":%" PRIu64
+            ",\"predict_expired\":%" PRIu64 ",\"predict_delay_slots\":%u",
+            fc.bridges,fc.settles,fc.projects,fc.duplicates,fc.expired,fc.delay);
         fprintf(f, ",\"predictive\":true,\"predict_late\":%" PRIu64 ",\"predict_pressure\":%" PRIu64
             ",\"predict_skipped\":%" PRIu64 ",\"predict_quiet\":%" PRIu64 ",\"predict_cut\":%" PRIu64
             ",\"predict_span\":%u,\"predict_cooldown\":%u",
@@ -876,7 +890,7 @@ namespace kfg
 		s.bPending = false;
 		s.bApplied = false;
 		s.bGenerateRecorded = false;
-        s.cutRepeat = s.unverified = false;
+        s.cutRepeat = s.unverified = s.checkChange = false;
 
 		// Generation needs a fixed vblank grid. Adaptive sync stays off for as long as a
 		// generation mode is selected, not per game or menu: each switch is a modeset (a black
@@ -1035,80 +1049,151 @@ namespace kfg
 		pFrameInfo->bRepeatFrame = false;
 	}
 
-	// Generation: picks or generates the frame of this vblank and puts it in layer 0.
-	static void RecordGenerate( CVulkanCmdBuffer *pCmd, State_t &s, FrameInfo_t::Layer_t &layer0 )
-	{
-        RecordHistoryBarrier(pCmd);
-        Resolve_t r = { &s, layer0.tex, s.uNextOutput };
-        auto &fc = s.forecast;
-        if (s.bNewSource) {
-            // Do not drain stale analysis here. Even an early source preempts
-            // any unissued phase. Leave the original layer in the composite.
-            Frame_t *prev = FindFrame(s, fc.id);
-            Frame_t &cur = s.frames[s.uNextFrame];
-            s.uNextFrame = (s.uNextFrame+1)%k_uRing;
-            if (prev == &cur) prev = nullptr;
-            const bool pair = fc.latch(s.ulPendingID, s.nPendingVBlank,
-                                        prev && prev->bAnalysisReady && prev->analysisSeq);
-            s.ulLastCommitID = s.ulPendingID;
-            RecordCopy(pCmd, layer0.tex, cur.pColor.get());
-            cur.ulLatchNs = s.ulLastSourceNs;
-            cur.ulIntervalNs = pair && cur.ulLatchNs > prev->ulLatchNs ? cur.ulLatchNs-prev->ulLatchNs : 0;
-            cur.ulID = s.ulPendingID;
-            cur.ulPrevID = pair ? prev->ulID : 0;
-            cur.bValid = true;
-            cur.bAnalysisReady = false;
-            cur.analysisSeq = 0;
-            const uint32_t fb = FrameIndex(s,&cur);
-            const uint32_t fa = pair ? FrameIndex(s,prev) : fb;
-            const int seed = pair && prev->ulPrevID ? int(fa) : -1;
-            kfg_tuning tune = kfg_default_tuning();
-            tune.transfer = s.nTransfer;
-            tune.camera_ratio = seed >= 0 ? kfg_camera_ratio(prev->ulIntervalNs,cur.ulIntervalNs) : 0.f;
-            kfg_predict_analyze(&s.analysisPlan,s.uWidth,s.uHeight,fa,fb,pair,seed,&tune);
-            s.bAnalysisQueued = true;
-            s.analysisFrameID = cur.ulID;
-            ++s.analysisSerial;
-            s.analysisHasPair = pair;
-            s.uAnalysisNext = 0;
-            s.pending = fc.choose(s.nPendingVBlank,cur.ulID,true,s.uMultiplier,false,0,0,false,false,false);
-            ++s.sched.n_real;
-            s.pLastShown = cur.pColor.get();
-        } else {
-            auto *b = FindFrame(s,s.ulPendingID);
-            auto *a = b ? FindFrame(s,b->ulPrevID) : nullptr;
-            const uint64_t seq = a && b->bAnalysisReady ? b->analysisSeq : 0;
-            const uint64_t completed = seq ? g_device.completedSeqNo() : 0;
-            const bool readable = seq && completed >= seq && b->pStats->mappedData();
-            uint16_t stats[4] = {};
-            if (readable)
-                std::memcpy(stats,b->pStats->mappedData()+b->statsOffset,sizeof(stats));
-            const bool cut = stats[0] == 0x3c00;
-            const bool stationary = stats[3] == 0; // zero mean luma difference at analysis scale
-            s.pending = fc.choose(s.nPendingVBlank,s.ulPendingID,false,s.uMultiplier,
-                a != nullptr,seq,completed,readable,cut,stationary);
-            auto &d = s.pending;
-            if (d.show == KFG_SHOW_GEN) {
-                d.src_a = a->ulID;
-                d.src_b = b->ulID;
-                kfg_plan plan;
-                kfg_predict_output(&plan,s.uWidth,s.uHeight,FrameIndex(s,a),FrameIndex(s,b),
-                                   float(d.phase_num)/float(d.phase_den),s.nTransfer);
-                RecordPlan(pCmd,plan,r);
-                s.pLastShown = s.pOutput[s.uNextOutput].get();
-                s.uNextOutput ^= 1u;
-                ++s.sched.n_gen;
-            } else {
-                ++s.sched.n_repeat;
-                s.cutRepeat = cut;
-            }
-            if (!s.pLastShown) {
-                ++s.ulRingMiss;
-                return;
-            }
-            layer0.tex = s.pLastShown;
+    // Analysis writes become inspectable only after timeline completion and
+    // the existing shader->host barrier. Never wait here.
+    static KfgForecast::Pair Motion(Frame_t *end)
+    {
+        KfgForecast::Pair info;
+        if(!end || !end->ulPrevID)return info;
+        info.valid=true;
+        info.seq=end->bAnalysisReady ? end->analysisSeq : 0;
+        info.completed=info.seq?g_device.completedSeqNo():0;
+        info.mapped=end->pStats->mappedData()!=nullptr;
+        if(info.ready()){
+            uint16_t half[4]={};
+            std::memcpy(half,end->pStats->mappedData()+end->statsOffset,sizeof half);
+            info.cut=half[0]==0x3c00;
+            info.quiet=half[3]==0;
         }
-        s.bApplied = true;
+        return info;
+    }
+
+    // One small GPU witness, read after DRMBackend's existing vulkan_wait.
+    // Has the synthesized image changed since scanout? Is it merely a copy
+    // of the endpoint? No full-frame readback and no extra host wait.
+    static void CheckChange(CVulkanCmdBuffer *cmd,State_t &s,CVulkanTexture *result,CVulkanTexture *endpoint)
+    {
+        if(!s.pWitness || !s.pLastShown){
+            s.unverified=true;
+            return;
+        }
+        kfg_params p{};
+        p.flags=KFG_FLAG_WITNESS;
+        p.full_size[0]=int(s.uWidth);p.full_size[1]=int(s.uHeight);
+        p.dst_size[0]=p.dst_size[1]=1;
+        cmd->bindPipeline(g_device.pipeline(ShaderFor(KFG_SHADER_STATS)));
+        for(unsigned i=0;i<KFG_MAX_SLOTS;i++){
+            cmd->bindTexture(i,i==0?result:i==1?s.pLastShown.get():i==2?endpoint:nullptr);
+            if(i<3){
+                cmd->setTextureSrgb(i,true);
+                cmd->setSamplerNearest(i,true);
+                cmd->setSamplerUnnormalized(i,false);
+            }
+        }
+        cmd->bindTarget(s.pWitness.get());
+        UploadParams(cmd,p);
+        cmd->dispatch(1,1);
+        VkMemoryBarrier toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        toHost.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
+        toHost.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+        g_device.vk.CmdPipelineBarrier(cmd->rawBuffer(),VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_HOST_BIT,0,1,&toHost,0,nullptr,0,nullptr);
+        s.checkChange=true;
+    }
+
+    static void RecordGenerate(CVulkanCmdBuffer *cmd,State_t &s,FrameInfo_t::Layer_t &layer0)
+    {
+        using Phase=KfgForecast::Phase;
+        RecordHistoryBarrier(cmd);
+        Resolve_t r={&s,layer0.tex,s.uNextOutput};
+        auto &fc=s.forecast;
+        const unsigned hz=unsigned(std::llround(1e9/double(s.ulGridPeriod)));
+        const unsigned cap=unsigned(std::max(1,SourceCapFPS(int(hz))));
+        const auto slot=s.nPendingVBlank;
+        auto *end=FindFrame(s,fc.id);
+        auto *start=end?FindFrame(s,end->ulPrevID):nullptr;
+        const auto prior=start?Motion(end):KfgForecast::Pair{};
+        KfgForecast::Step step{Phase::Repeat};
+        if(s.bNewSource){
+            Frame_t &cur=s.frames[s.uNextFrame];
+            s.uNextFrame=(s.uNextFrame+1)%k_uRing;
+            bool adjacent=end && end!=&cur && end->bAnalysisReady && end->analysisSeq;
+            step=fc.arrive(s.ulPendingID,slot,cap,hz,adjacent,prior);
+            s.ulLastCommitID=s.ulPendingID;
+            RecordCopy(cmd,layer0.tex,cur.pColor.get());
+            cur.ulLatchNs=s.ulLastSourceNs;
+            cur.ulIntervalNs=adjacent && cur.ulLatchNs>end->ulLatchNs ? cur.ulLatchNs-end->ulLatchNs : 0;
+            cur.ulID=s.ulPendingID;
+            cur.ulPrevID=step.analyze ? end->ulID : 0;
+            cur.bValid=true;
+            cur.bAnalysisReady=false;
+            cur.analysisSeq=0;
+            start=end;
+            end=&cur;
+            const uint32_t fb=FrameIndex(s,end);
+            const uint32_t fa=step.analyze ? FrameIndex(s,start) : fb;
+            const int seed=step.analyze && start->ulPrevID && !prior.cut ? int(fa) : -1;
+            kfg_tuning tune=kfg_default_tuning();
+            tune.transfer=s.nTransfer;
+            tune.camera_ratio=seed>=0 ? kfg_camera_ratio(start->ulIntervalNs,end->ulIntervalNs) : 0.f;
+            kfg_predict_analyze(&s.analysisPlan,s.uWidth,s.uHeight,fa,fb,step.analyze,seed,&tune);
+            s.bAnalysisQueued=true;
+            s.analysisFrameID=end->ulID;
+            ++s.analysisSerial;
+            s.analysisHasPair=step.analyze;
+            s.uAnalysisNext=0;
+        }else{
+            step=fc.held(s.ulPendingID,slot,cap,hz,prior);
+        }
+
+        auto &d=s.pending;
+        d.content=slot;
+        d.pos=slot*KFG_SCHED_SUB;
+        if(!end || (step.generated() && !start)){
+            ++s.ulRingMiss;
+            return;
+        }
+        d.src_a=end->ulID;
+        if(step.generated()){
+            d.src_a=start->ulID; d.src_b=end->ulID;
+            d.show=KFG_SHOW_GEN;
+            d.phase_num=step.num; d.phase_den=step.den;
+            const float t=float(step.num)/step.den;
+            const uint32_t b=FrameIndex(s,start), c=FrameIndex(s,end);
+            kfg_plan plan;
+            if(step.phase==Phase::Bridge)
+                kfg_bridge_output(&plan,s.uWidth,s.uHeight,b,c,t,step.ratio,s.nTransfer);
+            else if(step.phase==Phase::Settle)
+                kfg_settle_output(&plan,s.uWidth,s.uHeight,b,c,t,s.nTransfer);
+            else
+                kfg_predict_output(&plan,s.uWidth,s.uHeight,b,c,t,s.nTransfer);
+            RecordPlan(cmd,plan,r);
+            auto *out=s.pOutput[s.uNextOutput].get();
+            CheckChange(cmd,s,out,end->pColor.get());
+            s.pLastShown=out;
+            s.uNextOutput^=1u;
+            layer0.tex=s.pLastShown;
+            ++s.sched.n_gen;
+        }else if(step.phase==Phase::Carry){
+            d.show=KFG_SHOW_REAL;
+            d.src_a=start->ulID;
+            s.pLastShown=start->pColor.get();
+            layer0.tex=s.pLastShown;
+            ++s.sched.n_real;
+        }else if(step.phase==Phase::Native){
+            d.show=KFG_SHOW_REAL;
+            s.pLastShown=end->pColor.get();
+            if(!s.bNewSource)layer0.tex=s.pLastShown;
+            ++s.sched.n_real;
+        }else{
+            d.show=KFG_SHOW_REPEAT;
+            d.reason=prior.valid && !prior.ready()?KFG_REPEAT_ME_LATE:KFG_REPEAT_CADENCE;
+            s.cutRepeat=prior.cut;
+            if(!s.pLastShown)return;
+            layer0.tex=s.pLastShown;
+            ++s.sched.n_repeat;
+        }
+        s.bApplied=true;
         ++s.ulApplied;
     }
 
@@ -1233,6 +1318,24 @@ namespace kfg
         g_InFlight.cancelContext(ctx);
         if (!s.bPending) return;
         const bool bypass = !s.bApplied && s.pending.state != KFG_STATE_OFF;
+        // The pinned DRM backend waits for this composite before committing.
+        // Consume once, before BeforeFlipWait can submit a new analysis.
+        if (s.checkChange && !bypass) {
+            uint16_t tag[4]={};
+            std::memcpy(tag,s.pWitness->mappedData()+s.witnessOffset,sizeof tag);
+            s.checkChange=false;
+            if(tag[3]!=0x3c00) s.unverified=true;
+            else if(!tag[0] || (!tag[1] && !s.forecast.due)){
+                s.pending.show=KFG_SHOW_REPEAT;
+                --s.sched.n_gen; ++s.sched.n_repeat; ++s.forecast.duplicates;
+            }else if(!tag[1]){
+                // First actual display of the newest endpoint. Never charge
+                // another real flip on the next slot for this same image.
+                s.pending.show=KFG_SHOW_REAL;
+                s.forecast.due=false;
+                --s.sched.n_gen; ++s.sched.n_real;
+            }
+        }
         g_InFlight.put(ctx, presentID, TraceRow_t{s.nPendingVBlank,0,s.pending,
             s.cutRepeat,s.unverified,bypass,s.ulGridPeriod,s.uMultiplier});
     }

@@ -20,16 +20,17 @@ with (dest/'frames.csv').open('w') as f:
         raw=np.memmap(path,dtype='uint8',mode='r').reshape((-1,*shape))
         for m in (2,3):
             keys=raw[::m]
+            bridge=model.startswith('p2')
             stable=model=='stable'
             if model!='hold':
-                data=keys if stable else keys[:-1]
-                p=subprocess.run([root/'replay',root/model,'stable' if stable else 'predict',str(m)],input=data.tobytes(),capture_output=True)
+                data=keys if stable or bridge else keys[:-1]
+                p=subprocess.run([root/'replay',root/model,'stable' if stable else 'bridge' if bridge else 'predict',str(m)],input=data.tobytes(),capture_output=True)
                 log=p.stderr.decode(errors='replace')
                 (dest/f'{name}-{m}.log').write_text(log)
                 if p.returncode:raise RuntimeError(log[-800:])
                 times=[s.split() for s in log.splitlines() if s.startswith('COST ')]
                 pixels=np.frombuffer(p.stdout,dtype=np.uint8).reshape((-1,*shape))
-                assert len(times)==len(pixels)==(len(data)-1)*(m-1)
+                assert len(times)==len(pixels)==(len(data)-1-int(bridge))*(m-1)
             for i in range(1,len(keys)-1):
                 prev=keys[i]
                 for j in range(1,m):

@@ -22,9 +22,46 @@ float errorAt(vec2 v) {
 float vertex(float l,float c,float r) {
     return clamp((l-r)/max(l+r-2*c,0.008),-1.,1.);
 }
+// Confirm a motion hypothesis with four spatially separated bilinear pairs.
+// The support is centred on the desired intermediate point, not the old block.
+float bridgeCost(vec2 p, vec2 d) {
+    vec2 inv=1.0/vec2(u_fullSize);
+    vec2 uv0=(p+u_t*d*u_scale+0.5)*inv, uv1=uv0-d*u_scale*inv;
+    float e=0.;
+    for(int i=0;i<4;i++){
+        vec2 shift=vec2((i&1)==0?-2.:2.,i<2?-2.:2.)*inv;
+        e+=kfg_luma(abs(textureLod(s_samplers[0],uv0+shift,0).rgb-
+                        textureLod(s_samplers[1],uv1+shift,0).rgb));
+    }
+    return e*.25;
+}
+vec4 corrected(ivec2 block){
+    vec2 p=(4.*vec2(block)+2.)*u_scale-.5;
+    float zero=bridgeCost(p,vec2(0));
+    if(zero<0.0001)return vec4(0,0,1,0);
+    vec2 v=texelFetch(s_samplers[2],block,0).xy;
+    vec2 cam=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
+    vec2 adv=textureLod(s_samplers[2],(vec2(block)+.5+u_t*v*.25)/vec2(u_dstSize),0).xy;
+    if(length(adv-v)>max(4.,.25*length(v)))adv=v;
+    vec2 best=vec2(0);
+    float e=zero*1.18+.001;
+    // Unscaled and elapsed-time hypotheses cover both cap-locked games
+    // and games whose simulation advances by the measured wall time.
+    for(int i=0;i<6;i++){
+        vec2 trial=i==0?adv:i==1?v:i==2?cam:i==3?v*u_lambda:i==4?v*.5:-v;
+        if(e<.004)break;
+        if(trial==vec2(0)||trial==best||(i==1&&adv==v)||(i==2&&cam==v)||(i==3&&u_lambda==1.))continue;
+        float cost=bridgeCost(p,trial);
+        // Preserve the advected prior on poorly textured surfaces.
+        if(cost<e){best=trial;e=cost;}
+    }
+    float confidence=1.-smoothstep(.6,1.55,e/max(.016,zero));
+    return vec4(best,confidence,e);
+}
 void main() {
     ivec2 block=ivec2(gl_GlobalInvocationID.xy);
     if(any(greaterThanEqual(block,u_dstSize))) return;
+    if((u_flags&KFG_FLAG_BRIDGE)!=0){imageStore(dst,block,corrected(block));return;}
     if(texelFetch(s_samplers[3],ivec2(0),0).x>0.5){imageStore(dst,block,vec4(0));return;}
     vec2 p=4.*vec2(block)+1.5;
     vec2 camera=kfg_global_at(3,p).zw;

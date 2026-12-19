@@ -93,3 +93,6 @@ vec4 kfg_global_at(int slot, vec2 pix)
 	vec4 mb = texelFetch(s_samplers[slot], KFG_GLOBAL_TEXEL + ivec2(2, 0), 0);
 	return c + vec4(dot(mf.xy, u), dot(mf.zw, u), dot(mb.xy, u), dot(mb.zw, u));
 }
+
+#define KFG_FLAG_BRIDGE 4096
+#define KFG_FLAG_WITNESS 8192

@@ -41,45 +41,76 @@ vec4 field(vec2 pix) {
 }
 vec3 here(int slot,ivec2 p){return texelFetch(s_samplers[slot],p,0).rgb;}
 float diff(vec3 a,vec3 b){vec3 d=abs(a-b);return max(d.r,max(d.g,d.b));}
+// A dot is stationary at the destination but can also enter the filter from
+// a distant source. Only inspect the small reticle region at full detail.
+bool centre(vec2 p) {
+    return all(lessThan(abs(p+.5-.5*vec2(u_fullSize)),vec2(26.,26.)));
+}
+ivec2 safe(ivec2 p){return clamp(p,ivec2(0),u_fullSize-1);}
+bool ink(ivec2 p) {
+    vec3 a=here(0,p),b=here(1,p);
+    float change=diff(a,b);
+    if(change>.035)return false;
+    vec3 r=here(1,safe(p+ivec2(4,1))),l=here(1,safe(p-ivec2(4,1)));
+    return max(diff(r,b),diff(l,b))>max(.075,change*4.);
+}
+// Inspect the whole source footprint including the bilinear fringe.
+bool covered(vec2 q){
+    if(!centre(q))return false;
+    ivec2 at=ivec2(round(q));
+    for(int y=-2;y<=2;y++)for(int x=-2;x<=2;x++)
+        if(ink(safe(at+ivec2(x,y))))return true;
+    return false;
+}
 void main() {
     ivec2 ip=ivec2(gl_GlobalInvocationID.xy);
     if(any(greaterThanEqual(ip,u_dstSize)))return;
+    bool bridge=(u_flags&KFG_FLAG_BRIDGE)!=0;
     vec2 p=vec2(ip);
     vec3 b=here(1,ip);
-    if(texelFetch(s_samplers[3],ivec2(0),0).x>0.5){imageStore(dst,ip,vec4(b,1));return;}
+    vec3 anchor=bridge?here(0,ip):b;
+    if(!bridge && texelFetch(s_samplers[3],ivec2(0),0).x>0.5){imageStore(dst,ip,vec4(b,1));return;}
     vec4 v=field(p);
     vec2 d=v.xy*u_scale;
-#if PREDICT_METHOD >= 3
-    if(v.z<0.15 || dot(d,d)<0.04){ imageStore(dst,ip,vec4(b,1));return; }
-    #if PREDICT_METHOD >= 4
-    // Only pin a persistent high-contrast feature. Flat backgrounds may be
-    // about to become occupied by a moving object.
+    if(v.z<0.15 || dot(d,d)<0.04){ imageStore(dst,ip,vec4(anchor,1));return; }
+    if(centre(p)&&ink(ip)) { imageStore(dst,ip,vec4(anchor,1));return; }
     if(diff(b,here(0,ip))<0.003){
-        ivec2 a=max(ip-ivec2(1),ivec2(0)),c=min(ip+ivec2(1),u_fullSize-1);
+        ivec2 a=safe(ip-ivec2(1)),c=safe(ip+ivec2(1));
         vec3 l=here(1,a),r=here(1,c);
         if(max(diff(l,b),diff(r,b))>0.08 && diff(here(0,a),l)<0.003 && diff(here(0,c),r)<0.003){
-            imageStore(dst,ip,vec4(b,1));return;
+            imageStore(dst,ip,vec4(anchor,1));return;
         }
     }
-    #else
-    // Guard stationary screen-space elements using temporal agreement on a cross.
-    float tol=(u_flags&KFG_FLAG_SCRGB)!=0?0.002:0.005;
-    if(diff(b,here(0,ip))<tol) {
-        ivec2 a=max(ip-ivec2(1,0),ivec2(0)),c=min(ip+ivec2(1,0),u_fullSize-1);
-        if(diff(here(0,a),here(1,a))<tol && diff(here(0,c),here(1,c))<tol){
-            imageStore(dst,ip,vec4(b,1));return;
-        }
+    if(bridge && u_level==1) {
+        vec4 c=field(p+(u_t-1.)*d);
+        if(length(c.xy*u_scale-d)<max(2.,.25*length(d)) && c.z>.4)d=c.xy*u_scale;
     }
-    #endif
-    // One fixed point correction for nonuniform motion. Don't average unrelated surfaces.
-    vec4 src=field(p+u_t*d);
-    vec2 alt=src.xy*u_scale;
-    float residue=length(d-alt);
-    if((PREDICT_METHOD!=5 || length(d)<12.) && residue<max(2.,0.22*length(d)) && src.z>0.4)d=alt;
-    else if(PREDICT_METHOD == 3 && residue>5. && src.z>0.7 && length(alt)<1.)d=vec2(0);
-    d*=smoothstep(0.12,0.76,v.z);
-#endif
-    vec2 q=clamp(p+u_t*d,vec2(0),vec2(u_fullSize-1));
-    vec3 rgb=tap_sharp(1,q,u_fullSize).rgb;
+    if(!bridge) {
+        if(length(d)<12.){
+            vec4 src=field(p+u_t*d);
+            vec2 alt=src.xy*u_scale;
+            if(length(d-alt)<max(2.,0.22*length(d)) && src.z>0.4)d=alt;
+        }
+        // Brake on measured deceleration but never amplify a turn.
+        vec4 cf=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0);
+        vec2 motion=.5*(cf.xy-cf.zw);
+        vec2 delta=texelFetch(s_samplers[3],KFG_CURVE_TEXEL,0).xy;
+        float slowdown=clamp(-dot(delta,motion)/max(dot(motion,motion),16.),0.,1.);
+        if(length(d+motion*u_scale)<max(4.,length(d)*.35))d*=1.-.6*slowdown;
+        d*=smoothstep(0.12,0.76,v.z);
+    }
+    // q1 is in the newest image. At a covered reticle sample reconstruct
+    // the same world location from the other real image instead.
+    vec2 q1=p+(bridge?u_t-1.:u_t)*d;
+    vec2 q0=q1+d;
+    vec2 hi=vec2(u_fullSize-1);
+    bool outside=any(lessThan(q1,vec2(0)))||any(greaterThan(q1,hi));
+    vec3 rgb;
+    bool preferPast=bridge && u_t<=.5 && all(greaterThanEqual(q0,vec2(0))) && all(lessThanEqual(q0,hi));
+    if(preferPast && !covered(q0)){
+        rgb=tap_sharp(0,q0,u_fullSize).rgb;
+    }else if((bridge&&outside)||covered(q1)){
+        rgb=covered(q0)?anchor:tap_sharp(0,clamp(q0,vec2(0),hi),u_fullSize).rgb;
+    }else rgb=tap_sharp(1,clamp(q1,vec2(0),hi),u_fullSize).rgb;
     imageStore(dst,ip,vec4(rgb,1));
 }

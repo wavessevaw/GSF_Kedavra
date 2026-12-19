@@ -4,9 +4,10 @@
 //
 // Gamescope owns the realtime compute queue, the vblank timer and the KMS page
 // flips, so frame generation runs here instead of in the game process:
-//   * the newest commit passes through on its first paint and seeds history.
-//   * analysis follows that composite. Only held commits can be forecast.
-//   * a flip is credited to a forecast only for a matching DRM present.
+//   * only native commits feed motion history. A fresh commit can correct
+//     the last prediction, with one endpoint pending for up to two ticks.
+//   * held frames use the real endpoint, a refined phase or a bounded forecast.
+//   * generation is counted on matched DRM flips after a change check.
 // Control: gamescopectl kfg_multiplier 0|1|2|3, kfg_base_fps,
 // kfg_policy <revision>, kfg_trace <csv path>, kfg_status <json path>.
 #pragma once

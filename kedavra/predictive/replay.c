@@ -45,11 +45,12 @@ static int samples(const char *name) {
 int main(int argc,char **argv){
     if(argc==3 && !strcmp(argv[1],"render"))return samples(argv[2]);
     if(argc!=4)return 2;
-    int stable=!strcmp(argv[2],"stable"), m=atoi(argv[3]);
-    if((!stable && strcmp(argv[2],"predict")) || (m!=2&&m!=3))return 2;
+    int bridge=!strcmp(argv[2],"bridge"),stable=!strcmp(argv[2],"stable"), m=atoi(argv[3]);
+    if((!stable && !bridge && strcmp(argv[2],"predict")) || (m!=2&&m!=3))return 2;
     kfg_vk v; engine e;
     if(kfg_vk_init(&v,argv[1],0)||!v.timestamps||engine_init(&e,&v,WIDTH,HEIGHT,VK_FORMAT_R8G8B8A8_UNORM))return 3;
     fprintf(stderr,"DEVICE %s %s\n",v.device_name,v.driver_info);
+    double prior=0;
     for(unsigned f=0;;++f){
         size_t got=fread(pixels,1,BYTES,stdin);
         if(!got && feof(stdin))break;
@@ -59,11 +60,27 @@ int main(int argc,char **argv){
         kfg_tuning tune=kfg_default_tuning();
         if(f>1)tune.camera_ratio=1.0f;
         kfg_plan p;
+        if(bridge && f>=2){
+            kfg_bridge_output(&p,WIDTH,HEIGHT,a,b,1.f/m,1.f,KFG_TRANSFER_SDR);
+            double cost=ms(&e,&p);
+            if(kfg_vk_download_rgba8(&v,&e.output,pixels))return 6;
+            fprintf(stderr,"COST %u %d %.6f %.6f\n",f-1,1,prior,cost);
+            emit();fflush(stdout);
+        }
         if(stable)kfg_plan_analyze(&p,WIDTH,HEIGHT,a,b,b,f>0,f>1?(int)a:-1,&tune);
         else kfg_predict_analyze(&p,WIDTH,HEIGHT,a,b,f>0,f>1?(int)a:-1,&tune);
         double an=ms(&e,&p);
+        if(bridge && f>=2 && m==3) {
+            kfg_settle_output(&p,WIDTH,HEIGHT,a,b,2.f/3,KFG_TRANSFER_SDR);
+            double cost=ms(&e,&p);
+            if(kfg_vk_download_rgba8(&v,&e.output,pixels))return 6;
+            fprintf(stderr,"COST %u 2 %.6f %.6f\n",f-1,prior,cost);
+            emit();fflush(stdout);
+        }
+        prior=an;
+        if(bridge)continue;
         if(!f)continue;
-        for(int j=1;j<m;++j){
+        for(int j=1;j<m-bridge;++j){
             if(stable)kfg_plan_generate(&p,WIDTH,HEIGHT,a,b,b,(float)j/m,0);
             else kfg_predict_output(&p,WIDTH,HEIGHT,a,b,(float)j/m,KFG_TRANSFER_SDR);
             double cost=ms(&e,&p);

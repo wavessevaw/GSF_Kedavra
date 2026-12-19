@@ -46,3 +46,44 @@ static inline void kfg_predict_output(kfg_plan *p,uint32_t w,uint32_t h,
     x->params.flags=kfg_transfer_flags(transfer);
     kfg_set_domain(x,size,8,8);
 }
+
+// A bridge is the final predicted phase, corrected against an arriving real
+// image. Reuse its velocity slot until post-composite analysis overwrites it.
+// The completed A->B field is the prior; no B->C flow solve on the flip path.
+#define KFG_FLAG_BRIDGE 4096
+#define KFG_FLAG_WITNESS 8192
+static inline void kfg_bridge_output(kfg_plan *p,uint32_t w,uint32_t h,
+                                      uint32_t b,uint32_t c,float t,float ratio,int transfer) {
+    uint32_t size[2]={w,h},asz[2],blocks[2];
+    kfg_analysis_size(w,h,asz);
+    kfg_select_size(asz[0],asz[1],blocks);
+    p->n=0;
+    for(int pass=0;pass<2;++pass){
+        kfg_pass *x=kfg_plan_add(p,pass?KFG_SHADER_WARP:KFG_SHADER_SELECT,
+            pass?kfg_ref(KFG_ROLE_OUTPUT,0,0):kfg_ref(KFG_ROLE_PAIR_SELECT,c,0),
+            pass?"bridge":"confirm");
+        x->slots[0]=kfg_ref(KFG_ROLE_COLOR,b,0);
+        x->slots[1]=kfg_ref(KFG_ROLE_COLOR,c,0);
+        x->slots[2]=kfg_ref(KFG_ROLE_PAIR_SELECT,pass?c:b,0);
+        x->slots[3]=kfg_ref(KFG_ROLE_STATS,b,0);
+        x->nslots=4;
+        for(int i=0;i<2;++i){
+            x->params.src_size[i]=(int)asz[i];
+            x->params.full_size[i]=(int)size[i];
+            x->params.scale[i]=(float)size[i]/(float)asz[i];
+        }
+        x->params.t=t;
+        x->params.lambda=ratio;
+        x->params.flags=kfg_transfer_flags(transfer)|KFG_FLAG_BRIDGE;
+        kfg_set_domain(x,pass?size:blocks,8,8);
+    }
+}
+
+// An available full field supports the remaining in-between phase. The
+// backward vector is anchored at the newest real endpoint, hence t-1.
+static inline void kfg_settle_output(kfg_plan *p,uint32_t w,uint32_t h,
+                                      uint32_t b,uint32_t c,float t,int transfer) {
+    kfg_predict_output(p,w,h,b,c,t,transfer);
+    p->pass[0].params.flags|=KFG_FLAG_BRIDGE;
+    p->pass[0].params.level=1;
+}

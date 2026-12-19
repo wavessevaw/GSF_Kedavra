@@ -1,51 +1,62 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <cassert>
+#include <cstdio>
 #include "kfg_forecast.hpp"
+using F=KfgForecast;
+using P=F::Phase;
+const F::Pair good{true,1,1,true,false,false};
 int main(){
-    for (unsigned m=2; m<=3; ++m){
-        KfgForecast f;
-        unsigned r=0,g=0,h=0;
+    for(unsigned cap:{24u,30u,35u,40u,45u}){
+        F f;
+        unsigned real=0,gen=0,repeat=0;
         uint64_t id=0;
         for(int i=0;i<5400;++i){
-            bool fresh=(i%m)==0;
-            if(fresh){++id;f.latch(id,i,id>1);}
-            auto d=f.choose(i,id,fresh,m,id>1,id,id,true,false,false);
-            if(fresh){assert(d.show==KFG_SHOW_REAL && d.src_a==id);++r;}
-            else if(id==1){assert(d.show==KFG_SHOW_REPEAT);++h;}
-            else {
-                assert(d.show==KFG_SHOW_GEN && d.phase_num==i%m && d.phase_den==m);
-                assert(f.choose(i,id,false,m,true,id,id,true,false,false).show==KFG_SHOW_REPEAT);
-                ++g;
-            }
+            bool fresh=(i==0 || i*cap/90!=(i-1)*cap/90);
+            auto step=fresh?f.arrive(++id,i,cap,90,i!=0,i*cap/90>=2?good:F::Pair{}):
+                            f.held(id,i,cap,90,good);
+            if(step.generated()){
+                assert(step.num>0 && step.num<step.den);
+                if(step.phase==P::Project)assert(3*step.num<=2*step.den);
+                ++gen;
+            }else if(step.phase==P::Native)++real;
+            else ++repeat;
+            assert(f.held(id,i,cap,90,good).phase==P::Repeat);
         }
-        assert(r==5400/m && g==(r-1)*(m-1) && h==m-1);
+        printf("90Hz cap=%u real=%u gen=%u repeat=%u bridge=%llu settle=%llu project=%llu\n",
+            cap,real,gen,repeat,(unsigned long long)f.bridges,(unsigned long long)f.settles,(unsigned long long)f.projects);
+        assert(real==60*cap && gen+real>=5394 && gen+real+repeat==5400);
+        if(cap==30 || cap==45)assert(!f.projects);
     }
-    KfgForecast f;
-    assert(!f.latch(10,0,false));
-    assert(f.latch(11,3,true));
-    auto phase=[&](int t,uint64_t id,uint64_t seq,bool read=true,bool cut=false,bool quiet=false){
-        return f.choose(t,id,false,3,true,seq,1,read,cut,quiet).show;
-    };
-    assert(phase(4,10,1)==KFG_SHOW_REPEAT);
-    assert(phase(4,11,2)==KFG_SHOW_REPEAT);
-    assert(phase(5,11,1)==KFG_SHOW_GEN);
-    assert(phase(6,11,1)==KFG_SHOW_REPEAT);
-    assert(f.latch(12,6,true));
-    assert(phase(7,12,1,true,true)==KFG_SHOW_REPEAT);
-    assert(phase(8,12,1,true,false,true)==KFG_SHOW_REPEAT);
-    assert(f.refused==1 && f.quiet==1 && !f.misses);
-    for(int i=1;i<=3;i++){
-        assert(f.latch(12+i,6+i*3,true));
-        assert(phase(7+i*3,12+i,i==1?0:1,false)==KFG_SHOW_REPEAT);
-    }
-    assert(f.cooldown==8 && f.throttles==1);
-    for(int i=0;i<8;i++)assert(!f.latch(16+i,18+3*i,true));
-    assert(f.latch(24,42,true));
-    assert(phase(44,24,1)==KFG_SHOW_GEN);
-    assert(!f.latch(25,70,true));
-    assert(!f.latch(26,71,false));
+    F f;
+    assert(!f.arrive(1,0,30,90,false,{}).analyze);
+    assert(f.arrive(2,3,30,90,true,{}).phase==P::Native);
+    assert(f.arrive(3,6,30,90,true,good).phase==P::Bridge);
+    assert(f.held(3,7,30,90,good).phase==P::Settle);
+    assert(f.held(3,8,30,90,good).phase==P::Native);
+    assert(f.held(3,9,30,90,good).phase==P::Project);
+    assert(f.held(3,10,30,90,good).phase==P::Project);
+    assert(f.held(3,11,30,90,good).phase==P::Repeat);
+    assert(f.arrive(4,12,30,90,true,good).phase==P::Native);
+    assert(f.arrive(5,15,30,90,true,good).phase==P::Native);
+    auto late=good;late.completed=0;
+    auto cut=good;cut.cut=true;
+    auto quiet=good;quiet.quiet=true;
+    assert(f.arrive(6,18,30,90,true,good).phase==P::Bridge);
+    assert(f.held(6,19,30,90,late).phase==P::Native);
+    assert(f.held(6,20,30,90,good).phase==P::Repeat);
+    assert(f.arrive(7,21,30,90,true,cut).phase==P::Native);
+    assert(f.arrive(8,24,30,90,true,quiet).phase==P::Native);
+    assert(f.arrive(9,27,30,90,true,good).phase==P::Bridge);
+    assert(f.arrive(10,28,30,90,true,good).phase==P::Carry && f.expired==0);
+    assert(f.held(10,29,30,90,good).phase==P::Native);
+    assert(f.held(9,29,30,90,good).phase==P::Repeat);
+    for(int i=1;i<=3;i++)
+        assert(f.arrive(10+i,28+3*i,30,90,true,late).phase==P::Native);
+    assert(f.cooldown==4);
+    for(int i=1;i<=4;i++)assert(!f.arrive(13+i,37+3*i,30,90,true,good).analyze);
+    assert(f.arrive(18,52,30,90,true,{}).analyze);
     f.reset();
-    assert(phase(72,26,1)==KFG_SHOW_REPEAT);
+    assert(f.held(18,53,30,90,good).phase==P::Repeat);
     for(int i=0;i<3;i++)f.sample(9000.,11111111);
-    assert(f.cooldown==8);
+    assert(f.cooldown==4);
 }
