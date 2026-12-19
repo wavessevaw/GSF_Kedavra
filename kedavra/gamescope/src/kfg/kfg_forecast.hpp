@@ -116,7 +116,7 @@ struct KfgForecast {
         if(!span || cooldown || age<=delay || age>5 || !cap || !hz)return repeat;
         unsigned elapsed=unsigned(age)-delay;
         const unsigned nominal=(hz+cap-1)/cap;
-        if(unsigned(age)>nominal)return repeat;
+        if(elapsed>2 || (unsigned(age)>nominal && delay<2))return repeat;
         // By now we know this interval is at least age+1 ticks. At
         // 35 and 40 Hz this resolves the 2/3 ambiguity without a guess.
         unsigned ticks=std::max(unsigned(age+1),nominal);
