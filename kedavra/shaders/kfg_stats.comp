@@ -137,6 +137,59 @@ void camera(uint lid, ivec2 size, bool backward, out vec2 c, out vec4 m)
 	m = vec4(zoom * half_size.x, 0.0, 0.0, zoom * half_size.y);
 }
 
+// Refit the backward field after the fine solve. Fit v = c + a*x + b*Jx
+// to one sample per cell. Reuse histogram LDS and a single work group.
+// Vote only when one transform actually explains most of the viewport.
+vec2 perp(vec2 d){return vec2(-d.y,d.x);}
+void refineCamera(uint lid,ivec2 cell,ivec2 size) {
+    ivec2 q=min((cell*2+1)*size/32,size-1);
+    vec2 d=((vec2(q)+.5)-.5*vec2(size))*(2./float(size.x));
+    vec2 v=texelFetch(s_samplers[2],q,0).zw;
+    vec2 c=vec2(0),ab=vec2(0);
+    for(int it=0;it<5;++it){
+        float err=length(v-c-ab.x*d-ab.y*perp(d));
+        float w=it==0?1.:1.-smoothstep(0.75,it==1?24.:it==2?12.:it==3?6.:3.0,err);
+        // Two vec4 sums carried by disjoint portions of the histogram.
+        vec4 a=w*vec4(1.,d,dot(d,d));
+        vec4 b=w*vec4(v,dot(d,v),dot(perp(d),v));
+        s_acc[lid]=a.xyz;
+        s_best[lid]=floatBitsToUint(a.w);
+        for(uint k=0u;k<4u;++k)s_hist[k*256u+lid]=floatBitsToUint(b[k]);
+        barrier();
+        for(uint s=128u;s>0u;s>>=1){
+            if(lid<s){
+                s_acc[lid]+=s_acc[lid+s];
+                s_best[lid]=floatBitsToUint(uintBitsToFloat(s_best[lid])+uintBitsToFloat(s_best[lid+s]));
+                for(uint k=0u;k<4u;++k){
+                    uint i=k*256u+lid;
+                    s_hist[i]=floatBitsToUint(uintBitsToFloat(s_hist[i])+uintBitsToFloat(s_hist[i+s]));
+                }
+            }
+            barrier();
+        }
+        a=vec4(s_acc[0],uintBitsToFloat(s_best[0]));
+        for(uint k=0u;k<4u;++k)b[k]=uintBitsToFloat(s_hist[k*256u]);
+        barrier();
+        float n=max(1.,a.x);
+        vec2 centre=a.yz/n;
+        float spread=a.w-dot(centre,a.yz);
+        if(n<40. || spread<.08*n || (it==4 && (n<118. || spread<.17*n)))return;
+        ab=(b.zw-vec2(dot(centre,b.xy),dot(perp(centre),b.xy)))/spread;
+        c=b.xy/n-ab.x*centre-ab.y*perp(centre);
+    }
+    if(lid==0u){
+        vec2 z=ab*(.5/float(size.x));
+        if(length(z)>.2)return;
+        vec2 inv=vec2(1.+z.x,-z.y)/max(0.01,dot(vec2(1.+z.x,z.y),vec2(1.+z.x,z.y)));
+        vec2 f=-inv.x*c-inv.y*perp(c);
+        float ar=float(size.y)/float(size.x);
+        vec2 fa=vec2(inv.x-1.,inv.y)*float(size.x)*2.;
+        imageStore(dst,KFG_GLOBAL_TEXEL,vec4(f,c));
+        imageStore(dst,ivec2(2,0),vec4(fa.x,-fa.y*ar,fa.y,fa.x*ar));
+        imageStore(dst,ivec2(3,0),vec4(ab.x,-ab.y*ar,ab.y,ab.x*ar));
+    }
+}
+
 void main()
 {
 	uint lid = gl_LocalInvocationID.x;
@@ -221,6 +274,7 @@ void main()
 	}
 	// Distributed support for motion; a single static HUD or a coincidentally
     // matching block cannot certify a moving scene.
+    refineCamera(lid,cell,size);
     s_supported[lid] = (n > 0.0 && zero > .025*n && mc < .36*zero && inc < .5*n) ? 1u : 0u;
     s_bad[lid] = bad;
 	s_mc[lid] = mc;
