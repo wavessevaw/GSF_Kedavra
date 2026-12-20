@@ -41,7 +41,6 @@ uint64_t get_time_in_nanos();
 namespace kfg
 {
 	static LogScope kfg_log( "kfg" );
-    gamescope::ConVar<int> cv_kfg_pad{ "kfg_input_assist", 1, "Use verified gamepad turn timing for generated frames." };
 
 	gamescope::ConVar<int> cv_kfg_multiplier{ "kfg_multiplier", 0, "KEDAVRA frame generation: 0 = off, 1 = auto (x2 to x3 from the game's frame rate; to x3.75 with kfg_auto_floor), 2 = x2, 3 = x3." };
 	gamescope::ConVar<int> cv_kfg_base_fps{ "kfg_base_fps", 0, "KEDAVRA base frame cap: the game is limited to this many frames per second before generation fills the refresh (any value from 20 up; 0 = from kfg_multiplier). Needs kfg_multiplier != 0." };
@@ -825,13 +824,13 @@ namespace kfg
             ",\"predict_project\":%" PRIu64 ",\"predict_duplicate\":%" PRIu64
             ",\"predict_expired\":%" PRIu64 ",\"predict_delay_slots\":%u",
             fc.bridges,fc.settles,fc.projects,fc.duplicates,fc.expired,fc.delay);
-        fprintf(f, ",\"predictive\":true,\"predictive_version\":6,\"predict_late\":%" PRIu64 ",\"predict_pressure\":%" PRIu64
+        fprintf(f, ",\"predictive\":true,\"predictive_version\":7,\"predict_late\":%" PRIu64 ",\"predict_pressure\":%" PRIu64
             ",\"predict_skipped\":%" PRIu64 ",\"predict_quiet\":%" PRIu64 ",\"predict_cut\":%" PRIu64
             ",\"predict_span\":%u,\"predict_cooldown\":%u",
             fc.late,fc.throttles,fc.skipped,fc.quiet,fc.refused,fc.span,fc.cooldown);
-        fprintf(f,",\"input_assist\":%s,\"input_source\":\"%s\",\"input_confidence\":%d,"
+        fprintf(f,",\"pulse_turns\":%" PRIu64 ",\"input_source\":\"%s\",\"input_confidence\":%d,"
             "\"input_pairs\":%u,\"input_retimed\":%" PRIu64 ",\"input_braked\":%" PRIu64,
-            cv_kfg_pad.Get()==1?"true":"false",KfgPad::label(s.pad.status),
+            s.intent.turns,KfgPad::label(s.pad.status),
             int(100*s.intent.use.confidence),s.intent.trained,s.intent.retimed,s.intent.braked);
         fprintf(f, "}\n");
 		fclose( f );
@@ -942,7 +941,7 @@ namespace kfg
 		HudPoll( ulNow );
 		HudPushLayer( pFrameInfo );
 		const uint32_t uMult = RequestedMultiplier();
-        const bool padEnabled=cv_kfg_pad.Get()==1 && uAppID && !bSteamUI && uMult>1 && ulBaseCommitID;
+        const bool padEnabled=uAppID && !bSteamUI && uMult>1 && ulBaseCommitID;
         s.pad.enable(padEnabled);
         if(!padEnabled)s.intent.clear();
         if ( bSteamUI ) return;
@@ -1023,6 +1022,7 @@ namespace kfg
 		if ( uAppID != s.uLastAppID )
 		{
 			s.uLastAppID = uAppID;
+            s.intent.turns=s.intent.braked=s.intent.retimed=0;
 			s.bAutoInit = false;  // a new game starts Auto from scratch, without the old one's history
 			ResetHistory( s, "focus change" );
 		}
@@ -1138,19 +1138,20 @@ namespace kfg
         if(!intent.count || !end || !pair.ready() || !end->ulIntervalNs ||
            end->ulLatchNs<=intent.lastPair)return;
         if(pair.cut){intent.clear();return;}
-        uint16_t half[4];
+        uint16_t half[6];
         auto *row=end->pStats->mappedData()+end->statsOffset;
         std::memcpy(half,row+12,4); // global.zw (backward camera displacement)
         std::memcpy(half+2,row+40,4); // lens.xy
-        float v[4];
-        for(unsigned i=0;i<4;i++){
+        std::memcpy(half+4,row+8,4); // global.xy (forward camera displacement)
+        float v[6];
+        for(unsigned i=0;i<6;i++){
             // Reject nonfinite metadata before -ffast-math can assume it finite.
             unsigned e=(half[i]>>10)&31;
             if(e==31){intent.clear();return;}
             int m=int(half[i]&1023)+(e?1024:0);
             v[i]=std::ldexp(float(half[i]&32768?-m:m),int(e?e:1)-25);
         }
-        intent.observe(end->ulLatchNs-end->ulIntervalNs,end->ulLatchNs,v[0],v[1],v[2],v[3],false,pair.quiet);
+        intent.observe(end->ulLatchNs-end->ulIntervalNs,end->ulLatchNs,v[0],v[1],v[2],v[3],false,pair.quiet,v[4],v[5]);
     }
 
     static void RecordGenerate(CVulkanCmdBuffer *cmd,State_t &s,FrameInfo_t::Layer_t &layer0)

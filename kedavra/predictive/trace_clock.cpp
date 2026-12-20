@@ -38,7 +38,7 @@ extern "C" float intent_at(int tick, int last, int interval, char mode,
     auto now=(tick+1000)*dt, b=(last+1000)*dt, a=b-interval*dt;
     intent.sample(now,{{pad[0],pad[1],pad[2],pad[3]},pad[4],pad[5]});
     if(valid)
-        intent.observe(a,b,stats[6],stats[7],stats[20],stats[21],stats[0]==1,stats[3]==0);
+        intent.observe(a,b,stats[6],stats[7],stats[20],stats[21],stats[0]==1,stats[3]==0,stats[4],stats[5]);
     if(mode=='B')return intent.correction(b,now,phase,false);
     if(mode=='S'||mode=='P')return intent.correction(a,b,phase,mode=='P');
     return 0;

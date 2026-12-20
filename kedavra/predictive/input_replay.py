@@ -19,6 +19,14 @@ u[:,0]=np.interp(x,np.arange(0,181,5),
 u[88:97,0]=0; u[83:88,0]=.86; u[128:134,0]=-.86;u[134:141,0]=0
 u[146:153,0]=.7;u[153:161,0]=-.81;u[161:167,0]=0
 u[:,2]=np.sin(x*.183)*.3
+cold='--pulse' in sys.argv
+if cold:
+    # Constant pan, abrupt release, no variance to fit a mapping.
+    # A complete test only spans a few source frames per direction.
+    n=48
+    u=np.zeros((n,6))
+    u[:13,0]=.75
+    u[20:35,0]=-.75
 ads='--ads' in sys.argv
 lag=4 if ads else 2
 action=u[:,0].copy()
@@ -86,7 +94,7 @@ def metrics():
                    int(np.any(B[399:402,639:642,:3]!=255)))
         lastA=ea[:,:,1];lastB=eb[:,:,1]
 
-for rate in map(float,[r for r in sys.argv[4:] if r!='--ads'] or [22.5,20,25,30,45,-22.5]):
+for rate in map(float,[r for r in sys.argv[4:] if r not in ('--ads','--pulse')] or [22.5,20,25,30,45,-22.5]):
     variant='active' if rate>0 else 'unrelated'
     rate=abs(rate)
     cap=45
@@ -104,4 +112,7 @@ for rate in map(float,[r for r in sys.argv[4:] if r!='--ads'] or [22.5,20,25,30,
         print(key,mode,len(sub),'adjusted',sum(r[2]!=0 for r in sub),'changed',sum(r[3] for r in sub),
               'MAEoff/on temporalOff/On dot_error',np.round(np.mean([r[4:] for r in sub],axis=0),5),flush=True)
     if variant=='active' and not ads:assert any(r[3] for r in rows)
+    if cold and variant=='active':
+        assert any(r[3] for r in rows if r[0]<20), 'no first-turn correction'
+        assert not any(r[-1] for r in rows), 'reticle changed'
 path.unlink()

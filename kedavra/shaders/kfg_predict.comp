@@ -261,7 +261,7 @@ void main() {
         if(length(d+motion*u_scale)<max(4.,length(d)*.35))d*=1.-.6*slowdown;
         d*=smoothstep(0.12,0.76,v.z);
         vec4 opt=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0);
-        // The CPU has already verified the lens for the completed pair.
+        // The CPU has already verified global camera motion for this pair.
         // Leave the ordinary projection free of additional texture reads.
         bool brake=u_cutThreshold<0. && dot(d,d)>4.;
         if(brake && length(d+motion*u_scale)<max(2.,length(d)*.16))
@@ -320,6 +320,13 @@ void main() {
                         +vec2(dot(m.xy,uv),dot(m.zw,uv));
             if(length(camera*u_scale-d)<1.75)
                 q1+=.5*u_t*(1.-u_t)*spin*vec2(-d.y,d.x);
+        }else if(u_cutThreshold!=0. && v.z>.45 && !separated(v)){
+            // Translation without a fitted perspective lens. Only retime
+            // pixels that follow the confirmed pan, leaving HUD and actors
+            // on their visual trajectories.
+            vec2 pan=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw*u_scale*gain;
+            if(dot(d,d)>4. && length(pan-d)<max(1.5,.12*length(d)))
+                q1+=u_cutThreshold*d;
         }
     }
     vec2 q0=q1+d;

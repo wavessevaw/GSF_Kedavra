@@ -72,7 +72,57 @@ int main(){
         constant.sample(at(i),{{.7f,0,0,0}});
         if(i && !(i%3))constant.observe(at(i-3),at(i),25,0,18,0,false,false);
     }
-    assert(!constant.use.confidence);
+    assert(!constant.use.confidence && constant.turns==39);
+    // Cold start: no variance, gain, device profile, or change history.
+    // These are the real display phases for 22.5 and 45 FPS. A transfer
+    // remains visual when the direction disagrees or support is missing.
+    for(int dir:{-1,1})for(int axis:{0,1}) {
+        M early;
+        Pad held; held.axis[axis]=dir*.72f;
+        for(int i=0;i<=4;i++)early.sample(at(i),held);
+        float x=axis?0:dir*26,y=axis?dir*26:0;
+        early.observe(at(0),at(4),x,y,0,0,false,false,-x,-y);
+        assert(early.turns==1 && early.use.confidence==0);
+        early.sample(at(5),held);
+        early.sample(at(6),{});
+        early.sample(at(7),{});
+        assert(early.correction(at(0),at(4),.25f,true)==0); // still held at tick 4
+        assert(early.correction(at(4),at(7),.67f,false)>0);
+        assert(early.retimed==1);
+        early.clear();
+        for(int i=0;i<4;i++)early.sample(at(i),held);
+        for(int i=4;i<=7;i++)early.sample(at(i),{});
+        early.observe(at(0),at(4),x,y,x*.6f,y*.6f,false,false);
+        assert(early.correction(at(0),at(4),.25f,true)<-.4f);
+        assert(early.braked==1);
+        early.clear();
+        for(int i=0;i<=6;i++)early.sample(at(i),held);
+        early.observe(at(0),at(2),-x,-y,x*.6f,y*.6f,false,false);
+        assert(!early.pulse.level);
+        early.observe(at(2),at(4),x,y,0,0,false,false,x,y);
+        assert(!early.pulse.level);
+        early.observe(at(4),at(6),x,y,0,0,false,true);
+        assert(!early.pulse.level);
+    }
+    M stop;
+    for(int i=0;i<9;i++)stop.sample(at(i),{{i<5?.8f:0.f,0,0,0}});
+    stop.observe(at(0),at(4),32,0,16,0,false,false);
+    assert(stop.pulse.level>0 && stop.correction(at(4),at(8),.5f,false)==0);
+    for(bool reverse:{false,true}) {
+        M fast;
+        for(int i=0;i<=2;i++)fast.sample(at(i),{{.7f,.7f,0,0}});
+        fast.observe(at(0),at(2),16,16,10,10,false,false);
+        assert(fast.turns==1 && fast.pulse.level>.9f);
+        Pad changed=reverse?Pad{{-.75f,-.75f,0,0}}:Pad{};
+        fast.sample(at(3),changed);
+        fast.sample(at(4),changed);
+        assert(fast.correction(at(0),at(2),.5f,true)==0);
+        if(!reverse)assert(fast.correction(at(2),at(4),.5f,false)>0);
+        else assert(fast.correction(at(2),at(4),.5f,false)==0);
+        changed.lt=1;
+        fast.sample(at(5),changed);
+        assert(!fast.pulse.level);
+    }
     // evdev packet framing, signed sticks and unsigned triggers, overflow,
     // removal and a device that has no fresh events. No physical input.
     KfgPad::Device d;
@@ -98,5 +148,5 @@ int main(){
     KfgPad off;
     off.enable(false);
     off.sample(gap,at(201));assert(!gap.count && !off.started);
-    puts("PASS 32 delay/axis/curve cases, ambiguous sticks, release, triggers, cut, gap, stale, evdev");
+    puts("PASS direct RX/RY, diagonal, flat pan, stationary stick and 32 delay/axis/curve cases, ambiguous sticks, release, triggers, cut, gap, stale, evdev");
 }

@@ -7,7 +7,7 @@
 #include <cstring>
 
 // All times are CLOCK_MONOTONIC nanoseconds. No controller coordinates
-// leave this process. A learned association can retime an observed camera
+// leave this process. Pulse can retime an observed camera
 // trajectory. It cannot start a turn, move a native image or issue input.
 struct KfgIntent {
     using Ns = uint64_t;
@@ -46,15 +46,24 @@ struct KfgIntent {
         int axis=0, curve=0, lag=0;
         float confidence=0, gain=0, mean=0;
     } use;
+    // A held right stick has zero variance. It still supplies direction
+    // and a usable release edge from the very first visual interval.
+    struct Pulse {
+        float dx=0,dy=0,level=0;
+        int lag=0;
+        Ns interval=0;
+        float along(const Pad &p) const {return dx*p.axis[0]+dy*p.axis[1];}
+    } pulse;
+    uint64_t turns=0;
     unsigned trained=0;
     uint64_t retimed=0, braked=0;
 
     void clear() {
         // Preserve only aggregate counters for this Gamescope process.
         if(count || lastPair){
-            auto a=retimed,b=braked;
+            auto a=retimed,b=braked,c=turns;
             *this=KfgIntent{};
-            retimed=a; braked=b;
+            retimed=a; braked=b; turns=c;
         }
     }
     const Sample& back(unsigned i) const {
@@ -76,7 +85,7 @@ struct KfgIntent {
         // changes sensitivity and firing can produce uncommanded recoil.
         bool a=pad.lt>(aiming?.10f:.20f), f=pad.rt>(firing?.10f:.20f);
         if(count && (aiming!=a || firing!=f)){
-            use={};
+            use={}; pulse={};
             blockedUntil=now+180*ms;
         }
         aiming=a; firing=f;
@@ -107,17 +116,66 @@ struct KfgIntent {
         }
         return t==from;
     }
-    void observe(Ns a,Ns b,float x,float y,float lensX,float lensY,bool cut,bool quiet) {
+    // The global *backward* field points right on a right pan, and
+    // down on a downward pan. Test the 2-D direction, including diagonals,
+    // before using the magnitude. Never infer pixels/second from a preset
+    // sensitivity. The short prior accounts for rendering a latched input.
+    // Once enough *varying* input exists the fitted lag takes precedence.
+    void direct(Ns a,Ns b,float x,float y) {
+        float length=std::sqrt(x*x+y*y);
+        if(length<2.f)return;
+        Pulse p{x/length,y/length};
+        for(int lag : {2,0}) {
+            if(a<=lag*lagStep)continue;
+            Ns l=a-lag*lagStep,r=b-lag*lagStep;
+            if(l<back(count-1).stamp)continue;
+            float total=0;
+            unsigned hits=0;
+            Ns t=r;
+            for(unsigned i=0;i<count && t>l;i++){
+                auto &s=back(i);
+                if(s.stamp>=t)continue;
+                Ns start=std::max(l,s.stamp);
+                float forward=p.along(s.pad);
+                float side=p.dx*s.pad.axis[1]-p.dy*s.pad.axis[0];
+                if(forward<.12f || std::abs(side)>.42f*forward)break;
+                total+=float(t-start)*forward;
+                ++hits;
+                t=start;
+            }
+            if(t!=l || hits<2)continue;
+            p.level=total/float(r-l);
+            if(p.level<.18f)continue;
+            p.lag=lag;
+            p.interval=b-a;
+            pulse=p;
+            ++turns;
+            break;
+        }
+    }
+
+    void observe(Ns a,Ns b,float x,float y,float lensX,float lensY,bool cut,bool quiet,
+                 float forwardX=0,float forwardY=0) {
         if(!count || b<=lastPair || b>back(0).stamp)return;
         if(cut){clear();return;}
-        lastPair=b; use={};
+        lastPair=b; use={}; pulse={};
         if(a>=b || b-a<10*ms || b-a>80*ms || a<blockedUntil ||
            !validFloat(x) || !validFloat(y) ||
            !validFloat(lensX) || !validFloat(lensY))return;
         // The lens fit requires spatially distributed support (stats.comp).
         // Account for ignored controls on a still camera as negative evidence.
         bool still=quiet || std::max(std::abs(x),std::abs(y))<1.5f;
-        if(!still && (lensX*lensX+lensY*lensY<1 || x*x+y*y>220.f*220.f))return;
+        if(!still) {
+            if(x*x+y*y>220.f*220.f)return;
+            bool lens=lensX*lensX+lensY*lensY>1.f;
+            // Flat camera translations may not have a perspective fit.
+            // In that case require consistent forward AND backward flow.
+            float ex=x+forwardX,ey=y+forwardY;
+            if(!lens && !(validFloat(ex) && validFloat(ey) &&
+                          ex*ex+ey*ey<.04f*(x*x+y*y)))return;
+            direct(a,b,x,y);
+            if(!lens)return;
+        }
         float unit=float(lagStep)/float(b-a);
         float speed[2]={still?0:x*unit,still?0:y*unit};
         int dominant=std::abs(y)>std::abs(x);
@@ -148,14 +206,51 @@ struct KfgIntent {
         if(std::abs(scores[0]-scores[1])>.045f)
             use=best[scores[1]>scores[0]];
     }
+    // A timing change is only useful for a *change* in stick speed.
+    // Integrate over displayed time, not the most recent raw axis alone.
+    // Bound the less certain early estimate more tightly than a measured fit.
+    float pulseCorrection(Ns a,Ns b,float phase,bool project) {
+        if(pulse.level==0)return 0;
+        auto segment=[&](Ns l,Ns r,float &out) {
+            Pad u{},q{};
+            if(!average(l,r,pulse.lag,u,q))return false;
+            out=pulse.along(u);
+            return std::abs(pulse.dx*u.axis[1]-pulse.dy*u.axis[0])<.12f+.25f*std::abs(out);
+        };
+        Ns h=Ns(double(b-a)*phase);
+        float first=0,second=0;
+        if(project) {
+            if(!segment(b,b+h,first))return 0;
+            float ratio=first/pulse.level;
+            if(ratio>=.74f || pulse.level-first<.12f)return 0;
+            ++braked;
+            return -.52f*std::clamp(1.f-ratio,0.f,1.f);
+        }
+        if(!segment(a,a+h,first) || !segment(a+h,b,second) ||
+           std::min(first,second)<0 || std::abs(first-second)<.095f)return 0;
+        float level=phase*first+(1-phase)*second;
+        if(level<.12f || level>1.85f*pulse.level)return 0;
+        // The arrival bridge still reads the PREVIOUS motion field.
+        // Match the permitted scale of turnGain() in kfg_velocity.comp.
+        // A near-stop below that domain cannot be retimed as a faster pan.
+        if(lastPair==a) {
+            float scale=(level*float(b-a))/(pulse.level*float(pulse.interval));
+            if(scale<=.38f || scale>=2.8f)return 0;
+        }
+        float shift=phase*(first/level-1.f);
+        float bound=std::min(.095f,.32f*std::min(phase,1-phase));
+        ++retimed;
+        return std::clamp(.65f*shift,-bound,bound);
+    }
     // Signed scalar sent through the warp's otherwise unused cut_threshold.
     // Projection: negative fractional horizon change. Interpolation:
     // correction to the linear phase. Zero leaves visual timing unchanged.
     float correction(Ns a,Ns b,float phase,bool project) {
-        if(!count || use.confidence<.15f || !lastPair || a>=b ||
+        if(!count || !lastPair || a>=b ||
            b-a>80*ms || a<blockedUntil || !(phase>0 && phase<1) ||
            (project?lastPair!=b:(lastPair!=a && lastPair!=b)) ||
            back(0).stamp-lastPair>85*ms)return 0;
+        if(use.confidence<.15f)return pulseCorrection(a,b,phase,project);
         auto mean=[&](Ns l,Ns r,float &v){
             Pad u[2]{};
             if(!average(l,r,use.lag,u[0],u[1]))return false;

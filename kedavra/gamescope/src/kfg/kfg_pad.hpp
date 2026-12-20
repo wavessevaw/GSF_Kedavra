@@ -26,7 +26,7 @@ struct KfgPad {
     struct Device {
         int fd=-1;
         Source source=Absent;
-        static constexpr unsigned codes[]={ABS_RX,ABS_RY,ABS_X,ABS_Y,ABS_Z,ABS_RZ};
+        unsigned codes[6]={ABS_RX,ABS_RY,ABS_X,ABS_Y,ABS_Z,ABS_RZ};
         input_absinfo limits[6]{};
         KfgIntent::Pad staging{},current{};
         bool dirty=false;
@@ -73,10 +73,18 @@ struct KfgPad {
             uint64_t skipped[(KEY_CNT+63)/64]{};
             input_mask mask{EV_KEY,sizeof(skipped),reinterpret_cast<uintptr_t>(skipped)};
             if(ioctl(fd,EVIOCSMASK,&mask)<0){closePad();return false;}
+            // Native hid-steam exposes the Deck triggers as HAT2Y/X.
+            // Steam Input's virtual Xbox device uses Z/RZ.
+            input_id id{};
+            if(ioctl(fd,EVIOCGID,&id)==0 && id.vendor==0x28de &&
+               !virt && id.product==0x1205){
+                codes[4]=ABS_HAT2Y;
+                codes[5]=ABS_HAT2X;
+            }
             for(int i=0;i<6;i++){
                 auto &a=limits[i];
                 if(ioctl(fd,EVIOCGABS(codes[i]),&a)<0 || a.maximum<=a.minimum){
-                    if(i>=4)continue;
+                    if(i>=2)continue;
                     closePad();return false;
                 }
                 axis(i,a.value);
@@ -189,7 +197,8 @@ struct KfgPad {
     }
     void sample(KfgIntent &model,uint64_t now){
         std::unique_lock<std::mutex> lock(guard,std::try_to_lock);
-        if(!active.load() || !lock){model.clear();return;}
+        if(!active.load()){model.clear();return;}
+        if(!lock){model.clear();return;} // a device transition must not reuse a pending correction
         if(seen!=generation){model.clear();seen=generation;}
         status=device.source;
         if(device.fd<0){model.clear();return;}

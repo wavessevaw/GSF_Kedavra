@@ -1,14 +1,22 @@
-# GFG Eclipse · Input Assist
+# GFG Eclipse 1.0.0 · Kedavra Pulse
 
-This is an experimental amendment to [Predictive 5](LOW_RATE.md) for experiments on Steam Deck OLED. It changes where the warp samples an observed camera path. The observer itself adds no processing pass. Eclipse separately adjusts the clock and silhouette handling.
+Pulse is the automatic camera timing path for Eclipse on Steam Deck OLED. It extends [Predictive 5](LOW_RATE.md). It changes where the warp samples an observed camera path. The observer itself adds no processing pass. Eclipse separately adjusts the clock and silhouette handling.
 
 ## Controller and privacy
 
-Gamescope looks for a joystick with ABS_RX, ABS_RY, ABS_X and ABS_Y using the current user's existing udev permissions. A single accessible virtual pad takes precedence over a physical one. Equal-priority ambiguity, access failure, disconnection and incomplete packets all disable assistance. A background worker handles enumeration and hotplug. Frame processing tries the device lock without waiting and drains at most four batches of 64 input events. The reader opens the device read-only and nonblocking. It masks out keys on its own descriptor and never grabs the pad, sends input or changes permissions.
+Gamescope looks for a joystick with ABS_RX and ABS_RY using the current user's existing udev permissions. A single accessible virtual pad takes precedence over a physical one. Equal-priority ambiguity, access failure, disconnection and incomplete packets all disable assistance. A background worker handles enumeration and hotplug. Frame processing tries the device lock without waiting and drains at most four batches of 64 input events. The reader opens the device read-only and nonblocking. It masks out keys on its own descriptor and never grabs the pad, sends input or changes permissions.
 
-The sampler keeps the last 48 in-memory snapshots, timestamped on the compositor's monotonic clock. Only aggregate state goes into the status file. State resets across app, source, mode and controller discontinuities. No raw samples or calibration files persist. Trackpads and gyro can contribute through Steam Input mappings to gamepad axes. Mouse emulation, direct gyro readings, keyboard and button sequences are outside this build. A change of ABS_Z or ABS_RZ trigger state blocks learning and corrections across a 180 ms transition. The mapping of those triggers to game actions is unknown.
+The sampler keeps the last 48 in-memory snapshots, timestamped on the compositor's monotonic clock. Only aggregate state goes into the status file. State resets across app, source, mode and controller discontinuities. No raw samples or calibration files persist. Trackpads and gyro can contribute through Steam Input mappings to gamepad axes. Mouse emulation, direct gyro readings, keyboard and button sequences are outside this build. A change of trigger state (Z/RZ on virtual Xbox pads, HAT2Y/X on a physical hid-steam Deck 28de:1205) blocks learning and corrections across a 180 ms transition. The mapping of those triggers to game actions is unknown.
 
-## Causal estimate
+## Direction before regression
+
+A constant stick has zero centred variance, so a correlation-only model can fail indefinitely. For each completed real pair with a nontrivial camera displacement, form the unit vector **d** along backward camera flow. Confirm motion with a lens fit or agreement of forward and backward translations within 20% of backward magnitude. Look for an interval with at least two right-stick samples matching **d**. Each projection on **d** must reach 0.12 with transverse component below 42% of that projection. Require a time-weighted mean of at least 0.18. Try a two-slot rendering prior (22.22 ms) then the unshifted interval. The prior is a heuristic, not a measured game latency. No speed changes, calibration gesture or per-game profile are required.
+
+For a matched turn use the projected stick velocity in the phase integral below. While the mapping is unknown, apply 65% of the phase change with an absolute bound of 0.095 and a bound of 32% of distance to the nearest endpoint. On arrival, the implied displacement ratio must remain inside (0.38, 2.8), the domain of the GPU bridge search. A release or reversal can shorten an extrapolation by at most 52% on this path. A steady pan needs no adjustment. The camera displacement itself always comes from real images. A cut, stale history, incompatible inputs or unsupported surface leaves the visual path in control. Coincidental alignment or game-specific inertia can still introduce timing errors.
+
+Status protocol 7 counts direction matches (pulse_turns), interpolation adjustments (input_retimed) and projection brakes (input_braked) per game. These are CPU decisions. A shader may independently reject a pixel. Closing the game resets counts. Showing Steam pauses the reader and clears samples without erasing aggregate counts. No always-on monitoring of the Steam menu.
+
+## Refined causal estimate
 
 The observer reads backward camera displacement and lens coefficients from two texels in a **completed** real-pair row. At each new observation it tests each stick's horizontal and vertical axes, linear and signed-square response, and nine input delays from zero to 88.9 ms. The delay is a fit to observed rendered motion, not an input latency measurement.
 
@@ -29,13 +37,14 @@ c++ -O3 -std=c++20 -ffast-math -fno-exceptions -Igamescope/src/kfg sched/test_in
 "$D/test"
 bash predictive/compile2.sh "$D/p6"
 bash predictive/trace_build.sh "$D/p6"
+python3 predictive/input_replay.py "$D/constant" "$D/p6" "$D/p6" --pulse 22.5 45
 python3 predictive/input_replay.py "$D/linear" "$D/p6" "$D/p6"
 python3 predictive/input_replay.py "$D/inertia" "$D/p6" "$D/p6" --ads 22.5 20 25
 ```
 
 The same sampled native images are passed to both clocks. The real motion field comes from Vulkan. Only the second process receives synthetic normalized axes through the offline trace tool. Each output including holds is scored against a withheld sample delayed by the clock’s current display delay (one or two ticks at the 45 cap). MAE is the average absolute RGB error on an 8-bit scale. Temporal error is the absolute change of the signed green-channel residual. Each run uses a deterministic two-second sequence. The negative rate argument selects unrelated synthetic input at that absolute rate. Neither the hardware device reader nor physical frame times are exercised by the replay.
 
-The linear scenario assumes a two-tick lag. The inertia scenario uses a four-tick lag, fractional-power response, an inverted axis, a separate foreground, changed sensitivity and recoil. They exercise specific hypotheses, not a population of games. Other calibration curves, cutscenes, aim assist, an unreported mode change or accidental correlations can still produce errors. Confirm on-device with the same game save, input mapping, refresh, thermal state, TDP and route, toggling Input Assist off/on/off. Compare native FPS, presentation repeats, power, PACE, visible corrections and camera response separately.
+The linear scenario assumes a two-tick lag. The inertia scenario uses a four-tick lag, fractional-power response, an inverted axis, a separate foreground, changed sensitivity and recoil. They exercise specific hypotheses, not a population of games. Other calibration curves, cutscenes, aim assist, an unreported mode change or accidental correlations can still produce errors. Confirm on-device with the same game save, input mapping, refresh, thermal state, TDP and route, using a separate instrumented control build for an off/on/off comparison. Compare native FPS, presentation repeats, power, PACE, visible corrections and camera response separately.
 
 ## Eclipse presentation clock and visibility
 
