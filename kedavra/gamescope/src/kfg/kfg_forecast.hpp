@@ -12,7 +12,7 @@ struct KfgForecast {
     struct Pair {
         bool valid=false;
         uint64_t seq=0, completed=0;
-        bool mapped=false, cut=false, quiet=false;
+        bool mapped=false, cut=false, quiet=false, turn=false;
         bool ready() const { return valid && seq && seq<=completed && mapped; }
     };
     struct Step {
@@ -30,6 +30,13 @@ struct KfgForecast {
     bool due=false,lateSeen=false,primed=false;
     uint64_t late=0,skipped=0,quiet=0,refused=0,throttles=0;
     uint64_t bridges=0,settles=0,projects=0,duplicates=0,expired=0,queued=0;
+    // A real pair longer than 1/30 s, or a held slot which proves
+    // such an interval is already in progress. Do not infer input rate
+    // from the requested game cap or from the generated output count.
+    bool longPair(const Step &s, unsigned hz) const {
+        return hz && (30u*span>hz || (s.phase==Phase::Project &&
+               last>=anchor && 30*(last-anchor+1)>hz));
+    }
     void reset() {
         id=0; span=delay=misses=slow=slowWarp=cooldown=0;
         anchor=0;last=-1;due=lateSeen=primed=false;
@@ -127,12 +134,26 @@ struct KfgForecast {
         if(!span || cooldown || age<=delay || age>5 || !cap || !hz)return repeat;
         unsigned elapsed=unsigned(age)-delay;
         const unsigned nominal=(hz+cap-1)/cap;
-        if((hz>=85 && unsigned(age)<nominal) || elapsed>2 || (unsigned(age)>nominal && delay<2))return repeat;
+        // With a 45 fps target and sustained 4/5-slot camera turns, a
+        // second short projection replaces one freeze. Only use the
+        // completed fit, never an unfinished pair or an overloaded GPU.
+        const bool slowSource=hz>=85 && nominal==2 && delay==1 && span>=4 &&
+                              pair.turn && pair.ready() && !slow && !slowWarp && !misses;
+        if((hz>=85 && unsigned(age)<nominal) || elapsed>2 || (unsigned(age)>nominal && delay<2 && !slowSource))return repeat;
         // An input arriving after the nominal interval must span at
         // least age+1 slots. Only extrapolate the uncovered remainder.
         unsigned ticks=std::max(unsigned(age+1),nominal);
+        if(slowSource)ticks=std::max(span,ticks);
+        // Flow is a displacement over the LAST measured interval. Using
+        // the next possible arrival as its duration makes alternating
+        // 4/5-slot pairs speed up and slow down. Limit a second step so
+        // it cannot overtake the earliest possible incoming bridge.
+        const unsigned measured=(delay==2 && span>=3 && hz>=85)?
+            std::max(span,unsigned(age)):ticks;
         if(3*elapsed>2*ticks || !usable(pair))return repeat;
         ++projects;
-        return {Phase::Project,elapsed,ticks};
+        // Keep the conservative horizon for unmodelled motion. Only
+        // a corroborated camera ray may use this measured horizon.
+        return {Phase::Project,elapsed,ticks,float(elapsed)/measured};
     }
 };

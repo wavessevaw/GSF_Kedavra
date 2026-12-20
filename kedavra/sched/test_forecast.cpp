@@ -68,6 +68,53 @@ int main(){
         assert(clock.held(3,7,30,90,missing).phase==P::Native);
         assert(!clock.queued);
     }
+    // Low-rate input must neither grow the queue nor trust the cap
+    // for the displacement of the last real pair. Simulate 3..5 slots.
+    for(unsigned span : {3u,4u,5u}) {
+        F x;
+        x.arrive(1,0,30,90,false,{});
+        x.arrive(2,span,30,90,true,{});
+        int t=2*span;
+        auto b=x.arrive(3,t,30,90,true,good);
+        assert(b.phase==P::Bridge && x.delay==2 && x.longPair(b,90)==(span>3));
+        auto settle=x.held(3,t+1,30,90,good);
+        assert(settle.phase==P::Settle && x.longPair(settle,90)==(span>3));
+        assert(x.held(3,t+2,30,90,good).phase==P::Native);
+        for(unsigned age : {3u,4u}){
+            auto p=x.held(3,t+age,30,90,good);
+            assert(p.phase==P::Project && x.longPair(p,90));
+            assert(p.ratio==float(age-2)/std::max(span,age) && p.ratio<=.5f);
+            assert(p.num==age-2 && p.den==age+1);
+            assert(x.held(3,t+age,30,90,good).phase==P::Repeat);
+        }
+        assert(x.held(3,t+5,30,90,good).phase==P::Repeat);
+        assert(x.projects==2 && !x.expired && !x.due);
+    }
+    // A missed 45 Hz deadline must not automatically open an extra
+    // extrapolation slot. Require a completed, moving perspective fit.
+    for(unsigned span : {4u,5u})for(int kind=0;kind<8;++kind) {
+        F x;
+        x.arrive(1,0,45,90,false,{});
+        x.arrive(2,span,45,90,true,{});
+        auto b=x.arrive(3,2*span,45,90,true,good);
+        assert(b.phase==P::Bridge && x.delay==1);
+        assert(x.held(3,2*span+1,45,90,good).phase==P::Native);
+        auto pair=good;
+        pair.turn=kind!=1;
+        if(kind==2)pair.completed=0;
+        if(kind==3)pair.cut=true;
+        if(kind==4)pair.quiet=true;
+        if(kind==5)pair.mapped=false;
+        if(kind==6)x.warpSample(4900.,11111111);
+        if(kind==7)x.sample(9200.,11111111);
+        auto first=x.held(3,2*span+2,45,90,pair);
+        auto second=x.held(3,2*span+3,45,90,pair);
+        if(kind==0) {
+            assert(first.phase==P::Project && first.num==1 && first.den==span);
+            assert(second.phase==P::Project && second.num==2 && second.den==span);
+        } else assert(second.phase==P::Repeat);
+        assert(x.held(3,2*span+4,45,90,pair).phase==P::Repeat);
+    }
     f.reset();
     assert(f.held(18,53,30,90,good).phase==P::Repeat);
     for(int i=0;i<3;i++)f.sample(9000.,11111111);

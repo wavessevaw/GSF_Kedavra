@@ -97,3 +97,4 @@ vec4 kfg_global_at(int slot, vec2 pix)
 
 #define KFG_FLAG_BRIDGE 4096
 #define KFG_FLAG_WITNESS 8192
+#define KFG_FLAG_LONG_PAIR 16384

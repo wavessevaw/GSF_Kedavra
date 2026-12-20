@@ -4,6 +4,12 @@
 #extension GL_GOOGLE_include_directive : require
 #include "kfg_common.glsl"
 
+// Gamescope caches the five variants via specialization 0. Standalone
+// tools without specialization data derive both predicates from flags.
+layout(constant_id=0) const uint warpVariant=0u;
+bool bridgePhase(){
+    return warpVariant==0u?(u_flags&KFG_FLAG_BRIDGE)!=0:warpVariant<=3u;
+}
 layout(local_size_x = 8, local_size_y = 8) in;
 
 // Catmull-Rom resampling in 5 bilinear taps (the four corner taps dropped). Bilinear softens
@@ -86,7 +92,7 @@ vec4 selectSurface(vec2 p,vec4 v) {
     // motion covering the pixel. Never invent an intermediate vector.
     ivec2 far=own+ivec2(sign(fract(g)-.5));
     vec4 other=texelFetch(s_samplers[2],clamp(far,ivec2(0),extent-1),0);
-    if((u_flags&KFG_FLAG_BRIDGE)==0)return near;
+    if(!bridgePhase())return near;
     return costAt(p,other)+.013<costAt(p,near)?other:near;
 }
 // Evaluate both rays directly. k = tan(theta)^2. The cubic expansion
@@ -126,19 +132,46 @@ vec4 resolveEdge(vec2 p,vec4 v) {
     }
     return pick;
 }
+// Contrast changes on a surface need not indicate a different material.
+// Compare opponent colour separately from brightness. Use both temporal
+// endpoints as evidence, never a hard-coded silhouette or skin colour.
+float colourDelta(vec3 a,vec3 b) {
+    vec3 e=a-b;
+    return max(e.r,max(e.g,e.b))-min(e.r,min(e.g,e.b));
+}
+// Crossing of a foreground boundary at the target. For a locally
+// translating edge with endpoint distances L and R, its crossing phase
+// is L/(L+R). Compare the distance to the opposite colour on each side.
+vec2 opponent(vec3 x){return x.rb-vec2(x.g);}
+float radiusTo(int slot, vec2 p, vec2 axis, vec2 src, vec2 unit) {
+    float r=0.;
+    for(int k=0;k<4;k++){
+        float d=float(2<<k);
+        vec2 l=opponent(kfg_tap(slot,p-axis*d,u_fullSize).rgb);
+        vec2 h=opponent(kfg_tap(slot,p+axis*d,u_fullSize).rgb);
+        float v=max(dot(l-src,unit),dot(h-src,unit));
+        if(v>.55)return mix(r,d,clamp(.5/v,.0,1.));
+        r=d;
+    }
+    return 23.;
+}
 void main() {
+    // Bridge and Settle share the long-pair path; at regular cadence
+    // specialize them separately to bound register pressure.
+    int phaseLevel=(warpVariant==0u || warpVariant==2u)?u_level:int(warpVariant==3u);
     ivec2 ip=ivec2(gl_GlobalInvocationID.xy);
     if(any(greaterThanEqual(ip,u_dstSize)))return;
-    bool bridge=(u_flags&KFG_FLAG_BRIDGE)!=0;
+    bool slow=warpVariant==0u?(u_flags&KFG_FLAG_LONG_PAIR)!=0:(warpVariant&1u)==0u;
+    bool bridge=bridgePhase();
     vec2 p=vec2(ip);
     vec3 b=here(1,ip);
     vec3 anchor=bridge?here(0,ip):b;
     vec4 meta=texelFetch(s_samplers[2],ivec2(0),0);
-    float gain=bridge && u_level==0 && meta.w<0.?-meta.w:1.;
-    if(bridge && u_level==0 && meta.z<0.){
+    float gain=bridge && phaseLevel==0 && meta.w<0.?-meta.w:1.;
+    if(bridge && phaseLevel==0 && meta.z<0.){
         imageStore(dst,ip,vec4(anchor,1));return;
     }
-    if(!bridge || u_level==1){
+    if(!bridge || phaseLevel==1){
         vec4 state=texelFetch(s_samplers[3],ivec2(0),0);
         if(state.x>.5 || state.w==0.){imageStore(dst,ip,vec4(b,1));return;}
     }
@@ -146,7 +179,20 @@ void main() {
     v=selectSurface(p,v);
     if(bridge && diff(b,anchor)>.20)v=resolveEdge(p,v);
     vec2 d=v.xy*u_scale;
-    if(gain==1. && (v.z<0.15 || dot(d,d)<0.04)){ imageStore(dst,ip,vec4(anchor,1));return; }
+    if(gain==1. && (v.z<0.15 || dot(d,d)<0.04)){
+        vec3 still=slow && bridge && u_t>.5?b:anchor;
+        if(slow && bridge && !centre(p) && any(notEqual(b,anchor))){
+            // Preserve identical FP16 values verbatim. Mixing equal
+            // samples at one third can round down by one half-float ULP.
+            // Untracked or nearly stationary. Do not phase-switch
+            // low contrast shimmer in exact 4x4 blocks. Fade out at
+            // hard boundaries, where the nearest endpoint is safer.
+            float e=diff(anchor,b);
+            float w=1.-smoothstep(.055,.175,e);
+            still=mix(still,mix(anchor,b,u_t),w);
+        }
+        imageStore(dst,ip,vec4(still,1));return;
+    }
     if(centre(p)&&ink(ip)) { imageStore(dst,ip,vec4(anchor,1));return; }
     if(diff(b,here(0,ip))<.003){
         // A single-pixel line can be surrounded by moving content. Keep
@@ -160,10 +206,11 @@ void main() {
             }
         }
     }
-    if(bridge && u_level==1) {
+    if(bridge && phaseLevel==1) {
         vec4 c=field(p+(u_t-1.)*d);
         if(length(c.xy*u_scale-d)<max(2.,.25*length(d)) && c.z>.4 && !separated(c))d=c.xy*u_scale;
     }
+    vec2 shift=vec2(0);
     if(!bridge) {
         if(length(d)<12.){
             vec4 src=field(p+u_t*d);
@@ -177,10 +224,23 @@ void main() {
         float slowdown=clamp(-dot(delta,motion)/max(dot(motion,motion),16.),0.,1.);
         if(length(d+motion*u_scale)<max(4.,length(d)*.35))d*=1.-.6*slowdown;
         d*=smoothstep(0.12,0.76,v.z);
+        vec4 opt=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0);
+        if(slow && dot(opt.xy,opt.xy)>1. && dot(d,d)>4.) {
+            float ih=2./float(u_srcSize.x);
+            vec2 at=((p+.5)/u_scale-.5*vec2(u_srcSize))*ih;
+            vec2 cam=ray(at,cf.zw,opt.xy,1.,ih)*u_scale;
+            // Sample the ray at the requested instant, rather than
+            // linearly extending a chord on a rotating camera.
+            if(length(cam-d)<max(2.5,.135*length(cam))) {
+                float horizon=u_lambda>0. && u_lambda<=.5 ? u_lambda:u_t;
+                shift=ray(at,cf.zw,opt.xy,horizon,ih)*u_scale;
+                d=ray(at,cf.zw,opt.xy,1.+horizon,ih)*u_scale-shift;
+            }
+        }
     }
     // q1 is in the newest image. At a covered reticle sample reconstruct
     // the same world location from the other real image instead.
-    vec2 q1=p+(bridge?u_t-1.:u_t)*d;
+    vec2 q1=p+((!bridge && dot(shift,shift)>0.)?shift:(bridge?u_t-1.:u_t)*d);
     // For rotational camera motion the midpoint lies outside its chord.
     // Approximate the arc only for motion supported by the camera fit.
     if(bridge){
@@ -191,8 +251,8 @@ void main() {
             vec2 c=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
             float ih=2./float(u_srcSize.x);
             vec2 at=((p+.5)/u_scale-.5*vec2(u_srcSize))*ih;
-            float bend=u_level==1?lens.z:clamp(1.-1./gain,-.65,.65);
-            if(u_level==0 && abs(gain-u_lambda)<.06)bend=0.;
+            float bend=phaseLevel==1?lens.z:clamp(1.-1./gain,-.65,.65);
+            if(phaseLevel==0 && abs(gain-u_lambda)<.06)bend=0.;
             float time=u_t-.5*u_t*(1.-u_t)*bend;
             vec2 before=ray(at,c*gain,lens.xy*gain,time,ih)*u_scale;
             vec2 after=ray(at,c*gain,lens.xy*gain,time-1.,ih)*u_scale;
@@ -220,6 +280,21 @@ void main() {
     vec2 q0=q1+d;
     vec2 hi=vec2(u_fullSize-1);
     bool outside=any(lessThan(q1,vec2(0)))||any(greaterThan(q1,hi));
+    if(slow && !bridge && dot(d,d)>4.) {
+        if(outside){imageStore(dst,ip,vec4(b,1));return;}
+        vec4 back=field(q1);
+        // The inverse map may land on the wrong side of an edge. A
+        // stationary surface at the source must not follow the camera.
+        if(separated(back) || length(back.xy*u_scale-d)>max(3.,.18*length(d))) {
+            ivec2 at=safe(ivec2(round(q1)));
+            if(diff(here(0,at),here(1,at))<.021) {
+                ivec2 prev=safe(ivec2(round(q0)));
+                bool open=diff(here(0,prev),here(1,prev))>.034 && !covered(q0)
+                    && all(greaterThanEqual(q0,vec2(0))) && all(lessThanEqual(q0,hi));
+                imageStore(dst,ip,vec4(open?kfg_tap(0,q0,u_fullSize).rgb:b,1));return;
+            }
+        }
+    }
     vec3 rgb;
     bool preferPast=bridge && u_t<=.5 && all(greaterThanEqual(q0,vec2(0))) && all(lessThanEqual(q0,hi));
     if(preferPast && !covered(q0)){
@@ -263,6 +338,65 @@ void main() {
         }else if(!centre(q0) && !centre(q1)){
             float w=1.-smoothstep(.4*limit,limit,mismatch);
             rgb=mix(rgb,other,w*min(u_t,1.-u_t));
+        }
+    }
+    if(!slow){imageStore(dst,ip,vec4(rgb,1));return;}
+    vec3 a=bridge?anchor:here(0,ip);
+    float base=colourDelta(a,b);
+    float mismatch=min(colourDelta(rgb,a),colourDelta(rgb,b));
+    float exposure=(u_flags&KFG_FLAG_SCRGB)!=0?max(1.,kfg_luma(abs(b))):1.;
+    if(mismatch>max(.16*exposure,base*1.6+.03*exposure)){
+        // A ray borrowed from the other side of a moving edge can cut
+        // right through a silhouette. Check what both endpoints actually
+        // saw along the ray before falling back to the nearer surface.
+        rgb=bridge && u_t<.5?a:b;
+    }
+    if(!bridge && dot(d,d)>4.) {
+        // A projected point showing a different surface from the
+        // destination needs evidence of the same travel in both inputs.
+        vec3 previous=kfg_tap(0,q0,u_fullSize).rgb;
+        if(colourDelta(rgb,b)>.14*exposure &&
+           colourDelta(rgb,previous)>.11*exposure)
+            rgb=b;
+        // A divergent warp with poor endpoint support cannot safely
+        // carry the texture's high-frequency detail into the future.
+        if(shift==vec2(0)) {
+            float disagreement=diff(previous,rgb)/exposure;
+            float risk=smoothstep(.058,.24,disagreement);
+            float jump=diff(rgb,b)/exposure;
+            rgb=mix(rgb,b,risk*mix(.68,1.,smoothstep(.13,.25,jump)));
+        }
+    }
+    // A warped outlier unrelated to two similar real colours can
+    // flash for one slot. Only bound that residual if a camera fit
+    // cannot explain it. Preserve high-contrast foreground edges.
+    if(bridge && base<.16*exposure && diff(a,b)<.22*exposure) {
+        vec2 lens=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).xy;
+        if(dot(lens,lens)<=1.) {
+            float err=diff(rgb,mix(a,b,u_t));
+            float amp=diff(a,b);
+            float w=smoothstep(.055*exposure,.24*exposure,err-amp*.6);
+            rgb=mix(rgb,mix(a,b,u_t),w*.68);
+        }
+    }
+    if(base>.24*exposure) {
+        float old=colourDelta(a,rgb), now=colourDelta(b,rgb);
+        if(!bridge){
+            if(old<.35*base && now>.7*base)rgb=b;
+        }else{
+            vec2 axis=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
+            if(dot(axis,axis)>16.){
+                axis=normalize(axis);
+                vec2 va=opponent(a), vb=opponent(b);
+                vec2 unit=(vb-va)/max(.001,dot(vb-va,vb-va));
+                float L=radiusTo(0,p,axis,va,unit);
+                float R=radiusTo(1,p,axis,vb,-unit);
+                if(min(L,R)<20.){
+                    float t=L/(L+R);
+                    if(u_t>t && now>.5*base)rgb=b;
+                    if(u_t<=t && old>.5*base)rgb=a;
+                }
+            }
         }
     }
     imageStore(dst,ip,vec4(rgb,1));

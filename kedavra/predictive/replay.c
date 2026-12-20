@@ -42,6 +42,7 @@ static int samples(const char *name) {
     }
     return 0;
 }
+#ifndef KFG_TRACE
 int main(int argc,char **argv){
     if(argc==3 && !strcmp(argv[1],"render"))return samples(argv[2]);
     if(argc!=4)return 2;
@@ -91,3 +92,4 @@ int main(int argc,char **argv){
     }
     engine_destroy(&e);kfg_vk_destroy(&v);return 0;
 }
+#endif

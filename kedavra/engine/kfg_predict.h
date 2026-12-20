@@ -52,6 +52,18 @@ static inline void kfg_predict_output(kfg_plan *p,uint32_t w,uint32_t h,
 // The completed A->B field is the prior; no B->C flow solve on the flip path.
 #define KFG_FLAG_BRIDGE 4096
 #define KFG_FLAG_WITNESS 8192
+#define KFG_FLAG_LONG_PAIR 16384
+
+// Only WARP uses these keys. Keep the low-FPS corrections out of the
+// regular paths. 1/3 = bridge/settle, 2 = long bridge OR settle,
+// 4 = long projection, 5 = regular projection. See kfg_predict.comp.
+static inline uint32_t kfg_warp_variant(const kfg_params *p) {
+    int slow = p->flags & KFG_FLAG_LONG_PAIR;
+    if (p->flags & KFG_FLAG_BRIDGE)
+        return slow ? 2u : (p->level == 1 ? 3u : 1u);
+    return slow ? 4u : 5u;
+}
+
 static inline void kfg_bridge_output(kfg_plan *p,uint32_t w,uint32_t h,
                                       uint32_t b,uint32_t c,float t,float ratio,int transfer) {
     uint32_t size[2]={w,h},asz[2],blocks[2];

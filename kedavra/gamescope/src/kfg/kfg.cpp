@@ -692,7 +692,13 @@ namespace kfg
 		for ( uint32_t i = uFirst; i < std::min( plan.n, uEnd ); i++ )
 		{
 			const kfg_pass &pass = plan.pass[ i ];
-			pCmd->bindPipeline( g_device.pipeline( ShaderFor( pass.shader ) ) );
+            // KFG uses constant ID 0 as a variant key, never for compositing.
+            // Match the precompiled 1..5 layer keys and blur_layers=1.
+            const auto shader=ShaderFor(pass.shader);
+            if(pass.shader==KFG_SHADER_WARP)
+                pCmd->bindPipeline(g_device.pipeline(shader,kfg_warp_variant(&pass.params),0,1));
+            else
+                pCmd->bindPipeline(g_device.pipeline(shader));
             bindings.bind(pCmd, pass.nearest_mask, [&](uint32_t slot) {
                 return slot < pass.nslots ? ResolveRef(r, pass.slots[slot]) : nullptr;
             });
@@ -814,7 +820,7 @@ namespace kfg
             ",\"predict_project\":%" PRIu64 ",\"predict_duplicate\":%" PRIu64
             ",\"predict_expired\":%" PRIu64 ",\"predict_delay_slots\":%u",
             fc.bridges,fc.settles,fc.projects,fc.duplicates,fc.expired,fc.delay);
-        fprintf(f, ",\"predictive\":true,\"predict_late\":%" PRIu64 ",\"predict_pressure\":%" PRIu64
+        fprintf(f, ",\"predictive\":true,\"predictive_version\":5,\"predict_late\":%" PRIu64 ",\"predict_pressure\":%" PRIu64
             ",\"predict_skipped\":%" PRIu64 ",\"predict_quiet\":%" PRIu64 ",\"predict_cut\":%" PRIu64
             ",\"predict_span\":%u,\"predict_cooldown\":%u",
             fc.late,fc.throttles,fc.skipped,fc.quiet,fc.refused,fc.span,fc.cooldown);
@@ -1052,7 +1058,7 @@ namespace kfg
 
     // Analysis writes become inspectable only after timeline completion and
     // the existing shader->host barrier. Never wait here.
-    static KfgForecast::Pair Motion(Frame_t *end)
+    static KfgForecast::Pair Motion(Frame_t *end, bool needTurn)
     {
         KfgForecast::Pair info;
         if(!end || !end->ulPrevID)return info;
@@ -1065,6 +1071,16 @@ namespace kfg
             std::memcpy(half,end->pStats->mappedData()+end->statsOffset,sizeof half);
             info.cut=half[0]==0x3c00;
             info.quiet=half[3]==0;
+            // The perspective fit lives in texel 5 of this completed
+            // linear RGBA16F row. Magnitude bits sort exactly for
+            // finite binary16 values. Require at least 2 px on one axis.
+            if(needTurn && !info.cut && !info.quiet){
+                static_assert(KFG_STATS_WIDTH>=6);
+                uint16_t lens[2];
+                std::memcpy(lens,end->pStats->mappedData()+end->statsOffset+5*8,sizeof lens);
+                const int magnitude=std::max(lens[0]&0x7fff,lens[1]&0x7fff);
+                info.turn=magnitude>=0x4000 && magnitude<0x7c00;
+            }
         }
         return info;
     }
@@ -1113,7 +1129,8 @@ namespace kfg
         const auto slot=s.nPendingVBlank;
         auto *end=FindFrame(s,fc.id);
         auto *start=end?FindFrame(s,end->ulPrevID):nullptr;
-        const auto prior=start?Motion(end):KfgForecast::Pair{};
+        const bool needTurn=!s.bNewSource && !fc.due && fc.span>=4 && hz>=85 && cap*2>=hz;
+        const auto prior=start?Motion(end,needTurn):KfgForecast::Pair{};
         KfgForecast::Step step{Phase::Repeat};
         if(s.bNewSource){
             Frame_t &cur=s.frames[s.uNextFrame];
@@ -1166,8 +1183,12 @@ namespace kfg
                 kfg_bridge_output(&plan,s.uWidth,s.uHeight,b,c,t,step.ratio,s.nTransfer);
             else if(step.phase==Phase::Settle)
                 kfg_settle_output(&plan,s.uWidth,s.uHeight,b,c,t,s.nTransfer);
-            else
+            else {
                 kfg_predict_output(&plan,s.uWidth,s.uHeight,b,c,t,s.nTransfer);
+                plan.pass[0].params.lambda=step.ratio;
+            }
+            if(fc.longPair(step,hz))
+                plan.pass[plan.n-1].params.flags|=KFG_FLAG_LONG_PAIR;
             RecordPlan(cmd,plan,r);
             auto *out=s.pOutput[s.uNextOutput].get();
             CheckChange(cmd,s,out,end->pColor.get());

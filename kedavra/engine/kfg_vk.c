@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #define _GNU_SOURCE
 #include "kfg_vk.h"
+#ifdef KFG_TEST_VARIANTS
+#include "kfg_predict.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -252,6 +255,18 @@ int kfg_vk_init(kfg_vk *vk, const char *spv_dir, bool validation)
 			.stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = mod, .pName = "main" },
 			.layout = vk->layout,
 		};
+#ifdef KFG_TEST_VARIANTS
+        if(i==KFG_SHADER_WARP) {
+            VkSpecializationMapEntry entry={0,0,sizeof(uint32_t)};
+            for(uint32_t key=1;key<=5;++key){
+                VkSpecializationInfo data={1,&entry,sizeof(key),&key};
+                cpci.stage.pSpecializationInfo=&data;
+                VKCHECK(vkCreateComputePipelines(vk->device,VK_NULL_HANDLE,1,&cpci,NULL,&vk->specialized[key-1]));
+            }
+            vkDestroyShaderModule(vk->device,mod,NULL);
+            continue;
+        }
+#endif
 		r = vkCreateComputePipelines(vk->device, VK_NULL_HANDLE, 1, &cpci, NULL, &vk->pipelines[i]);
 		vkDestroyShaderModule(vk->device, mod, NULL);
 		VKCHECK(r);
@@ -309,6 +324,9 @@ void kfg_vk_destroy(kfg_vk *vk)
 	vkDestroyDescriptorPool(vk->device, vk->dpool, NULL);
 	for (int i = 0; i < KFG_SHADER_COUNT; i++)
 		vkDestroyPipeline(vk->device, vk->pipelines[i], NULL);
+#ifdef KFG_TEST_VARIANTS
+    for(int i=0;i<5;i++)vkDestroyPipeline(vk->device,vk->specialized[i],NULL);
+#endif
 	vkDestroyPipelineLayout(vk->device, vk->layout, NULL);
 	vkDestroyDescriptorSetLayout(vk->device, vk->dsl, NULL);
 	vkDestroyFence(vk->device, vk->fence, NULL);
@@ -367,7 +385,12 @@ int kfg_vk_record(kfg_vk *vk, const kfg_plan *plan, kfg_vk_resolve_fn resolve, v
 			  .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = sii },
 		};
 		vkUpdateDescriptorSets(vk->device, 3, w, 0, NULL);
-		vkCmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pipelines[x->shader]);
+        VkPipeline pipeline=vk->pipelines[x->shader];
+#ifdef KFG_TEST_VARIANTS
+        if(x->shader==KFG_SHADER_WARP)
+            pipeline=vk->specialized[kfg_warp_variant(&x->params)-1];
+#endif
+        vkCmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
 		vkCmdBindDescriptorSets(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->layout, 0, 1, &set, 0, NULL);
 		if (vk->timestamps && vk->query_used + 2 <= vk->query_count)
 			vkCmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk->queries, vk->query_used);

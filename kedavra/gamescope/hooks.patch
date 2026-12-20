@@ -111,7 +111,7 @@ index 89e9494..a10825f 100644
 +	SHADER(KFG_ME, 1, 1, 1);
 +	SHADER(KFG_STATS, 1, 1, 1);
 +	SHADER(KFG_SELECT, 1, 1, 1);
-+	SHADER(KFG_WARP, 1, 1, 1);
++	SHADER(KFG_WARP, 5, 1, 1);
  #undef SHADER
  
  	for (auto& info : pipelineInfos) {

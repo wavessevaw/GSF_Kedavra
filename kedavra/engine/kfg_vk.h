@@ -35,6 +35,9 @@ typedef struct kfg_vk {
 	VkDescriptorSetLayout dsl;
 	VkPipelineLayout layout;
 	VkPipeline pipelines[KFG_SHADER_COUNT];
+#ifdef KFG_TEST_VARIANTS
+    VkPipeline specialized[5];
+#endif
 	VkDescriptorPool dpool;
 	VkSampler sampler;
 	VkSampler sampler_nearest;  // slots in kfg_pass.nearest_mask
