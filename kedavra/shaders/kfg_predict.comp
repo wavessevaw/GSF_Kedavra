@@ -77,7 +77,11 @@ bool separated(vec4 v) {
 }
 float costAt(vec2 p,vec4 c) {
     vec2 d=c.xy*u_scale;
-    vec2 qa=p+u_t*d,qb=qa-d;
+    // A bridge lies inside [A,B]. Projection is P=B+t(B-A).
+    // For inverse displacement d=A-B, qA=P+(1+t)d and qB=P+t*d.
+    vec2 qa=p+(bridgePhase()?u_t:1.+u_t)*d,qb=qa-d;
+    vec2 hi=vec2(u_fullSize-1);
+    if(any(lessThan(min(qa,qb),vec2(0))) || any(greaterThan(max(qa,qb),hi)))return 1e4;
     vec3 a=kfg_tap(0,qa,u_fullSize).rgb;
     vec3 z=kfg_tap(1,qb,u_fullSize).rgb;
     return kfg_luma(abs(a-z))+.024*(1.-c.z);
@@ -90,10 +94,19 @@ vec4 selectSurface(vec2 p,vec4 v) {
     vec4 near=texelFetch(s_samplers[2],clamp(own,ivec2(0),extent-1),0);
     // Opposite side of the discontinuity, with a bias towards the
     // motion covering the pixel. Never invent an intermediate vector.
-    ivec2 far=own+ivec2(sign(fract(g)-.5));
-    vec4 other=texelFetch(s_samplers[2],clamp(far,ivec2(0),extent-1),0);
-    if(!bridgePhase())return near;
-    return costAt(p,other)+.013<costAt(p,near)?other:near;
+    // Bilinear support: the strongest other corner shares a row
+    // or column with 'own'. Going straight to the diagonal can skip
+    // the moving side entirely at a silhouette or a narrow gap.
+    vec2 w=fract(g)-.5;
+    ivec2 step2=ivec2(sign(w));
+    ivec2 next=own+(abs(w.x)>=abs(w.y)?ivec2(step2.x,0):ivec2(0,step2.y));
+    vec4 other=texelFetch(s_samplers[2],clamp(next,ivec2(0),extent-1),0);
+    if(dot(other.xy-near.xy,other.xy-near.xy)<1.)
+        other=texelFetch(s_samplers[2],clamp(own+step2,ivec2(0),extent-1),0);
+    if(other.z<.25 || dot(other.xy-near.xy,other.xy-near.xy)<1.)return near;
+    float candidate=costAt(p,other);
+    if(!bridgePhase() && candidate>.065)return near;
+    return candidate+(bridgePhase()?.013:.026)<costAt(p,near)?other:near;
 }
 // Evaluate both rays directly. k = tan(theta)^2. The cubic expansion
 // of tan(t*atan(sqrt(k))) / sqrt(k) avoids a per-pixel angle solve.

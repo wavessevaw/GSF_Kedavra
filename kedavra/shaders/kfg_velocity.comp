@@ -38,12 +38,16 @@ float bridgeCost(vec2 p, vec2 d) {
 // Evaluate the measured backward displacement at a point in the new
 // image. Re-evaluate there because a bridge is in neither source space.
 vec2 cameraAt(vec2 x,vec2 c,vec4 m,vec4 lens) {
-    vec2 uv=2.*(x/vec2(u_srcSize)) -1.;
-    vec2 d=(x-.5*vec2(u_srcSize))*(2./float(u_srcSize.x));
+    // Velocity receives mip 1 in srcSize but positions, motion and lens
+    // coefficients remain in full analysis pixels. The arrival bridge
+    // supplies the analysis extent in srcSize instead.
+    ivec2 extent=(u_flags&KFG_FLAG_BRIDGE)!=0?u_srcSize:u_fullSize;
+    vec2 uv=2.*(x/vec2(extent)) -1.;
+    vec2 d=(x-.5*vec2(extent))*(2./float(extent.x));
     vec2 v=c+vec2(dot(m.xy,uv),dot(m.zw,uv));
     vec2 axis=lens.xy*inversesqrt(max(.01,dot(lens.xy,lens.xy)));
     float k=dot(d,lens.xy);
-    return (v+d*k+(d-axis*dot(d,axis))*lens.w)/max(.6,1.-k*2./float(u_srcSize.x));
+    return (v+d*k+(d-axis*dot(d,axis))*lens.w)/max(.6,1.-k*2./float(extent.x));
 }
 vec4 corrected(ivec2 block){
     vec2 p=(4.*vec2(block)+2.)*u_scale-.5;

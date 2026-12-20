@@ -151,6 +151,30 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
     // into a linear regressor. Eliminate the similarity columns first.
     float ih=.5/float(size.x);
     vec2 axis=vec2(0),lens=vec2(0);
+    // Cold least squares can lock onto a large foreground silhouette for
+    // one interval. Test the previous turn against THIS pair first. Require
+    // support on both sides and above/below the centre. Refit from current
+    // data in all cases; never copy the previous transform into the result.
+    bool seed=false;
+    if((u_flags&KFG_FLAG_TEMPORAL)!=0 && u_t>0.){
+        vec2 prev=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw*u_t;
+        vec2 coeff=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).xy*u_t;
+        vec2 heading=prev/max(2.,length(prev));
+        vec2 normal=perp(heading);
+        vec2 residual=v-prev-(d+ih*v)*dot(d,coeff)-
+            normal*dot(normal,d)*(.5*ih*dot(prev,coeff));
+        if(lid<4u)s_supported[lid]=0u;
+        barrier();
+        if(length(residual)<max(2.5,.075*length(prev)))
+            atomicAdd(s_supported[(cell.x>>3)+2*(cell.y>>3)],1u);
+        barrier();
+        uvec4 votes=uvec4(s_supported[0],s_supported[1],s_supported[2],s_supported[3]);
+        barrier();
+        seed=texelFetch(s_samplers[3],ivec2(0),0).x<.5 &&
+             dot(coeff,coeff)>4. && all(greaterThanEqual(votes,uvec4(10))) &&
+             votes.x+votes.y+votes.z+votes.w>=96u;
+        if(seed){c=prev;axis=heading;lens=coeff;}
+    }
     for(int it=0;it<6;++it){
         vec2 end=d+ih*v;
         vec2 side=perp(axis);
@@ -159,7 +183,7 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
         axis=c/max(length(c),2.);
         side=perp(axis);
         vec2 h=end*dot(d,axis)+side*dot(side,d)*(.5*ih*dot(c,axis));
-        float w=it<=1?1.:1.-smoothstep(0.75,it==2?max(20.,length(c)*.56):it==3?12.:it==4?7.:3.8,err);
+        float w=seed && it<=2?1.-smoothstep(1.,max(7.,.17*length(c)),err):it<=1?1.:1.-smoothstep(0.75,it==2?max(20.,length(c)*.56):it==3?12.:it==4?7.:3.8,err);
         // Reuse disjoint regions of histogram memory for the normal equations.
         vec4 a=w*vec4(1.,d,dot(d,d));
         vec4 b=w*vec4(v,dot(d,v),dot(perp(d),v));
@@ -215,6 +239,14 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
         if((u_flags&KFG_FLAG_TEMPORAL)!=0 && length(lens)>1.){
             vec2 old=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
             vec2 prior=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).xy;
+            // The projector consumes this derivative with the refined
+            // displacement. Leaving the coarse derivative here creates
+            // false one-frame braking on a perfectly steady turn.
+            if(length(prior)>.75 && texelFetch(s_samplers[3],ivec2(0),0).x<.5) {
+                vec2 delta=old*u_t-c;
+                if(length(delta)<.035*length(c))delta=vec2(0);
+                imageStore(dst,KFG_CURVE_TEXEL,vec4(delta,0,0));
+            }
             float gain=length(c)/max(1.,length(old));
             if(texelFetch(s_samplers[3],ivec2(0),0).x<.5 && length(prior)>.75 && dot(c,old)>.98*length(c)*length(old) &&
                abs(gain-u_t)>.06 && abs(gain-1.)>.06 && gain>.45 && gain<2.8)
