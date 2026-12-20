@@ -34,12 +34,14 @@
 #include "kfg_sched.h"
 #include "kfg_forecast.hpp"
 #include "kfg_predict.h"
+#include "kfg_pad.hpp"
 
 uint64_t get_time_in_nanos();
 
 namespace kfg
 {
 	static LogScope kfg_log( "kfg" );
+    gamescope::ConVar<int> cv_kfg_pad{ "kfg_input_assist", 1, "Use verified gamepad turn timing for generated frames." };
 
 	gamescope::ConVar<int> cv_kfg_multiplier{ "kfg_multiplier", 0, "KEDAVRA frame generation: 0 = off, 1 = auto (x2 to x3 from the game's frame rate; to x3.75 with kfg_auto_floor), 2 = x2, 3 = x3." };
 	gamescope::ConVar<int> cv_kfg_base_fps{ "kfg_base_fps", 0, "KEDAVRA base frame cap: the game is limited to this many frames per second before generation fills the refresh (any value from 20 up; 0 = from kfg_multiplier). Needs kfg_multiplier != 0." };
@@ -195,6 +197,8 @@ namespace kfg
         bool cutRepeat = false, unverified = false, checkChange=false;
         gamescope::OwningRc<CVulkanTexture> pWitness;
         VkDeviceSize witnessOffset=0;
+        KfgPad pad;
+        KfgIntent intent;
 	};
 
 	static State_t g_State;
@@ -547,6 +551,7 @@ namespace kfg
 			kfg_sched_reset_history( &s.sched );
 		s.ulLastCommitID = 0;
         s.forecast.reset();
+        s.intent.clear();
         ++s.analysisSerial;
 		kfg_auto_reset_source( &s.autoc );
 		kfg_log.debugf( "history reset: %s", pszWhy );
@@ -820,10 +825,14 @@ namespace kfg
             ",\"predict_project\":%" PRIu64 ",\"predict_duplicate\":%" PRIu64
             ",\"predict_expired\":%" PRIu64 ",\"predict_delay_slots\":%u",
             fc.bridges,fc.settles,fc.projects,fc.duplicates,fc.expired,fc.delay);
-        fprintf(f, ",\"predictive\":true,\"predictive_version\":5,\"predict_late\":%" PRIu64 ",\"predict_pressure\":%" PRIu64
+        fprintf(f, ",\"predictive\":true,\"predictive_version\":6,\"predict_late\":%" PRIu64 ",\"predict_pressure\":%" PRIu64
             ",\"predict_skipped\":%" PRIu64 ",\"predict_quiet\":%" PRIu64 ",\"predict_cut\":%" PRIu64
             ",\"predict_span\":%u,\"predict_cooldown\":%u",
             fc.late,fc.throttles,fc.skipped,fc.quiet,fc.refused,fc.span,fc.cooldown);
+        fprintf(f,",\"input_assist\":%s,\"input_source\":\"%s\",\"input_confidence\":%d,"
+            "\"input_pairs\":%u,\"input_retimed\":%" PRIu64 ",\"input_braked\":%" PRIu64,
+            cv_kfg_pad.Get()==1?"true":"false",KfgPad::label(s.pad.status),
+            int(100*s.intent.use.confidence),s.intent.trained,s.intent.retimed,s.intent.braked);
         fprintf(f, "}\n");
 		fclose( f );
 		rename( sTmp.c_str(), sPath.c_str() );
@@ -932,8 +941,11 @@ namespace kfg
         // Status is published in OnPresented, after the final composite.
 		HudPoll( ulNow );
 		HudPushLayer( pFrameInfo );
-		if ( bSteamUI ) return;
 		const uint32_t uMult = RequestedMultiplier();
+        const bool padEnabled=cv_kfg_pad.Get()==1 && uAppID && !bSteamUI && uMult>1 && ulBaseCommitID;
+        s.pad.enable(padEnabled);
+        if(!padEnabled)s.intent.clear();
+        if ( bSteamUI ) return;
         if(uMult==1&&!s.bInit&&s.uWidth) ReleaseImages(s);
 		if ( !s.bInit )
 		{
@@ -1041,6 +1053,7 @@ namespace kfg
             if (s.forecast.id) ResetHistory(s,"empty source");
             return;
         }
+        if(padEnabled)s.pad.sample(s.intent,ulNow);
         s.bNewSource = ulBaseCommitID != s.ulLastCommitID;
         if (s.bNewSource && s.bAutoInit)
             kfg_auto_on_latch(&s.autoc, nVBlank);
@@ -1118,6 +1131,28 @@ namespace kfg
         s.checkChange=true;
     }
 
+    // Inspect only the two motion texels of a *completed* real analysis.
+    // These are in the same coherent, host-visible row as the cut decision.
+    static void ObserveCamera(KfgIntent &intent, Frame_t *end, const KfgForecast::Pair &pair)
+    {
+        if(!intent.count || !end || !pair.ready() || !end->ulIntervalNs ||
+           end->ulLatchNs<=intent.lastPair)return;
+        if(pair.cut){intent.clear();return;}
+        uint16_t half[4];
+        auto *row=end->pStats->mappedData()+end->statsOffset;
+        std::memcpy(half,row+12,4); // global.zw (backward camera displacement)
+        std::memcpy(half+2,row+40,4); // lens.xy
+        float v[4];
+        for(unsigned i=0;i<4;i++){
+            // Reject nonfinite metadata before -ffast-math can assume it finite.
+            unsigned e=(half[i]>>10)&31;
+            if(e==31){intent.clear();return;}
+            int m=int(half[i]&1023)+(e?1024:0);
+            v[i]=std::ldexp(float(half[i]&32768?-m:m),int(e?e:1)-25);
+        }
+        intent.observe(end->ulLatchNs-end->ulIntervalNs,end->ulLatchNs,v[0],v[1],v[2],v[3],false,pair.quiet);
+    }
+
     static void RecordGenerate(CVulkanCmdBuffer *cmd,State_t &s,FrameInfo_t::Layer_t &layer0)
     {
         using Phase=KfgForecast::Phase;
@@ -1131,6 +1166,8 @@ namespace kfg
         auto *start=end?FindFrame(s,end->ulPrevID):nullptr;
         const bool needTurn=!s.bNewSource && !fc.due && fc.span>=4 && hz>=85 && cap*2>=hz;
         const auto prior=start?Motion(end,needTurn):KfgForecast::Pair{};
+        if(!fc.cooldown)ObserveCamera(s.intent,end,prior);
+        else s.intent.clear();
         KfgForecast::Step step{Phase::Repeat};
         if(s.bNewSource){
             Frame_t &cur=s.frames[s.uNextFrame];
@@ -1187,6 +1224,9 @@ namespace kfg
                 kfg_predict_output(&plan,s.uWidth,s.uHeight,b,c,t,s.nTransfer);
                 plan.pass[0].params.lambda=step.ratio;
             }
+            if(!fc.cooldown && !fc.slow && !fc.slowWarp && !fc.misses)
+                plan.pass[plan.n-1].params.cut_threshold=s.intent.correction(
+                    start->ulLatchNs,end->ulLatchNs,t,step.phase==Phase::Project);
             if(fc.longPair(step,hz))
                 plan.pass[plan.n-1].params.flags|=KFG_FLAG_LONG_PAIR;
             RecordPlan(cmd,plan,r);

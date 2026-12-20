@@ -145,7 +145,7 @@ float colourDelta(vec3 a,vec3 b) {
 vec2 opponent(vec3 x){return x.rb-vec2(x.g);}
 float radiusTo(int slot, vec2 p, vec2 axis, vec2 src, vec2 unit) {
     float r=0.;
-    for(int k=0;k<4;k++){
+    for(int k=0;k<7;k++){
         float d=float(2<<k);
         vec2 l=opponent(kfg_tap(slot,p-axis*d,u_fullSize).rgb);
         vec2 h=opponent(kfg_tap(slot,p+axis*d,u_fullSize).rgb);
@@ -153,7 +153,20 @@ float radiusTo(int slot, vec2 p, vec2 axis, vec2 src, vec2 unit) {
         if(v>.55)return mix(r,d,clamp(.5/v,.0,1.));
         r=d;
     }
-    return 23.;
+    return 184.;
+}
+// The camera may see the same object at a fixed screen location while
+// a distant layer moves dozens of pixels. Check several neighbours in
+// the two *real* images before accepting a ray that would punch through
+// the object. A single coincident colour is weak evidence on a fast pan.
+bool stablePatch(ivec2 p, float unit) {
+    const ivec2 offset[4]=ivec2[4](ivec2(-3,1),ivec2(2,4),ivec2(5,-2),ivec2(-2,-6));
+    float total=0.;
+    for(int i=0;i<4;i++){
+        ivec2 q=safe(p+offset[i]);
+        total+=min(.085*unit,diff(here(0,q),here(1,q)));
+    }
+    return total<.117*unit;
 }
 void main() {
     // Bridge and Settle share the long-pair path; at regular cadence
@@ -174,6 +187,26 @@ void main() {
     if(!bridge || phaseLevel==1){
         vec4 state=texelFetch(s_samplers[3],ivec2(0),0);
         if(state.x>.5 || state.w==0.){imageStore(dst,ip,vec4(b,1));return;}
+    }
+    // If both sides have distinct chroma, estimate a directed crossing
+    // of a moving silhouette even in a region with no valid flow.
+    float unit=(u_flags&KFG_FLAG_SCRGB)!=0?max(1.,kfg_luma(abs(b))):1.;
+    float crossing=-1.;
+    if(slow && bridge && colourDelta(anchor,b)>.24*unit && !centre(p)){
+        vec2 axis=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
+        if(dot(axis,axis)>16.){
+            axis=normalize(axis);
+            vec2 va=opponent(anchor), vb=opponent(b);
+            vec2 normal=(vb-va)/max(.001,dot(vb-va,vb-va));
+            float L=radiusTo(0,p,axis,va,normal);
+            float R=radiusTo(1,p,axis,vb,-normal);
+            if(min(L,R)<20.)crossing=L/(L+R);
+            // Require a crossing on both sides. A one-sided probe may
+            // simply have hit a detail in the sky or on the ground.
+            if(max(L,R)<145. && L+R>30.){
+                imageStore(dst,ip,vec4(u_t>L/(L+R)?b:anchor,1));return;
+            }
+        }
     }
     vec4 v=field(p);
     v=selectSurface(p,v);
@@ -210,6 +243,9 @@ void main() {
         vec4 c=field(p+(u_t-1.)*d);
         if(length(c.xy*u_scale-d)<max(2.,.25*length(d)) && c.z>.4 && !separated(c))d=c.xy*u_scale;
     }
+    // Warp never tests the scene cut threshold. The host reuses that
+    // scalar for one learned phase correction (zero for a visual frame).
+    float projectTime=u_t;
     vec2 shift=vec2(0);
     if(!bridge) {
         if(length(d)<12.){
@@ -225,6 +261,11 @@ void main() {
         if(length(d+motion*u_scale)<max(4.,length(d)*.35))d*=1.-.6*slowdown;
         d*=smoothstep(0.12,0.76,v.z);
         vec4 opt=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0);
+        // The CPU has already verified the lens for the completed pair.
+        // Leave the ordinary projection free of additional texture reads.
+        bool brake=u_cutThreshold<0. && dot(d,d)>4.;
+        if(brake && length(d+motion*u_scale)<max(2.,length(d)*.16))
+            projectTime*=1.+u_cutThreshold;
         if(slow && dot(opt.xy,opt.xy)>1. && dot(d,d)>4.) {
             float ih=2./float(u_srcSize.x);
             vec2 at=((p+.5)/u_scale-.5*vec2(u_srcSize))*ih;
@@ -233,6 +274,7 @@ void main() {
             // linearly extending a chord on a rotating camera.
             if(length(cam-d)<max(2.5,.135*length(cam))) {
                 float horizon=u_lambda>0. && u_lambda<=.5 ? u_lambda:u_t;
+                if(brake)horizon*=1.+u_cutThreshold;
                 shift=ray(at,cf.zw,opt.xy,horizon,ih)*u_scale;
                 d=ray(at,cf.zw,opt.xy,1.+horizon,ih)*u_scale-shift;
             }
@@ -240,7 +282,7 @@ void main() {
     }
     // q1 is in the newest image. At a covered reticle sample reconstruct
     // the same world location from the other real image instead.
-    vec2 q1=p+((!bridge && dot(shift,shift)>0.)?shift:(bridge?u_t-1.:u_t)*d);
+    vec2 q1=p+((!bridge && dot(shift,shift)>0.)?shift:(bridge?u_t-1.:projectTime)*d);
     // For rotational camera motion the midpoint lies outside its chord.
     // Approximate the arc only for motion supported by the camera fit.
     if(bridge){
@@ -254,6 +296,9 @@ void main() {
             float bend=phaseLevel==1?lens.z:clamp(1.-1./gain,-.65,.65);
             if(phaseLevel==0 && abs(gain-u_lambda)<.06)bend=0.;
             float time=u_t-.5*u_t*(1.-u_t)*bend;
+            // A learned integral already includes acceleration. Do not
+            // apply the visual acceleration estimate a second time.
+            if(u_cutThreshold!=0.)time=u_t+u_cutThreshold;
             vec2 before=ray(at,c*gain,lens.xy*gain,time,ih)*u_scale;
             vec2 after=ray(at,c*gain,lens.xy*gain,time-1.,ih)*u_scale;
             vec2 span=before-after;
@@ -340,11 +385,34 @@ void main() {
             rgb=mix(rgb,other,w*min(u_t,1.-u_t));
         }
     }
-    if(!slow){imageStore(dst,ip,vec4(rgb,1));return;}
     vec3 a=bridge?anchor:here(0,ip);
+    // Reject both incoming background on a stationary foreground and
+    // outgoing copies of a foreground carried away by the same camera.
+    // Run after the ray correction so evidence uses the final addresses.
+    if(dot(d,d)>16. && diff(rgb,b)>.09*unit) {
+        float still=diff(a,b);
+        if(still<.064*unit && diff(rgb,a)>.09*unit && stablePatch(ip,unit)){
+            vec3 locked=bridge?(u_t<=.5?a:b):b;
+            imageStore(dst,ip,vec4(locked,1));return;
+        }
+        if(!outside && all(greaterThanEqual(q0,vec2(0))) && all(lessThanEqual(q0,hi))){
+            vec2 first=preferPast?q0:q1;
+            ivec2 at=safe(ivec2(round(first)));
+            vec3 real0=here(0,at),real1=here(1,at);
+            if(diff(real0,real1)<.056*unit && diff(rgb,real1)<.10*unit &&
+               diff(a,rgb)>.09*unit && stablePatch(at,unit)){
+                vec2 second=preferPast?q1:q0;
+                ivec2 alt=safe(ivec2(round(second)));
+                bool blocked=diff(here(0,alt),here(1,alt))<.056*unit && stablePatch(alt,unit);
+                if(blocked || covered(second))rgb=preferPast?a:b;
+                else rgb=preferPast?kfg_tap(1,second,u_fullSize).rgb:kfg_tap(0,second,u_fullSize).rgb;
+            }
+        }
+    }
+    if(!slow){imageStore(dst,ip,vec4(rgb,1));return;}
     float base=colourDelta(a,b);
     float mismatch=min(colourDelta(rgb,a),colourDelta(rgb,b));
-    float exposure=(u_flags&KFG_FLAG_SCRGB)!=0?max(1.,kfg_luma(abs(b))):1.;
+    float exposure=unit;
     if(mismatch>max(.16*exposure,base*1.6+.03*exposure)){
         // A ray borrowed from the other side of a moving edge can cut
         // right through a silhouette. Check what both endpoints actually
@@ -383,20 +451,9 @@ void main() {
         float old=colourDelta(a,rgb), now=colourDelta(b,rgb);
         if(!bridge){
             if(old<.35*base && now>.7*base)rgb=b;
-        }else{
-            vec2 axis=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
-            if(dot(axis,axis)>16.){
-                axis=normalize(axis);
-                vec2 va=opponent(a), vb=opponent(b);
-                vec2 unit=(vb-va)/max(.001,dot(vb-va,vb-va));
-                float L=radiusTo(0,p,axis,va,unit);
-                float R=radiusTo(1,p,axis,vb,-unit);
-                if(min(L,R)<20.){
-                    float t=L/(L+R);
-                    if(u_t>t && now>.5*base)rgb=b;
-                    if(u_t<=t && old>.5*base)rgb=a;
-                }
-            }
+        }else if(crossing>=0.){
+            if(u_t>crossing && now>.5*base)rgb=b;
+            if(u_t<=crossing && old>.5*base)rgb=a;
         }
     }
     imageStore(dst,ip,vec4(rgb,1));

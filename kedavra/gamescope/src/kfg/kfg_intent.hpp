@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+// All times are CLOCK_MONOTONIC nanoseconds. No controller coordinates
+// leave this process. A learned association can retime an observed camera
+// trajectory. It cannot start a turn, move a native image or issue input.
+struct KfgIntent {
+    using Ns = uint64_t;
+    static constexpr Ns ms = 1000000, lagStep = 11111111;
+    struct Pad {
+        std::array<float,4> axis{}; // RX, RY, X, Y
+        float lt=0, rt=0;
+    };
+    struct Sample { Ns stamp; Pad pad; };
+    static constexpr int history=48, delays=9;
+    std::array<Sample,history> samples{};
+    unsigned head=0, count=0;
+    Ns lastPair=0, blockedUntil=0;
+    bool aiming=false, firing=false;
+
+    // Exponentially weighted regression through zero. A second, centred
+    // correlation prevents an unmoving stick and constant pan from training.
+    struct Fit {
+        float n=0,x=0,y=0,xx=0,xy=0,yy=0,changes=0,prev=0;
+        void add(float u,float v) {
+            constexpr float a=.966f;
+            changes=a*changes+float(n>0 && std::abs(u-prev)>.075f);
+            prev=u;
+            n=a*n+1; x=a*x+u; y=a*y+v;
+            xx=a*xx+u*u; xy=a*xy+u*v; yy=a*yy+v*v;
+        }
+        float score() const {
+            if(n<11 || changes<2.8f || xx<.5f || yy<n*4.f)return 0;
+            float a=xx-x*x/n,b=yy-y*y/n,c=xy-x*y/n;
+            if(a<n*.005f || b<n*.6f)return 0;
+            return std::clamp(std::min(c*c/(a*b),xy*xy/(xx*yy)),0.f,1.f);
+        }
+    };
+    Fit fits[4][2][delays]{};
+    struct Choice {
+        int axis=0, curve=0, lag=0;
+        float confidence=0, gain=0, mean=0;
+    } use;
+    unsigned trained=0;
+    uint64_t retimed=0, braked=0;
+
+    void clear() {
+        // Preserve only aggregate counters for this Gamescope process.
+        if(count || lastPair){
+            auto a=retimed,b=braked;
+            *this=KfgIntent{};
+            retimed=a; braked=b;
+        }
+    }
+    const Sample& back(unsigned i) const {
+        return samples[(head+history-i-1)%history];
+    }
+    static bool validFloat(float v) {
+        uint32_t bits;
+        std::memcpy(&bits,&v,sizeof(bits));
+        return (bits&0x7f800000u)!=0x7f800000u;
+    }
+    void sample(Ns now, Pad pad) {
+        if(count && (now<=back(0).stamp || now-back(0).stamp>65*ms))clear();
+        for(float &v:pad.axis){
+            if(!validFloat(v) || std::abs(v)>1.01f){clear();return;}
+            if(std::abs(v)<.075f)v=0;
+        }
+        if(!validFloat(pad.lt) || !validFloat(pad.rt)){clear();return;}
+        // Don't assume either trigger maps to a particular action. Zoom
+        // changes sensitivity and firing can produce uncommanded recoil.
+        bool a=pad.lt>(aiming?.10f:.20f), f=pad.rt>(firing?.10f:.20f);
+        if(count && (aiming!=a || firing!=f)){
+            use={};
+            blockedUntil=now+180*ms;
+        }
+        aiming=a; firing=f;
+        samples[head]={now,pad};
+        head=(head+1)%history;
+        count=std::min(count+1,unsigned(history));
+    }
+    // Integrate zero-order held *effective* axes, with uneven sample spacing.
+    // The pair is displaced by the candidate input-to-latch lag. Only
+    // intervals covered by past samples can be used, even on a missed flip.
+    bool average(Ns a,Ns b,int lag,Pad& linear,Pad& quad) const {
+        Ns offset=lag*lagStep;
+        if(!count || a<=offset || b<=a || b-offset>back(0).stamp ||
+           a-offset<back(count-1).stamp)return false;
+        Ns t=b-offset,from=a-offset;
+        float inv=1.f/float(b-a);
+        for(unsigned i=0;i<count && t>from;i++){
+            auto &s=back(i);
+            if(s.stamp>=t)continue;
+            Ns l=std::max(s.stamp,from);
+            float w=float(t-l)*inv;
+            for(int j=0;j<4;j++){
+                float v=s.pad.axis[j];
+                linear.axis[j]+=w*v;
+                quad.axis[j]+=w*v*std::abs(v);
+            }
+            t=l;
+        }
+        return t==from;
+    }
+    void observe(Ns a,Ns b,float x,float y,float lensX,float lensY,bool cut,bool quiet) {
+        if(!count || b<=lastPair || b>back(0).stamp)return;
+        if(cut){clear();return;}
+        lastPair=b; use={};
+        if(a>=b || b-a<10*ms || b-a>80*ms || a<blockedUntil ||
+           !validFloat(x) || !validFloat(y) ||
+           !validFloat(lensX) || !validFloat(lensY))return;
+        // The lens fit requires spatially distributed support (stats.comp).
+        // Account for ignored controls on a still camera as negative evidence.
+        bool still=quiet || std::max(std::abs(x),std::abs(y))<1.5f;
+        if(!still && (lensX*lensX+lensY*lensY<1 || x*x+y*y>220.f*220.f))return;
+        float unit=float(lagStep)/float(b-a);
+        float speed[2]={still?0:x*unit,still?0:y*unit};
+        int dominant=std::abs(y)>std::abs(x);
+        bool aligned=!still && std::abs(speed[dominant])>=2.f &&
+                      std::abs(speed[1-dominant])<.46f*std::abs(speed[dominant]);
+        Choice best[2]{};
+        float scores[2]{};
+        for(int lag=0;lag<delays;++lag){
+            Pad u[2]{};
+            if(!average(a,b,lag,u[0],u[1]))continue;
+            for(int j=0;j<4;j++)for(int k=0;k<2;k++){
+                Fit &fit=fits[j][k][lag];
+                const float v=u[k].axis[j];
+                fit.add(v,speed[j%2]);
+                if(!aligned || (j%2)!=dominant || std::abs(v)<.11f)continue;
+                float r=fit.score();
+                if(r<.86f || r<=scores[j/2])continue;
+                float slope=fit.xy/fit.xx;
+                float error=std::abs(slope*v-speed[dominant]);
+                if(error>std::max(.85f,.24f*std::abs(speed[dominant])))continue;
+                best[j/2]={j,k,lag,std::clamp((r-.86f)/.12f,0.f,1.f),slope,v};
+                scores[j/2]=r;
+            }
+        }
+        if(!still)++trained;
+        // A vehicle turn and camera stick can be correlated for a while.
+        // If both explain the observed displacement don't guess which steers.
+        if(std::abs(scores[0]-scores[1])>.045f)
+            use=best[scores[1]>scores[0]];
+    }
+    // Signed scalar sent through the warp's otherwise unused cut_threshold.
+    // Projection: negative fractional horizon change. Interpolation:
+    // correction to the linear phase. Zero leaves visual timing unchanged.
+    float correction(Ns a,Ns b,float phase,bool project) {
+        if(!count || use.confidence<.15f || !lastPair || a>=b ||
+           b-a>80*ms || a<blockedUntil || !(phase>0 && phase<1) ||
+           (project?lastPair!=b:(lastPair!=a && lastPair!=b)) ||
+           back(0).stamp-lastPair>85*ms)return 0;
+        auto mean=[&](Ns l,Ns r,float &v){
+            Pad u[2]{};
+            if(!average(l,r,use.lag,u[0],u[1]))return false;
+            v=u[use.curve].axis[use.axis];
+            return true;
+        };
+        // An excellent correlation can still hide enough inertia to
+        // invalidate a small timing correction. Measure unexplained camera
+        // speed in the same units as the proposed speed difference.
+        const Fit &fit=fits[use.axis][use.curve][use.lag];
+        float residual=std::sqrt(std::max(0.f,(fit.yy-use.gain*fit.xy)/fit.n));
+        float v=0;
+        if(project){
+            // A release/reversal brakes only supported camera pixels.
+            // Never project through a reversal or outrun the next bridge.
+            if(!mean(b,b+Ns(double(b-a)*phase),v))return 0;
+            float ratio=v/use.mean;
+            if(ratio>=.90f || std::abs((use.mean-v)*use.gain)<=residual)return 0;
+            ++braked;
+            return -.90f*use.confidence*std::clamp(1.f-ratio,0.f,1.f);
+        }
+        float first=0,second=0;
+        Ns t=a+Ns(double(b-a)*phase);
+        if(!mean(a,t,first) || !mean(t,b,second) || first*second<0)return 0;
+        // A two-sided correction must clear both endpoints' noise budget.
+        if(std::abs((first-second)*use.gain)<=2*residual)return 0;
+        float avg=first*phase+second*(1-phase);
+        if(std::abs(avg)<.11f || avg*use.mean<=0 ||
+           std::abs(avg/use.mean-1.f)>.58f)return 0;
+        // Fraction of the measured angular displacement reached at phase t.
+        float delta=phase*(first/avg-1.f);
+        if(std::abs(delta)<.018f)return 0;
+        float limit=std::min(.15f,.44f*std::min(phase,1-phase));
+        ++retimed;
+        return std::clamp(delta,-limit,limit)*use.confidence;
+    }
+};

@@ -115,6 +115,44 @@ int main(){
         } else assert(second.phase==P::Repeat);
         assert(x.held(3,2*span+4,45,90,pair).phase==P::Repeat);
     }
+    // A real 45 cap with *measured* native rates around 20-30.
+    // Once primed, use the completed pair one more time. One isolated
+    // miss or an alternating 2/3 cadence must not increase delay.
+    for(unsigned span: {3u,4u,5u}){
+        F x;
+        x.arrive(1,0,45,90,false,{});
+        for(unsigned id=2;id<=7;++id){
+            unsigned t=(id-1)*span;
+            auto b=x.arrive(id,t,45,90,true,good);
+            if(id<4)assert(x.delay==1);
+            else assert(b.phase==P::Bridge && x.delay==2 && b.num==span-2);
+            for(unsigned k=1;k<span;++k){
+                auto step=x.held(id,t+k,45,90,good);
+                if(id<4)continue;
+                if(k==1)assert(step.phase==P::Settle && step.num==span-1);
+                if(k==2)assert(step.phase==P::Native);
+                if(k>2)assert(step.phase==P::Project && step.num==k-2);
+            }
+        }
+        auto t=6*span+2;
+        assert(x.arrive(8,t,45,90,true,good).phase==P::Bridge && x.delay==1);
+        assert(x.held(8,t+1,45,90,good).phase==P::Native);
+        assert(!x.expired);
+        x.reset();
+        assert(!x.sustained);
+    }
+    {
+        F x;
+        x.arrive(1,0,45,90,false,{});
+        for(unsigned i=1;i<=3;i++){
+            x.arrive(i+1,i*4,45,90,true,good);
+            x.held(i+1,i*4+1,45,90,good);
+        }
+        assert(x.due && x.delay==2);
+        assert(x.arrive(5,14,45,90,true,good).phase==P::Carry);
+        assert(x.delay==1 && x.held(5,15,45,90,good).phase==P::Native);
+        assert(!x.expired);
+    }
     f.reset();
     assert(f.held(18,53,30,90,good).phase==P::Repeat);
     for(int i=0;i<3;i++)f.sample(9000.,11111111);

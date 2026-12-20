@@ -26,7 +26,7 @@ struct KfgForecast {
     };
     uint64_t id=0;
     int64_t anchor=0, last=-1;
-    unsigned span=0,delay=0,misses=0,slow=0,slowWarp=0,cooldown=0;
+    unsigned sustained=0,span=0,delay=0,misses=0,slow=0,slowWarp=0,cooldown=0;
     bool due=false,lateSeen=false,primed=false;
     uint64_t late=0,skipped=0,quiet=0,refused=0,throttles=0;
     uint64_t bridges=0,settles=0,projects=0,duplicates=0,expired=0,queued=0;
@@ -38,7 +38,7 @@ struct KfgForecast {
                last>=anchor && 30*(last-anchor+1)>hz));
     }
     void reset() {
-        id=0; span=delay=misses=slow=slowWarp=cooldown=0;
+        id=0; sustained=span=delay=misses=slow=slowWarp=cooldown=0;
         anchor=0;last=-1;due=lateSeen=primed=false;
     }
     void pressure(unsigned &streak) {
@@ -77,6 +77,12 @@ struct KfgForecast {
         // just before a timely stop. A short interval can retire the old
         // native on arrival and continue inside the new pair next tick.
         delay=cap && hz>=85 ? std::clamp((hz+cap-1)/cap,2u,4u)-1u : 1u;
+        // A 45 Hz ceiling does not imply 45 distinct sources per second.
+        // On three consecutive slow intervals, spend one display slot on
+        // a second in-pair sample rather than a second blind prediction.
+        // Return to one slot as soon as the game delivers a two-slot pair.
+        sustained=(hz>=85 && cap*2>=hz && span>=3)?std::min(sustained+1,3u):0u;
+        if(sustained==3)delay=2;
         if(span>0)delay=span==1?0u:std::min(delay,span);
         else primed=false;
         bool paired=span!=0;
@@ -84,8 +90,9 @@ struct KfgForecast {
         Step s{Phase::Native,0,1,1.f,paired};
         // An early source may arrive on the exact tick owed to the pending
         // real image. Retire that image now and keep just the latest one.
-        if(pending && paired && (span==1 || span<=delay)){
-            delay=span;
+        if(pending && paired && (span<=2 || span<=delay)){
+            delay=std::min(delay,span);
+            if(!delay)delay=1;
             due=true;
             lateSeen=false;
             return {Phase::Carry,0,1,1.f,true};

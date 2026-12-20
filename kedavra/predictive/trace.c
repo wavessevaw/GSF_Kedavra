@@ -4,10 +4,14 @@
 #define KFG_TRACE
 #include "replay.c"
 extern int step_at(int,unsigned,unsigned,int,int,int,int,int,float *,float *,int *,int *,int *);
+extern float intent_at(int,int,int,char,float,int,const float *,const float *);
 int main(int argc, char **argv){
     if(argc<7)return 2;
     kfg_vk v; engine e;
     if(kfg_vk_init(&v,argv[1],0)||!v.timestamps||engine_init(&e,&v,WIDTH,HEIGHT,VK_FORMAT_R8G8B8A8_UNORM))return 3;
+    const char *path=getenv("KFG_REPLAY_PAD");
+    FILE *axes=path?fopen(path,"r"):NULL;
+    if(path&&!axes)return 8;
     unsigned cap=atoi(argv[2]), count=0;
     int end=atoi(argv[argc-1]);
     float st[KFG_STATS_WIDTH*4]={0};
@@ -22,6 +26,13 @@ int main(int argc, char **argv){
         int turn=isfinite(st[20])&&isfinite(st[21])&&fmaxf(fabsf(st[20]),fabsf(st[21]))>=2.f;
         int mode=step_at(tick,cap,count,arrival,valid,st[0]==1,st[3]==0,turn,&ph,&ratio,&analyze,&delay,&slow);
         if(arrival && (fread(pixels,1,BYTES,stdin)!=BYTES||kfg_vk_upload_rgba8(&v,&e.color[b],pixels)))return 5;
+        float adjustment=0;
+        if(axes){
+            float pad[6];
+            for(int i=0;i<6;i++)if(fscanf(axes,"%f",&pad[i])!=1)return 9;
+            adjustment=intent_at(tick,last,prev,mode,ph,valid,st,pad);
+            fprintf(stderr,"ADJUST %d %c %.6f\n",tick,mode,adjustment);
+        }
         kfg_plan p;
         double warp=0,an=0;
         if(mode=='B'||mode=='S'||mode=='P'){
@@ -32,6 +43,7 @@ int main(int argc, char **argv){
                 p.pass[0].params.lambda=ratio;
             }
             if(slow)p.pass[p.n-1].params.flags|=KFG_FLAG_LONG_PAIR;
+            p.pass[p.n-1].params.cut_threshold=adjustment;
             warp=ms(&e,&p);
             if(kfg_vk_download_rgba8(&v,&e.output,pixels))return 6;
             emit();
@@ -48,5 +60,6 @@ int main(int argc, char **argv){
         }
         fprintf(stderr,"T %d %u %c %d %.5f %.3f %.3f %.2f %.2f %.2f %.2f %.3f %.3f\n",tick,count-1,mode,delay,ph,an,warp,st[6],st[7],st[20],st[21],st[2],st[3]);
     }
+    if(axes)fclose(axes);
     engine_destroy(&e);kfg_vk_destroy(&v);return 0;
 }

@@ -18,7 +18,7 @@ inputs=root/'low'
 inputs.mkdir(exist_ok=True)
 cases=['orbit','strafe','track','accelerate','slow','whip','reverse','brake','shake','grain']
 def clip(scene):
-    if scene.startswith('freedoom'):return inputs/(scene+'.raw')
+    if scene.startswith(('freedoom','cloak','cross')):return inputs/(scene+'.raw')
     if scene.startswith('late'):
         return root/'recordings'/(scene+'.raw')
     p=inputs/(scene+'.raw')
@@ -75,7 +75,7 @@ def test(scene,rate):
             k=int(k);j=int(j)
             im=data[ticks[j]] if mode=='N' else data[ticks[j-1]] if mode=='C' else prev if mode=='R' else next(frames)
             # Fixed reference delay across variants; includes native/held slots.
-            ref=data[max(0,k-target_delay)]
+            ref=data[max(0,k-(int(delay) if "--clock" in sys.argv else target_delay))]
             if k>=ticks[2]:
                 out.writerow([scene,rate/2,k,mode,delay,ph,*score(im,ref,prev,pr,not scene.startswith(('late','freedoom')))])
             prev=im;pr=ref

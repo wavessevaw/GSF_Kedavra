@@ -20,7 +20,7 @@ with (dest/'frames.csv').open('w') as f:
         raw=np.memmap(path,dtype='uint8',mode='r').reshape((-1,*shape))
         for m in (2,3):
             keys=raw[::m]
-            bridge=model.startswith(('p2','p3','p4','p5'))
+            bridge=model.startswith(('p2','p3','p4','p5','p6','eclipse'))
             stable=model=='stable'
             if model!='hold':
                 data=keys if stable or bridge else keys[:-1]

@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 shape=(800,1280,4)
-def make(case, count=13, rate=1.):
+def make(case, count=13, rate=1., positions=None):
     y,x=np.ogrid[-400:400,-640:640]
     x=x.astype(np.float32);y=y.astype(np.float32)
     # Pinhole pan over textured terrain, slatted fence and distant detail.
     for j in range(count):
         f=776.
-        u=(j-count//2)*rate
+        u=(j-count//2)*rate if positions is None else positions[j]
         angle={'slow':2.65,'whip':32.6,'orbit':13.5,'strafe':12,'track':-18,'accelerate':10,'reverse':8}[case]*u/f
         if case=='accelerate':angle+=.66*u*u/f
         if case=='reverse':angle=16*abs(u)/f
