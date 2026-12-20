@@ -1,6 +1,6 @@
 {
   "name": "GSF Test",
-  "author": "Nikita Goev / GSF contributors",
+  "author": "wavessevaw / GSF contributors",
   "flags": [],
   "api_version": 1,
   "publish": {"tags": ["vulkan", "framegen", "testing"], "description": "Experimental GPU LMC 2x in-game test with per-game launch options and local diagnostics."}
