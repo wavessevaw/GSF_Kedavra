@@ -96,6 +96,15 @@ jobs:
       - name: Build
         run: |
           cd /tmp/gamescope
+          # Current libinput reports a lens-cover switch. Pinned wlroots
+          # knows lid/tablet switches only. Ignore this one event in the
+          # disposable build tree, preserving -Werror for future additions.
+          switch=subprojects/wlroots/backend/libinput/switch.c
+          if grep -q LIBINPUT_SWITCH_CAMERA_LENS_COVER /usr/include/libinput.h &&
+             ! grep -q LIBINPUT_SWITCH_CAMERA_LENS_COVER "$switch"; then
+            grep -q 'case LIBINPUT_SWITCH_LID:' "$switch"
+            sed -i '/case LIBINPUT_SWITCH_LID:/i\    case LIBINPUT_SWITCH_CAMERA_LENS_COVER: return false;' "$switch"
+          fi
           # --prefix=/usr: display scripts from /usr/share/gamescope/scripts (Deck OLED HDR).
           meson setup build --prefix=/usr --buildtype=release -Dpipewire=enabled -Denable_openvr_support=false -Denable_tests=false
           ninja -C build
