@@ -95,7 +95,7 @@ shared uint unexplained[64];
 // A pan can speed up between real frames. Estimate a SINGLE change
 // from 64 distributed endpoint pairs, with no CPU readback or added pass.
 // A trimmed error and an absolute bound reject scene changes and flashes.
-shared uint errors[19];
+shared uint errors[35];
 shared float winner;
 float turnGain(uint lid, out bool supported) {
     supported=false;
@@ -114,18 +114,19 @@ float turnGain(uint lid, out bool supported) {
     float start=1.;
     float base=1., stationary=1.;
     for(int stage=0;stage<2;stage++){
-        if(lid<19u)errors[lid]=0u;
+        if(lid<35u)errors[lid]=0u;
         barrier();
         if(stage==0){
             float still=kfg_luma(abs(now-textureLod(s_samplers[0],p,0).rgb));
-            atomicAdd(errors[18],uint(min(.075,still)*8192.));
+            atomicAdd(errors[34],uint(min(.075,still)*8192.));
         }
         float stepSize=(stage==0?2.:.25)/speed;
-        for(int k=0;k<18;k++){
+        for(int k=0;k<34;k++){
+            if(stage==1 && (k<8 || k>24))continue;
             // A change in the real frame interval can exceed the local
             // search radius. Verify that ratio against the same samples.
-            if(k==17 && (stage!=0 || u_lambda==1.))break;
-            float r=k==17 ? u_lambda:start+float(k-8)*stepSize;
+            if(k==33 && (stage!=0 || u_lambda==1.))break;
+            float r=k==33 ? u_lambda:start+float(k-16)*stepSize;
             vec2 q=p+r*(d+r*side)/max(.6,1.-proj*r);
             float e=kfg_luma(abs(now-textureLod(s_samplers[0],q,0).rgb));
             bool valid=all(lessThan(abs(q-.5),vec2(.5))) && r>.38 && r<2.8;
@@ -133,11 +134,11 @@ float turnGain(uint lid, out bool supported) {
         }
         barrier();
         if(lid==0u){
-            uint best=8u;
-            for(uint k=0u;k<17u;k++)if(errors[k]<errors[best])best=k;
-            if(stage==0){base=float(min(errors[8],errors[18])); stationary=float(errors[18]);}
-            float r=start+(float(best)-8.)*stepSize;
-            if(stage==0 && u_lambda!=1. && errors[17]<errors[best]) r=u_lambda;
+            uint best=16u;
+            for(uint k=stage==0?0u:8u;k<(stage==0?33u:25u);k++)if(errors[k]<errors[best])best=k;
+            if(stage==0){base=float(min(errors[16],errors[34])); stationary=float(errors[34]);}
+            float r=start+(float(best)-16.)*stepSize;
+            if(stage==0 && u_lambda!=1. && errors[33]<errors[best]) r=u_lambda;
             // Even a clear winner must explain the viewport in absolute
             // terms (clipped average residual below 0.0326).
             bool fits=float(errors[best])<min(.76*base,17100.);

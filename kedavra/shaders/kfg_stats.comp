@@ -254,6 +254,48 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
         b.xy-=gain*u.xy;
         c=b.xy/n-ab.x*centre-ab.y*perp(centre);
     }
+    // A pinhole with fixed FOV has lens = c * (halfWidth/focalLength)^2.
+    // Repeating detail on one side can trade curvature for a spurious
+    // zoom in the free fit. Test the previous *intrinsics*, never its
+    // velocity, against the new measurements before abandoning the pan.
+    if((u_flags&KFG_FLAG_TEMPORAL)!=0 && length(ab)>1. && length(ab)<7. &&
+       dot(lens,lens)>9. && dot(c,c)>25.){
+        vec2 prev=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
+        vec2 prior=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).xy;
+        float r=dot(prior,prev)/max(1.,dot(prev,prev));
+        bool valid=texelFetch(s_samplers[3],ivec2(0),0).x<.5 &&
+            r>.07 && r<1.9 && length(prior)>2. && dot(c,prev)>.94*length(c)*length(prev);
+        if(valid){
+            vec2 side=perp(normalize(c));
+            vec2 x=d+ih*v;
+            vec2 z=v-side*dot(side,d)*(.5*ih*dot(c,c)*r);
+            // Invert I + r x d^T at each observation. The candidate
+            // translation is solved anew, including during acceleration.
+            vec2 obs=z-x*(r*dot(d,z)/(1.+r*dot(d,x)));
+            float e=length(obs-c);
+            float w=1.-smoothstep(.75,3.8,e);
+            float residual=length(z-c-x*dot(d,c*r));
+            float full=length(v-c-ab.x*d-ab.y*perp(d)-x*dot(d,lens)
+                              -side*dot(side,d)*(.5*ih*dot(c,lens)));
+            if(lid<4u)s_supported[lid]=0u;
+            s_acc[lid]=vec3(w*obs,w);
+            s_bad[lid]=min(full,4.)-min(residual,4.);
+            barrier();
+            if(residual<3.)atomicAdd(s_supported[(cell.x>>3)+2*(cell.y>>3)],1u);
+            barrier();
+            for(uint s=128u;s>0u;s>>=1){
+                if(lid<s){s_acc[lid]+=s_acc[lid+s];s_bad[lid]+=s_bad[lid+s];}
+                barrier();
+            }
+            uvec4 votes=uvec4(s_supported[0],s_supported[1],s_supported[2],s_supported[3]);
+            if(all(greaterThanEqual(votes,uvec4(8))) && s_acc[0].z>=74. && s_bad[0]>-14.){
+                c=s_acc[0].xy/s_acc[0].z;
+                lens=c*r;
+                ab=vec2(0);
+            }
+            barrier();
+        }
+    }
     if(lid==0u){
         // Attenuate sub-pixel fit noise only. Large innovations and new
         // pan directions cannot inherit the last velocity.
