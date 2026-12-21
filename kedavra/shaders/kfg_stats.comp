@@ -163,9 +163,18 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
         vec2 normal=perp(heading);
         vec2 residual=v-prev-(d+ih*v)*dot(d,coeff)-
             normal*dot(normal,d)*(.5*ih*dot(prev,coeff));
+        // A regular grid can land on repeated motifs in an awning
+        // or a fence. Allow one independent witness within each cell
+        // before discarding an established fit. Never double-count cells.
+        ivec2 alt=min(((cell*4+ivec2(1,3))*size)/64,size-1);
+        vec2 ad=(vec2(alt)+.5-.5*vec2(size))*(2./float(size.x));
+        vec2 av=texelFetch(s_samplers[2],alt,0).zw;
+        vec2 ar=av-prev-(ad+ih*av)*dot(ad,coeff)-
+            normal*dot(normal,ad)*(.5*ih*dot(prev,coeff));
+        bool replace=length(ar)<length(residual) && length(residual)>2.;
         if(lid<4u)s_supported[lid]=0u;
         barrier();
-        if(length(residual)<max(2.5,.075*length(prev)))
+        if(min(length(ar),length(residual))<max(2.5,.075*length(prev)))
             atomicAdd(s_supported[(cell.x>>3)+2*(cell.y>>3)],1u);
         barrier();
         uvec4 votes=uvec4(s_supported[0],s_supported[1],s_supported[2],s_supported[3]);
@@ -173,13 +182,30 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
         seed=texelFetch(s_samplers[3],ivec2(0),0).x<.5 &&
              dot(coeff,coeff)>4. && all(greaterThanEqual(votes,uvec4(10))) &&
              votes.x+votes.y+votes.z+votes.w>=96u;
-        if(seed){c=prev;axis=heading;lens=coeff;}
+        if(seed){
+            c=prev;axis=heading;lens=coeff;
+            if(replace){d=ad;v=av;}
+        }
     }
     for(int it=0;it<6;++it){
         vec2 end=d+ih*v;
         vec2 side=perp(axis);
         vec2 extra=side*dot(side,d)*(.5*ih*dot(c,axis));
         float err=length(v-c-ab.x*d-ab.y*perp(d)-end*dot(d,lens)-extra*length(lens));
+        // A cold fit has no temporal witnesses. Once the global
+        // direction is established, recheck poorly explained cells
+        // at two more locations with the same inlier radius and quorum.
+        if(it==4 && !seed && length(lens)>6. && err>2.){
+            for(int i=0;i<2;++i){
+                ivec2 alt=min(((cell*4+(i==0?ivec2(1,3):ivec2(3,1)))*size)/64,size-1);
+                vec2 ad=(vec2(alt)+.5-.5*vec2(size))*(2./float(size.x));
+                vec2 av=texelFetch(s_samplers[2],alt,0).zw;
+                vec2 ae=ad+ih*av;
+                vec2 ax=side*dot(side,ad)*(.5*ih*dot(c,axis));
+                float altError=length(av-c-ab.x*ad-ab.y*perp(ad)-ae*dot(ad,lens)-ax*length(lens));
+                if(altError<err){d=ad;v=av;end=ae;err=altError;}
+            }
+        }
         axis=c/max(length(c),2.);
         side=perp(axis);
         vec2 h=end*dot(d,axis)+side*dot(side,d)*(.5*ih*dot(c,axis));

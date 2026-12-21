@@ -181,6 +181,163 @@ bool stablePatch(ivec2 p, float unit) {
     }
     return total<.117*unit;
 }
+// Confirm a stationary contour by a second pixel along its stroke.
+// Do not freeze isolated colour coincidences on a moving pattern.
+bool strokeAt(ivec2 p, float unit){
+    vec3 a=here(0,p);
+    for(int i=0;i<4;i++){
+        ivec2 q=safe(p+ivec2(i==0?1:i==1?-1:0,i==2?1:i==3?-1:0));
+        vec3 n=here(0,q);
+        if(diff(a,n)<.025*unit && diff(n,here(1,q))<.003*unit)return true;
+    }
+    return false;
+}
+bool inside(vec2 q){
+    return all(greaterThanEqual(q,vec2(0))) && all(lessThanEqual(q,vec2(u_fullSize-1)));
+}
+// Estimate spatial support for a separate, screen-relative layer.
+// A single accidental match isn't enough on a repeating texture.
+float foreground(vec2 pos,float unit){
+    const vec2 off[5]=vec2[5](vec2(-6,2),vec2(3,6),vec2(6,-3),vec2(-2,-7),vec2(.5));
+    float total=0.;
+    for(int i=0;i<5;i++){
+        vec2 uv=(pos+.5+off[i])/vec2(u_fullSize);
+        total+=min(.085*unit,diff(textureLod(s_samplers[0],uv,0).rgb,textureLod(s_samplers[1],uv,0).rgb));
+    }
+    return 1.-smoothstep(.085*unit,.265*unit,total);
+}
+bool pinned(vec2 p,float unit) {
+    ivec2 at=safe(ivec2(round(p)));
+    if(diff(here(0,at),here(1,at))>=.003*unit)return false;
+    return strokeAt(at,unit) && ink(at);
+}
+// Require an independently moving layer to explain a neighbourhood, not
+// one coincident pair of texels. The camera remains the default on detail.
+float patchError(vec2 q0,vec2 q1,float unit) {
+    vec2 inv=1./vec2(u_fullSize);
+    float e=0.;
+    for(int i=0;i<4;i++){
+        vec2 shift=vec2((i&1)==0?-2.:2.,i<2?-2.:2.)+.5;
+        e+=min(.14*unit,kfg_luma(abs(textureLod(s_samplers[0],(q0+shift)*inv,0).rgb-
+                                    textureLod(s_samplers[1],(q1+shift)*inv,0).rgb)));
+    }
+    return e;
+}
+// Verify angular support on both sides of the target. Neighbouring
+// blocks may disagree on speed while they still follow the same pan.
+float follows(vec2 p,vec2 span){
+    vec2 v=field(p).xy*u_scale;
+    float speed2=max(dot(span,span),1.);
+    float f=dot(v,span)/speed2;
+    return smoothstep(.18,.62,f)*(1.-smoothstep(.07,.33,dot(v-f*span,v-f*span)/speed2));
+}
+// Reconstruct from the actual source coordinates. Geometric support,
+// sight coverage and foreground ownership take precedence over phase.
+vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
+    ivec2 ip=ivec2(p);
+    vec3 hold=bridge && u_t<=.5?a:b;
+    float change=diff(a,b);
+    if(centre(p) && ink(ip))return hold;
+    bool ok0=inside(q0) && !covered(q0);
+    bool ok1=inside(q1) && !covered(q1);
+    if(!ok0 && !ok1)return hold;
+    vec2 span=q0-q1;
+    float speed=length(span);
+    vec2 d=field(p).xy*u_scale;
+    bool slowLayer=length(d)<max(2.,.40*speed);
+    if(!ok0 || !ok1){
+        if(change<.01*unit && slowLayer && pinned(p,unit))return hold;
+        return ok1?tap_sharp(1,q1,u_fullSize).rgb:tap_sharp(0,q0,u_fullSize).rgb;
+    }
+    vec3 x=tap_sharp(0,q0,u_fullSize).rgb;
+    vec3 y=tap_sharp(1,q1,u_fullSize).rgb;
+    float err=diff(x,y);
+    float w0=1.,w1=1.;
+    bool sameTone=colourDelta(a,b)<.066*unit;
+    // A rotating view is a single continuous surface until a local
+    // alternative has support. Check a neighbourhood in ray space,
+    // even if the centre texel disagrees with its partner.
+    if(err>.07*unit || (sameTone && (slowLayer || diff(hold,y)>.055*unit))){
+        vec2 side=vec2(-span.y,span.x)*(7./max(speed,1.));
+        float ends=follows(q0,span)+follows(q1,span);
+        float around=follows(p,span)+follows(p+side,span)+follows(p-side,span);
+        bool scenery=ends>1.3 && around>1.3;
+        bool stroke=change<.003*unit && pinned(p,unit);
+        if(!scenery || stroke){
+            float cost=patchError(q0,q1,unit);
+            float split=colourDelta(x,y);
+            if(cost>.137*unit || slowLayer || stroke || (sameTone && split>.25*unit && err>.26*unit)){
+                float stay=foreground(p,unit);
+                if(sameTone && slowLayer && stay>.48 && (change<.075*unit || err>.14*unit)){
+                    if(!bridge || change<.003*unit || change>.11*unit)return hold;
+                    return mix(a,b,u_t);
+                }
+                // Compare surface colours separately from changes in
+                // brightness. Check the real endpoints at the destination
+                // before pinning a patch. A wire passing over blank sky
+                // can be absent at this exact position in both real images.
+                bool chroma=sameTone && max(split,colourDelta(hold,y))>.105*unit;
+                bool fixedPatch=change<.065*unit && (stay>.45 || slowLayer || change<.003*unit);
+                if(chroma || fixedPatch){
+                    vec3 l=inside(p-span)?kfg_tap(1,p-span,u_fullSize).rgb:a;
+                    vec3 r=inside(p+span)?kfg_tap(0,p+span,u_fullSize).rgb:b;
+                    if(chroma){
+                        float left=colourDelta(a,l),right=colourDelta(b,r);
+                        float sx=colourDelta(hold,x),sy=colourDelta(hold,y);
+                        if(min(left,right)>.145*unit && min(sx,sy)>.125*unit)return hold;
+                        if(split>.14*unit && max(sx,sy)>.105*unit){
+                            if(min(sx,sy)<.065*unit){
+                                if(slowLayer && change<.065*unit)return hold;
+                                return sx<sy?x:y;
+                            }
+                            if(min(sx,sy)>.20*unit && max(left,right)>.20*unit)return hold;
+                        }
+                    }
+                    if(fixedPatch){
+                        float conflict=max(diff(a,l),diff(b,r));
+                        if(conflict>.085*unit && (stay>.68 || stroke))return hold;
+                        if(stay>.72 && (err>.15*unit || (slowLayer && diff(hold,y)>.055*unit)))return hold;
+                    }
+                }
+                if(sameTone && slowLayer && cost>.11*unit && stay>.24)return hold;
+                if(err>.075*unit && (cost>.20*unit || err>.26*unit)){
+                    float s0=foreground(q0,unit),s1=foreground(q1,unit);
+                    if(stay>.56 && (slowLayer || max(s0,s1)>.55))return hold;
+                    if(pinned(q0,unit))s0=1.;
+                    if(pinned(q1,unit))s1=1.;
+                    // Occluded samples lose their vote before temporal
+                    // or reconstruction weights are applied.
+                    if(max(s0,s1)>.34 || cost>.30*unit){
+                        w0=1.-smoothstep(.12,.48,s0);
+                        w1=1.-smoothstep(.12,.48,s1);
+                        if(w0+w1<.1)return hold;
+                    }
+                    if(w0*w1>.1 && length(d-span)>max(3.,.22*speed)){
+                        vec2 l1=p+(bridge?u_t-1.:u_t)*d,l0=l1+d;
+                        if(inside(l0) && inside(l1) && !covered(l0) && !covered(l1)){
+                            float alternative=patchError(l0,l1,unit);
+                            if(alternative<.085*unit && alternative*2.+.095*unit<cost){
+                                bool past=bridge && u_t<=.5;
+                                return tap_sharp(past?0:1,past?l0:l1,u_fullSize).rgb;
+                            }
+                        }
+                    }
+                    if(w0==w1 && cost>.34*unit && err>.27*unit)return bridge && u_t<=.5?x:y;
+                }
+            }
+        }
+    }
+    if(w0<=0.)return y;
+    if(w1<=0.)return x;
+    if(!bridge)return y;
+    // Both endpoints visible. Prefer the sample with the narrower
+    // sub-pixel footprint when the two disagree on high-frequency detail.
+    vec2 f0=fract(q0),f1=fract(q1);
+    float k0=dot(f0,1.-f0),k1=dot(f1,1.-f1);
+    w0*=(1.-u_t)*max(.15,1.-1.65*k0);
+    w1*=u_t*max(.15,1.-1.65*k1);
+    return mix(x,y,w1/(w0+w1));
+}
 void main() {
     // Bridge and Settle share the long-pair path; at regular cadence
     // specialize them separately to bound register pressure.
@@ -204,6 +361,28 @@ void main() {
     // If both sides have distinct chroma, estimate a directed crossing
     // of a moving silhouette even in a region with no valid flow.
     float unit=(u_flags&KFG_FLAG_SCRGB)!=0?max(1.,kfg_luma(abs(b))):1.;
+    vec4 lens=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0);
+    bool trackedTurn=(phaseLevel==1 || !bridge || meta.w<0.) && dot(lens.xy,lens.xy)>1.;
+    if(trackedTurn && length(texelFetch(s_samplers[3],ivec2(3,0),0).xz)<2.) {
+        vec2 c=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
+        float ih=2./float(u_srcSize.x);
+        vec2 at=((p+.5)/u_scale-.5*vec2(u_srcSize))*ih;
+        float time;
+        if(bridge){
+            float bend=phaseLevel==1?lens.z:clamp(1.-1./gain,-.65,.65);
+            if(phaseLevel==0 && abs(gain-u_lambda)<.06)bend=0.;
+            time=u_cutThreshold!=0.?u_t+u_cutThreshold:u_t-.5*u_t*(1.-u_t)*bend;
+        }else{
+            float horizon=u_lambda>0. && u_lambda<=.5?u_lambda:u_t;
+            if(u_cutThreshold<0.)horizon*=1.+u_cutThreshold;
+            time=1.+horizon;
+        }
+        vec2 q0=p+ray(at,c*gain,lens.xy*gain,time,ih)*u_scale;
+        vec2 q1=p+ray(at,c*gain,lens.xy*gain,time-1.,ih)*u_scale;
+        vec3 a=bridge?anchor:here(0,ip);
+        imageStore(dst,ip,vec4(turn(p,q0,q1,a,b,unit,bridge),1));
+        return;
+    }
     float crossing=-1.;
     if(slow && bridge && colourDelta(anchor,b)>.24*unit && !centre(p)){
         vec2 axis=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
@@ -225,12 +404,8 @@ void main() {
     v=selectSurface(p,v);
     if(bridge && diff(b,anchor)>.20)v=resolveEdge(p,v);
     vec2 d=v.xy*u_scale;
-    // Settle already has the new fit. Bridge must have verified the
-    // preceding fit against the arriving pair in the confirm pass.
-    vec4 lens=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0);
-    bool trackedTurn=bridge && (phaseLevel==1 || meta.w<0.) && dot(lens.xy,lens.xy)>1.;
     bool weak=v.z<.15 || dot(d,d)<.04;
-    if(!trackedTurn && gain==1. && weak){
+    if(weak){
         vec3 still=slow && bridge && u_t>.5?b:anchor;
         if(slow && bridge && !centre(p) && any(notEqual(b,anchor))){
             // Preserve identical FP16 values verbatim. Mixing equal
@@ -264,7 +439,6 @@ void main() {
     // Warp never tests the scene cut threshold. The host reuses that
     // scalar for one learned phase correction (zero for a visual frame).
     float projectTime=u_t;
-    vec2 shift=vec2(0);
     if(!bridge) {
         if(length(d)<12.){
             vec4 src=field(p+u_t*d);
@@ -284,71 +458,16 @@ void main() {
         bool brake=u_cutThreshold<0. && dot(d,d)>4.;
         if(brake && length(d+motion*u_scale)<max(2.,length(d)*.16))
             projectTime*=1.+u_cutThreshold;
-        if(dot(lens.xy,lens.xy)>1. && dot(d,d)>4.) {
-            float ih=2./float(u_srcSize.x);
-            vec2 at=((p+.5)/u_scale-.5*vec2(u_srcSize))*ih;
-            vec2 cam=ray(at,cf.zw,lens.xy,1.,ih)*u_scale;
-            // Sample the ray at the requested instant, rather than
-            // linearly extending a chord on a rotating camera.
-            if(length(cam-d)<max(2.5,.135*length(cam))) {
-                float horizon=u_lambda>0. && u_lambda<=.5 ? u_lambda:u_t;
-                if(brake)horizon*=1.+u_cutThreshold;
-                shift=ray(at,cf.zw,lens.xy,horizon,ih)*u_scale;
-                d=ray(at,cf.zw,lens.xy,1.+horizon,ih)*u_scale-shift;
-            }
-        }
     }
     // q1 is in the newest image. At a covered reticle sample reconstruct
     // the same world location from the other real image instead.
-    vec2 q1=p+((!bridge && dot(shift,shift)>0.)?shift:(bridge?u_t-1.:projectTime)*d);
+    vec2 q1=p+(bridge?u_t-1.:projectTime)*d;
     // For rotational camera motion the midpoint lies outside its chord.
-    // Approximate the arc only for motion supported by the camera fit.
+    // A roll without an accepted perspective fit can still bend the path.
     if(bridge){
         vec4 m=texelFetch(s_samplers[3],ivec2(3,0),0);
         float spin=2.*m.z/float(u_srcSize.x);
-        if(dot(lens.xy,lens.xy)>1.){
-            vec2 c=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
-            float ih=2./float(u_srcSize.x);
-            vec2 at=((p+.5)/u_scale-.5*vec2(u_srcSize))*ih;
-            float bend=phaseLevel==1?lens.z:clamp(1.-1./gain,-.65,.65);
-            if(phaseLevel==0 && abs(gain-u_lambda)<.06)bend=0.;
-            float time=u_t-.5*u_t*(1.-u_t)*bend;
-            // A learned integral already includes acceleration. Do not
-            // apply the visual acceleration estimate a second time.
-            if(u_cutThreshold!=0.)time=u_t+u_cutThreshold;
-            vec2 before=ray(at,c*gain,lens.xy*gain,time,ih)*u_scale;
-            vec2 after=ray(at,c*gain,lens.xy*gain,time-1.,ih)*u_scale;
-            vec2 span=before-after;
-            float offset=length(span-d);
-            bool match=offset<max(2.4,.11*length(d)) && length(m.xz)<2.;
-            // A border block can have exactly one visible endpoint.
-            // A clamped colour from the missing side is not evidence
-            // against the camera. Interior holes require both colours.
-            if(trackedTurn && !match && !centre(p) && length(m.xz)<2.) {
-                vec2 hi=vec2(u_fullSize-1);
-                vec2 qa=p+before,qb=p+after;
-                bool va=all(greaterThanEqual(qa,vec2(0))) && all(lessThanEqual(qa,hi));
-                bool vb=all(greaterThanEqual(qb,vec2(0))) && all(lessThanEqual(qb,hi));
-                bool notStill=diff(anchor,b)>.056*unit || !stablePatch(ip,unit);
-                if(va!=vb && notStill){q1=qb;d=span;weak=false;}
-                if(va && vb && notStill){
-                    float cost=diff(kfg_tap(0,qa,u_fullSize).rgb,kfg_tap(1,qb,u_fullSize).rgb);
-                    if((cost<.055*unit || (gain!=1. && cost<diff(anchor,b)))
-                       && (gain!=1. || v.z<.35 || length(d)<1. || offset<.3*length(span))){
-                        q1=qb;d=span;weak=false;
-                    }
-                }
-            }else if(gain!=1. || match){
-                bool ok=true;
-                if(gain!=1. || offset>1.75){
-                    vec3 r0=kfg_tap(0,p+before,u_fullSize).rgb;
-                    vec3 r1=kfg_tap(1,p+after,u_fullSize).rgb;
-                    ok=diff(r0,r1)<.09 || (gain!=1. && diff(r0,r1)<diff(anchor,b));
-                }
-                if(ok){q1=p+after;d=span;weak=false;}
-                else if(v.z<.15 || dot(d,d)<.04){imageStore(dst,ip,vec4(anchor,1));return;}
-            }
-        }else if(abs(spin)>.005){
+        if(abs(spin)>.005){
             vec2 uv=2.*((q1+.5)/u_scale)/vec2(u_srcSize)-1.;
             vec2 camera=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw
                         +vec2(dot(m.xy,uv),dot(m.zw,uv));
@@ -363,10 +482,9 @@ void main() {
                 q1+=u_cutThreshold*d;
         }
     }
-    if(trackedTurn && weak){imageStore(dst,ip,vec4(u_t>.5?b:anchor,1));return;}
     vec2 q0=q1+d;
     vec2 hi=vec2(u_fullSize-1);
-    bool outside=any(lessThan(q1,vec2(0)))||any(greaterThan(q1,hi));
+    bool outside=!inside(q1);
     if(slow && !bridge && dot(d,d)>4.) {
         if(outside){imageStore(dst,ip,vec4(b,1));return;}
         vec4 back=field(q1);
@@ -382,31 +500,20 @@ void main() {
             }
         }
     }
-    // Decide visibility once. A covered ray must not be reintroduced
-    // by the secondary filter. The two sides of a confirmed pan use
-    // the same reconstruction kernel to avoid pulsing sharp/soft detail.
-    bool insideA=all(greaterThanEqual(q0,vec2(0))) && all(lessThanEqual(q0,hi));
-    bool preferPast=bridge && u_t<=.5 && insideA;
-    bool usePast=preferPast && !covered(q0);
-    bool masked=preferPast && !usePast;
-    if(!usePast && ((bridge && outside) || covered(q1))){
-        if(covered(q0)){imageStore(dst,ip,vec4(anchor,1));return;}
-        usePast=true;
-        masked=true;
-    }
-    bool fuse=bridge && !masked && !outside && insideA;
-    vec3 past=vec3(0),recent=vec3(0);
-    if(usePast || (fuse && trackedTurn))past=tap_sharp(0,clamp(q0,vec2(0),hi),u_fullSize).rgb;
-    if(!usePast || (fuse && trackedTurn))recent=tap_sharp(1,clamp(q1,vec2(0),hi),u_fullSize).rgb;
-    vec3 rgb=usePast?past:recent;
-    preferPast=usePast;
-    if(fuse && !centre(q0) && !centre(q1)){
-        vec3 other=trackedTurn ? (preferPast?recent:past) :
-            (preferPast?kfg_tap(1,q1,u_fullSize).rgb:kfg_tap(0,q0,u_fullSize).rgb);
+    // A clamped sample cannot stand in for an unseen source. With
+    // neither source available keep the unwarped destination instead.
+    bool insideA=inside(q0);
+    bool validA=insideA && !covered(q0);
+    bool validB=!outside && !covered(q1);
+    if(!validA && !validB){imageStore(dst,ip,vec4(anchor,1));return;}
+    bool preferPast=validA && (!validB || (bridge && u_t<=.5));
+    vec3 rgb=preferPast?tap_sharp(0,q0,u_fullSize).rgb:tap_sharp(1,q1,u_fullSize).rgb;
+    if(bridge && validA && validB && !centre(q0) && !centre(q1)){
+        vec3 other=preferPast?kfg_tap(1,q1,u_fullSize).rgb:kfg_tap(0,q0,u_fullSize).rgb;
         float limit=(u_flags&KFG_FLAG_SCRGB)!=0?.12*max(1.,kfg_luma(abs(rgb))):.12;
         float mismatch=diff(other,rgb);
         float farColour=min(diff(anchor,rgb),diff(b,rgb));
-        if(mismatch>limit || (farColour>limit*1.35 && (!trackedTurn || mismatch>.045*unit))){
+        if(mismatch>limit || farColour>limit*1.35){
             // A thin gap between two screen-locked objects can have both
             // transported samples hidden. Do not copy either silhouette.
             vec2 qa=preferPast?q0:q1;
@@ -479,12 +586,10 @@ void main() {
             rgb=b;
         // A divergent warp with poor endpoint support cannot safely
         // carry the texture's high-frequency detail into the future.
-        if(shift==vec2(0)) {
-            float disagreement=diff(previous,rgb)/exposure;
-            float risk=smoothstep(.058,.24,disagreement);
-            float jump=diff(rgb,b)/exposure;
-            rgb=mix(rgb,b,risk*mix(.68,1.,smoothstep(.13,.25,jump)));
-        }
+        float disagreement=diff(previous,rgb)/exposure;
+        float risk=smoothstep(.058,.24,disagreement);
+        float jump=diff(rgb,b)/exposure;
+        rgb=mix(rgb,b,risk*mix(.68,1.,smoothstep(.13,.25,jump)));
     }
     // A warped outlier unrelated to two similar real colours can
     // flash for one slot. Only bound that residual if a camera fit
