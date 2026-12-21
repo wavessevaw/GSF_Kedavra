@@ -92,7 +92,7 @@ int main(){
     }
     // A missed 45 Hz deadline must not automatically open an extra
     // extrapolation slot. Require a completed, moving perspective fit.
-    for(unsigned span : {4u,5u})for(int kind=0;kind<8;++kind) {
+    for(unsigned span : {3u,4u,5u})for(int kind=0;kind<8;++kind) {
         F x;
         x.arrive(1,0,45,90,false,{});
         x.arrive(2,span,45,90,true,{});
@@ -111,7 +111,7 @@ int main(){
         auto second=x.held(3,2*span+3,45,90,pair);
         if(kind==0) {
             assert(first.phase==P::Project && first.num==1 && first.den==span);
-            assert(second.phase==P::Project && second.num==2 && second.den==span);
+            assert(second.phase==P::Project && second.num==2 && second.den==std::max(4u,span));
         } else assert(second.phase==P::Repeat);
         assert(x.held(3,2*span+4,45,90,pair).phase==P::Repeat);
     }
@@ -152,6 +152,45 @@ int main(){
         assert(x.arrive(5,14,45,90,true,good).phase==P::Carry);
         assert(x.delay==1 && x.held(5,15,45,90,good).phase==P::Native);
         assert(!x.expired);
+    }
+    // A rotating camera must keep advancing at the one-to-two slot
+    // delay change, with no change to the actual presentation deadlines.
+    for(unsigned span: {3u,4u,5u}){
+        F x;
+        auto fit=good;
+        fit.turn=true;
+        x.arrive(1,0,45,90,false,{});
+        for(unsigned id=2;id<=5;++id){
+            unsigned t=(id-1)*span;
+            auto b=x.arrive(id,t,45,90,true,id==2?F::Pair{}:fit);
+            for(unsigned k=1;k<span;++k){
+                auto step=x.held(id,t+k,45,90,fit);
+                if(id<4)continue;
+                assert(b.phase==P::Bridge && x.delay==2);
+                // A five-slot interval had a real hold, so the first
+                // interpolated position is already a fresh instant.
+                if(k==1){
+                    assert(step.phase==P::Settle);
+                    if(id==4 && span<5){
+                        assert(b.den==3*span && b.num==3*span-4);
+                        assert(step.den==3*span && step.num==3*span-2);
+                    }else assert(b.num==span-2 && b.den==span);
+                }
+                if(k==2)assert(step.phase==P::Native);
+            }
+        }
+        x.reset();
+        assert(!x.entering && x.projected<0);
+    }
+    {
+        F x;
+        x.arrive(1,0,45,90,false,{});
+        x.arrive(2,2,45,90,true,{});
+        x.arrive(3,4,45,90,true,good);
+        assert(x.held(3,5,45,90,good).phase==P::Native);
+        auto p=x.held(3,6,45,90,good);
+        assert(p.phase==P::Project && p.num==1 && p.den==3 && p.ratio==.5f);
+        assert(x.held(3,7,45,90,good).phase==P::Repeat);
     }
     f.reset();
     assert(f.held(18,53,30,90,good).phase==P::Repeat);

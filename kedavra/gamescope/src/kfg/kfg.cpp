@@ -1165,7 +1165,7 @@ namespace kfg
         const auto slot=s.nPendingVBlank;
         auto *end=FindFrame(s,fc.id);
         auto *start=end?FindFrame(s,end->ulPrevID):nullptr;
-        const bool needTurn=!s.bNewSource && !fc.due && fc.span>=4 && hz>=85 && cap*2>=hz;
+        const bool needTurn=!s.bNewSource && !fc.due && fc.span>=3 && hz>=85 && cap*2>=hz;
         const auto prior=start?Motion(end,needTurn):KfgForecast::Pair{};
         if(!fc.cooldown)ObserveCamera(s.intent,end,prior);
         else s.intent.clear();

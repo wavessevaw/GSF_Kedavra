@@ -28,6 +28,10 @@ struct KfgForecast {
     int64_t anchor=0, last=-1;
     unsigned sustained=0,span=0,delay=0,misses=0,slow=0,slowWarp=0,cooldown=0;
     bool due=false,lateSeen=false,primed=false;
+    // A one-slot increase in delay must not reconstruct the projection
+    // we just displayed. Spread it over Bridge, Settle and the real frame.
+    bool entering=false;
+    int64_t projected=-1;
     uint64_t late=0,skipped=0,quiet=0,refused=0,throttles=0;
     uint64_t bridges=0,settles=0,projects=0,duplicates=0,expired=0,queued=0;
     // A real pair longer than 1/30 s, or a held slot which proves
@@ -39,6 +43,7 @@ struct KfgForecast {
     }
     void reset() {
         id=0; sustained=span=delay=misses=slow=slowWarp=cooldown=0;
+        projected=-1;entering=false;
         anchor=0;last=-1;due=lateSeen=primed=false;
     }
     void pressure(unsigned &streak) {
@@ -67,7 +72,10 @@ struct KfgForecast {
     }
     Step arrive(uint64_t source,int64_t slot,unsigned cap,unsigned hz,bool adjacent,
                 const Pair &prior) {
-        unsigned before=span;
+        unsigned before=span,previousDelay=delay;
+        bool justProjected=slot>0 && projected==slot-1;
+        projected=-1;
+        entering=false;
         bool pending=due;
         span=(id && source>id && adjacent && slot>anchor && slot-anchor<=5)?
             unsigned(slot-anchor):0;
@@ -109,7 +117,14 @@ struct KfgForecast {
                 return {Phase::Repeat,0,1,1.f,true};
             }
             s.phase=Phase::Bridge;
+            // The previous forecast already reached slot-2. At the
+            // old phase the new pair would show that instant again.
+            // Advance 2/3, 2/3, 2/3 of a slot to reach the new real
+            // endpoint on its original deadline. No source is queued.
+            entering=hz>=85 && cap*2>=hz && previousDelay==1 && delay==2 &&
+                     justProjected && span>=3;
             s.num=span-delay;s.den=span;
+            if(entering){s.num=3*s.num+2;s.den*=3;}
             s.ratio=std::clamp(float(span)/float(before),.5f,2.f);
             ++bridges;
         }
@@ -131,7 +146,9 @@ struct KfgForecast {
             if(age<delay && (ordered || usable(pair))){
                 if(ordered)++queued;
                 ++settles;
-                return {Phase::Settle,unsigned(span-delay+age),span};
+                unsigned n=unsigned(span-delay+age);
+                if(entering)return {Phase::Settle,3*n+1,3*span};
+                return {Phase::Settle,n,span};
             }
             due=false;
             return {Phase::Native};
@@ -141,10 +158,10 @@ struct KfgForecast {
         if(!span || cooldown || age<=delay || age>5 || !cap || !hz)return repeat;
         unsigned elapsed=unsigned(age)-delay;
         const unsigned nominal=(hz+cap-1)/cap;
-        // With a 45 fps target and sustained 4/5-slot camera turns, a
+        // With a 45 fps target and confirmed 3–5 slot camera turns, a
         // second short projection replaces one freeze. Only use the
         // completed fit, never an unfinished pair or an overloaded GPU.
-        const bool slowSource=hz>=85 && nominal==2 && delay==1 && span>=4 &&
+        const bool slowSource=hz>=85 && nominal==2 && delay==1 && span>=3 &&
                               pair.turn && pair.ready() && !slow && !slowWarp && !misses;
         if((hz>=85 && unsigned(age)<nominal) || elapsed>2 || (unsigned(age)>nominal && delay<2 && !slowSource))return repeat;
         // An input arriving after the nominal interval must span at
@@ -155,9 +172,14 @@ struct KfgForecast {
         // the next possible arrival as its duration makes alternating
         // 4/5-slot pairs speed up and slow down. Limit a second step so
         // it cannot overtake the earliest possible incoming bridge.
-        const unsigned measured=(delay==2 && span>=3 && hz>=85)?
+        const unsigned measured=(hz>=85 && ((delay==2 && span>=3) ||
+            (nominal==2 && delay==1 && span>=2 && elapsed==1)))?
             std::max(span,unsigned(age)):ticks;
         if(3*elapsed>2*ticks || !usable(pair))return repeat;
+        // The extra half-pair on a 3→4 miss reaches 1.5 slots,
+        // not 2. Only a full step can coincide with the next bridge.
+        if(pair.turn && span>=3 && span>=unsigned(age+1) && !slow && !slowWarp)
+            projected=slot;
         ++projects;
         // Keep the conservative horizon for unmodelled motion. Only
         // a corroborated camera ray may use this measured horizon.
