@@ -358,8 +358,6 @@ void main() {
         vec4 state=texelFetch(s_samplers[3],ivec2(0),0);
         if(state.x>.5 || state.w==0.){imageStore(dst,ip,vec4(b,1));return;}
     }
-    // If both sides have distinct chroma, estimate a directed crossing
-    // of a moving silhouette even in a region with no valid flow.
     float unit=(u_flags&KFG_FLAG_SCRGB)!=0?max(1.,kfg_luma(abs(b))):1.;
     vec4 lens=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0);
     bool trackedTurn=(phaseLevel==1 || !bridge || meta.w<0.) && dot(lens.xy,lens.xy)>1.;
@@ -374,7 +372,15 @@ void main() {
             time=u_cutThreshold!=0.?u_t+u_cutThreshold:u_t-.5*u_t*(1.-u_t)*bend;
         }else{
             float horizon=u_lambda>0. && u_lambda<=.5?u_lambda:u_t;
-            if(u_cutThreshold<0.)horizon*=1.+u_cutThreshold;
+            // After a fast pan, extrapolating at the preceding average
+            // velocity can push the view past the stop and then snap back.
+            // Require deceleration both in the fitted displacement and
+            // after normalising for real frame duration. A longer frame
+            // alone must not brake a steady turn. Fuse with Pulse once.
+            vec2 delta=texelFetch(s_samplers[3],KFG_CURVE_TEXEL,0).xy;
+            float fall=dot(delta,c)/max(16.,dot(c,c));
+            float brake=.96*smoothstep(.08,.36,min(-lens.z,fall));
+            horizon*=1.-clamp(max(brake,-u_cutThreshold),0.,1.);
             time=1.+horizon;
         }
         vec2 q0=p+ray(at,c*gain,lens.xy*gain,time,ih)*u_scale;
@@ -383,6 +389,8 @@ void main() {
         imageStore(dst,ip,vec4(turn(p,q0,q1,a,b,unit,bridge),1));
         return;
     }
+    // Without a verified turn, distinct chroma can identify a crossing
+    // even when there is no reliable local flow.
     float crossing=-1.;
     if(slow && bridge && colourDelta(anchor,b)>.24*unit && !centre(p)){
         vec2 axis=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
