@@ -95,14 +95,15 @@ shared uint unexplained[64];
 // A pan can speed up between real frames. Estimate a SINGLE change
 // from 64 distributed endpoint pairs, with no CPU readback or added pass.
 // A trimmed error and an absolute bound reject scene changes and flashes.
-shared uint errors[18];
+shared uint errors[19];
 shared float winner;
-float turnGain(uint lid) {
+float turnGain(uint lid, out bool supported) {
+    supported=false;
     vec4 lens=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0);
     vec2 c=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
     float speed=length(c);
     // Keep every lane on exactly the same barrier sequence.
-    if(length(lens.xy)<1. || speed<4. || texelFetch(s_samplers[3],ivec2(0),0).x>.5)return 1.;
+    if(length(lens.xy)<1. || speed<2. || texelFetch(s_samplers[3],ivec2(0),0).x>.5)return 1.;
     vec2 p=(vec2(lid%8u,lid/8u)+.5)*.125;
     vec2 at=(p-.5)*vec2(u_srcSize)*(2./float(u_srcSize.x));
     float k=dot(at,lens.xy);
@@ -111,17 +112,20 @@ float turnGain(uint lid) {
     float proj=2.*k/float(u_srcSize.x);
     vec3 now=textureLod(s_samplers[1],p,0).rgb;
     float start=1.;
-    float base=1.;
+    float base=1., stationary=1.;
     for(int stage=0;stage<2;stage++){
-        if(lid<18u)errors[lid]=0u;
+        if(lid<19u)errors[lid]=0u;
         barrier();
         if(stage==0){
             float still=kfg_luma(abs(now-textureLod(s_samplers[0],p,0).rgb));
-            atomicAdd(errors[17],uint(min(.075,still)*8192.));
+            atomicAdd(errors[18],uint(min(.075,still)*8192.));
         }
         float stepSize=(stage==0?2.:.25)/speed;
-        for(int k=0;k<17;k++){
-            float r=start+float(k-8)*stepSize;
+        for(int k=0;k<18;k++){
+            // A change in the real frame interval can exceed the local
+            // search radius. Verify that ratio against the same samples.
+            if(k==17 && (stage!=0 || u_lambda==1.))break;
+            float r=k==17 ? u_lambda:start+float(k-8)*stepSize;
             vec2 q=p+r*(d+r*side)/max(.6,1.-proj*r);
             float e=kfg_luma(abs(now-textureLod(s_samplers[0],q,0).rgb));
             bool valid=all(lessThan(abs(q-.5),vec2(.5))) && r>.38 && r<2.8;
@@ -131,11 +135,15 @@ float turnGain(uint lid) {
         if(lid==0u){
             uint best=8u;
             for(uint k=0u;k<17u;k++)if(errors[k]<errors[best])best=k;
-            if(stage==0)base=float(min(errors[8],errors[17]));
+            if(stage==0){base=float(min(errors[8],errors[18])); stationary=float(errors[18]);}
             float r=start+(float(best)-8.)*stepSize;
+            if(stage==0 && u_lambda!=1. && errors[17]<errors[best]) r=u_lambda;
             // Even a clear winner must explain the viewport in absolute
             // terms (clipped average residual below 0.0326).
             bool fits=float(errors[best])<min(.76*base,17100.);
+            // The unscaled camera must beat stationary and satisfy an
+            // absolute bound. Only lane zero consumes this local result.
+            if(stage==1)supported=base<min(.78*stationary,16500.);
             winner=(stage==0 || (fits && abs(r-1.)*speed>1.25))?r:1.;
         }
         barrier();
@@ -161,12 +169,14 @@ void confirm(ivec2 block){
         }
     }
     if(probe){
-        float gain=turnGain(lid);
+        bool supported;
+        float gain=turnGain(lid,supported);
         if(lid==0u){
-            // A negative second moment is reserved for a measured speed
-            // correction. It only suppresses mixed-surface testing at (0,0).
+            // A negative second moment marks a verified turn, including
+            // unit gain. Only (0,0) loses the surface-variance test.
             if(gain!=1.) {imageStore(dst,block,vec4(v.xyz,-gain));return;}
             if(unexplained[0]>=58u)v.z=-1.;
+            else if(supported){imageStore(dst,block,vec4(v.xyz,-1.));return;}
         }
     }
     if(all(lessThan(block,u_dstSize)))storeMotion(block,v);

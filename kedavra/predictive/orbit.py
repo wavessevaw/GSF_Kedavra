@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 shape=(800,1280,4)
-def make(case, count=13, rate=1., positions=None):
-    y,x=np.ogrid[-400:400,-640:640]
+def make(case, count=13, rate=1., positions=None, probe=None):
+    y,x=np.ogrid[-400:400,-640:640] if probe is None else (probe[0]-400,probe[1]-640)
     x=x.astype(np.float32);y=y.astype(np.float32)
     # Pinhole pan over textured terrain, slatted fence and distant detail.
     for j in range(count):
@@ -28,7 +28,7 @@ def make(case, count=13, rate=1., positions=None):
         mask=((px/51)**2+((py+142)/68)**2<1)|((np.abs(px)<(107-.00082*(py-87)**2))&(py>-88))
         mask|=(np.abs(px-.36*py-110)<21)&(py>-63)&(py<214)
         mask|=(np.abs(px+.68*py+55)<7)&(py>-246)&(py<95)
-        rgb=np.empty(shape,np.uint8)
+        rgb=np.empty(shape if probe is None else (*x.shape,4),np.uint8)
         shade=26*np.sin(.18*px+.03*py)+11*np.cos(.38*py)+15*np.sin(.05*px+.02*py)
         for i,col in enumerate((195,83,42)):
             rgb[:,:,i]=np.clip(np.where(mask,col+shade,k+(-21,9,25)[i]),0,255)

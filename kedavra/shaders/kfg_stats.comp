@@ -229,6 +229,16 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
         c=b.xy/n-ab.x*centre-ab.y*perp(centre);
     }
     if(lid==0u){
+        // Attenuate sub-pixel fit noise only. Large innovations and new
+        // pan directions cannot inherit the last velocity.
+        if(seed && dot(lens,lens)>1.) {
+            vec2 prev=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw*u_t;
+            vec2 coeff=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).xy*u_t;
+            float drift=max(length(c-prev),length(c+lens-prev-coeff));
+            float blend=.68*(1.-smoothstep(.25,1.05,drift));
+            c=mix(c,prev,blend);
+            lens=mix(lens,coeff,blend);
+        }
         vec2 z=ab*(.5/float(size.x));
         if(length(z)>.2)return;
         vec2 inv=vec2(1.+z.x,-z.y)/max(0.01,dot(vec2(1.+z.x,z.y),vec2(1.+z.x,z.y)));
