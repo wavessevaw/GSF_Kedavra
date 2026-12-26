@@ -99,3 +99,14 @@ static inline void kfg_settle_output(kfg_plan *p,uint32_t w,uint32_t h,
     p->pass[0].params.flags|=KFG_FLAG_BRIDGE;
     p->pass[0].params.level=1;
 }
+
+// One interval in display slots, shared by the two endpoint filters.
+// Never write into a source ring texture. A filtered native stays a
+// native for cadence and telemetry and is never fed to motion analysis.
+#define KFG_FLAG_EXPOSE_REAL 32768
+static inline void kfg_expose_output(kfg_plan *p,uint32_t w,uint32_t h,
+                                      uint32_t a,uint32_t b,int slots,int transfer) {
+    kfg_predict_output(p,w,h,a,b,0.f,transfer);
+    p->pass[0].params.flags|=KFG_FLAG_EXPOSE_REAL;
+    p->pass[0].params.radius=slots;
+}

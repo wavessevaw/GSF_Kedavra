@@ -161,7 +161,10 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
         vec2 coeff=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).xy*u_t;
         vec2 heading=prev/max(2.,length(prev));
         vec2 normal=perp(heading);
-        vec2 residual=v-prev-(d+ih*v)*dot(d,coeff)-
+        // Looking down during an orbit rotates the image plane as well.
+        // Test the whole last transform, including in-plane rotation.
+        vec2 priorAB=texelFetch(s_samplers[3],ivec2(3,0),0).xz*u_t;
+        vec2 residual=v-prev-priorAB.x*d-priorAB.y*perp(d)-(d+ih*v)*dot(d,coeff)-
             normal*dot(normal,d)*(.5*ih*dot(prev,coeff));
         // A regular grid can land on repeated motifs in an awning
         // or a fence. Allow one independent witness within each cell
@@ -169,8 +172,22 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
         ivec2 alt=min(((cell*4+ivec2(1,3))*size)/64,size-1);
         vec2 ad=(vec2(alt)+.5-.5*vec2(size))*(2./float(size.x));
         vec2 av=texelFetch(s_samplers[2],alt,0).zw;
-        vec2 ar=av-prev-(ad+ih*av)*dot(ad,coeff)-
+        vec2 ar=av-prev-priorAB.x*ad-priorAB.y*perp(ad)-(ad+ih*av)*dot(ad,coeff)-
             normal*dot(normal,ad)*(.5*ih*dot(prev,coeff));
+        // A near object and a distant object in the same cell can
+        // have very different velocities. For a pitched orbit pick
+        // the most consistent witness. The cell casts just one vote.
+        if(abs(priorAB.y)>2. && min(length(ar),length(residual))>2.){
+            for(int j=0;j<3;j++){
+                ivec2 off=j==0?ivec2(3,1):j==1?ivec2(1):ivec2(3);
+                ivec2 probe=min((cell*4+off)*size/64,size-1);
+                vec2 x=(vec2(probe)+.5-.5*vec2(size))*(2./float(size.x));
+                vec2 y=texelFetch(s_samplers[2],probe,0).zw;
+                vec2 err=y-prev-priorAB.x*x-priorAB.y*perp(x)-(x+ih*y)*dot(x,coeff)
+                            -normal*dot(normal,x)*(.5*ih*dot(prev,coeff));
+                if(dot(err,err)<dot(ar,ar)){ar=err;ad=x;av=y;}
+            }
+        }
         bool replace=length(ar)<length(residual) && length(residual)>2.;
         if(lid<4u)s_supported[lid]=0u;
         barrier();
@@ -183,7 +200,7 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
              dot(coeff,coeff)>4. && all(greaterThanEqual(votes,uvec4(10))) &&
              votes.x+votes.y+votes.z+votes.w>=96u;
         if(seed){
-            c=prev;axis=heading;lens=coeff;
+            c=prev;ab=priorAB;axis=heading;lens=coeff;
             if(replace){d=ad;v=av;}
         }
     }
@@ -195,9 +212,12 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
         // A cold fit has no temporal witnesses. Once the global
         // direction is established, recheck poorly explained cells
         // at two more locations with the same inlier radius and quorum.
-        if(it==4 && !seed && length(lens)>6. && err>2.){
-            for(int i=0;i<2;++i){
-                ivec2 alt=min(((cell*4+(i==0?ivec2(1,3):ivec2(3,1)))*size)/64,size-1);
+        if(it==4 && (!seed || abs(ab.y)>2.) && length(lens)>6. && err>2.){
+            // A pitched orbit also tests the other diagonal of a
+            // cell. Still just one vote per cell in the final solve.
+            for(int i=0;i<(abs(ab.y)>2.?4:2);++i){
+                ivec2 delta=i==0?ivec2(1,3):i==1?ivec2(3,1):i==2?ivec2(1):ivec2(3);
+                ivec2 alt=min(((cell*4+delta)*size)/64,size-1);
                 vec2 ad=(vec2(alt)+.5-.5*vec2(size))*(2./float(size.x));
                 vec2 av=texelFetch(s_samplers[2],alt,0).zw;
                 vec2 ae=ad+ih*av;
@@ -258,7 +278,7 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
     // Repeating detail on one side can trade curvature for a spurious
     // zoom in the free fit. Test the previous *intrinsics*, never its
     // velocity, against the new measurements before abandoning the pan.
-    if((u_flags&KFG_FLAG_TEMPORAL)!=0 && length(ab)>1. && length(ab)<7. &&
+    if((u_flags&KFG_FLAG_TEMPORAL)!=0 && abs(ab.x)>1. && abs(ab.x)<max(7.,.2*length(c)) &&
        dot(lens,lens)>9. && dot(c,c)>25.){
         vec2 prev=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
         vec2 prior=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).xy;
@@ -268,7 +288,10 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
         if(valid){
             vec2 side=perp(normalize(c));
             vec2 x=d+ih*v;
-            vec2 z=v-side*dot(side,d)*(.5*ih*dot(c,c)*r);
+            // Keep the measured roll when testing the constant-FOV
+            // model. Discarding it made a tilted orbit look like zoom.
+            float spin=abs(ab.y)>2.?ab.y:0.;
+            vec2 z=v-spin*perp(d)-side*dot(side,d)*(.5*ih*dot(c,c)*r);
             // Invert I + r x d^T at each observation. The candidate
             // translation is solved anew, including during acceleration.
             vec2 obs=z-x*(r*dot(d,z)/(1.+r*dot(d,x)));
@@ -291,7 +314,7 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
             if(all(greaterThanEqual(votes,uvec4(8))) && s_acc[0].z>=74. && s_bad[0]>-14.){
                 c=s_acc[0].xy/s_acc[0].z;
                 lens=c*r;
-                ab=vec2(0);
+                ab=vec2(0,spin);
             }
             barrier();
         }
@@ -350,6 +373,9 @@ void main()
             vec3 c=texelFetch(s_samplers[0],q,0).rgb;
             if(any(notEqual(c,texelFetch(s_samplers[1],q,0).rgb)))seen|=1u;
             if(any(notEqual(c,texelFetch(s_samplers[2],q,0).rgb)))seen|=2u;
+            // Exposure may have displayed a filtered native. Falling
+            // back to the same unfiltered endpoint is still a hold.
+            if(any(notEqual(c,texelFetch(s_samplers[3],q,0).rgb)))seen|=4u;
         }
         s_supported[lid]=seen;
         barrier();
@@ -357,7 +383,7 @@ void main()
             if(lid<s)s_supported[lid]|=s_supported[lid+s];
             barrier();
         }
-        if(lid==0u)imageStore(dst,ivec2(0),vec4(float(s_supported[0]&1u),float(s_supported[0]>>1u),0,1));
+        if(lid==0u)imageStore(dst,ivec2(0),vec4(float(s_supported[0]&1u),float((s_supported[0]>>1u)&1u),float(s_supported[0]>>2u),1));
         return;
     }
 

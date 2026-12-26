@@ -107,7 +107,8 @@ float turnGain(uint lid, out bool supported) {
     vec2 p=(vec2(lid%8u,lid/8u)+.5)*.125;
     vec2 at=(p-.5)*vec2(u_srcSize)*(2./float(u_srcSize.x));
     float k=dot(at,lens.xy);
-    vec2 d=(c+at*k)/vec2(u_srcSize);
+    vec2 m=texelFetch(s_samplers[3],ivec2(3,0),0).xz;
+    vec2 d=(c+at*k+m.x*at+m.y*vec2(-at.y,at.x))/vec2(u_srcSize);
     vec2 side=(at-lens.xy*k/dot(lens.xy,lens.xy))*lens.w/vec2(u_srcSize);
     float proj=2.*k/float(u_srcSize.x);
     vec3 now=textureLod(s_samplers[1],p,0).rgb;
@@ -153,7 +154,48 @@ float turnGain(uint lid, out bool supported) {
     }
     return start;
 }
+// A single raw texel is a poor witness for a pan through foliage.
+// Test a low-pass patch in each of 64 cells. Require distributed wins
+// over zero motion, never a free pass on flat or stationary regions.
+shared uint panEvidence[4];
+float patchLuma(int slot,vec2 at){
+    vec2 d=vec2(2.5)/vec2(u_fullSize);
+    return kfg_luma((textureLod(s_samplers[slot],at+d,0).rgb+
+                     textureLod(s_samplers[slot],at-d,0).rgb+
+                     textureLod(s_samplers[slot],at+vec2(d.x,-d.y),0).rgb+
+                     textureLod(s_samplers[slot],at+vec2(-d.x,d.y),0).rgb)*.25);
+}
+bool distribution(uint lid) {
+    if(lid<4u)panEvidence[lid]=0;
+    barrier();
+    vec2 p=(vec2(lid%8u,lid/8u)+.5)*.125;
+    vec2 q=p+cameraAt(p*vec2(u_srcSize),
+        texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw,
+        texelFetch(s_samplers[3],ivec2(3,0),0),
+        texelFetch(s_samplers[3],KFG_LENS_TEXEL,0))/vec2(u_srcSize);
+    for(int i=0;i<2;++i){
+        vec2 shift=i==0?vec2(0.):vec2(.018,-.015);
+        if(all(lessThan(abs(q+shift-.5),vec2(.495)))){
+            float l=patchLuma(1,p+shift);
+            float err=abs(l-patchLuma(0,q+shift)),zero=abs(l-patchLuma(0,p+shift));
+            if(err<.032 && 1.75*err+.009<zero){
+                atomicAdd(panEvidence[((lid/4u)&1u)+(lid/32u)*2u],1u);
+                break;
+            }
+        }
+    }
+    barrier();
+    uvec4 v=uvec4(panEvidence[0],panEvidence[1],panEvidence[2],panEvidence[3]);
+    return v.x+v.y+v.z+v.w>=25u && all(greaterThanEqual(v,uvec4(3)));
+}
 void confirm(ivec2 block){
+    // May run after an ordered submission which was not complete at
+    // CPU decision time. Reject an untrusted prior uniformly on the GPU.
+    vec4 state=texelFetch(s_samplers[3],ivec2(0),0);
+    if(state.x>.5 || state.w==0.){
+        if(all(lessThan(block,u_dstSize)))storeMotion(block,vec4(0,0,-1,0));
+        return;
+    }
     bool probe=all(equal(gl_WorkGroupID.xy,uvec2(0)));
     uint lid=gl_LocalInvocationIndex;
     vec4 v=vec4(0);
@@ -172,6 +214,11 @@ void confirm(ivec2 block){
     if(probe){
         bool supported;
         float gain=turnGain(lid,supported);
+        vec2 lens=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).xy;
+        if(dot(lens,lens)>4. && gain==1.){
+            bool distributed=distribution(lid);
+            supported=supported || distributed;
+        }
         if(lid==0u){
             // A negative second moment marks a verified turn, including
             // unit gain. Only (0,0) loses the surface-variance test.

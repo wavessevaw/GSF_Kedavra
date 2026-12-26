@@ -13,6 +13,7 @@ struct KfgForecast {
         bool valid=false;
         uint64_t seq=0, completed=0;
         bool mapped=false, cut=false, quiet=false, turn=false;
+        bool fast=false;
         bool ready() const { return valid && seq && seq<=completed && mapped; }
     };
     struct Step {
@@ -31,8 +32,21 @@ struct KfgForecast {
     // A one-slot increase in delay must not reconstruct the projection
     // we just displayed. Spread it over Bridge, Settle and the real frame.
     bool entering=false;
+    // Misses in the last four real intervals. Never build a frame queue.
+    unsigned slip=0;
     int64_t projected=-1;
+    // Cool the optional shutter first. It must not oscillate on/off
+    // every other frame when a scene sits close to the vblank budget.
+    unsigned shutterPause=0;
+    uint64_t unevenSeen=0;
+    void displayPressure(uint64_t uneven) {
+        if(uneven!=unevenSeen)shutterPause=12;
+        else if(shutterPause)--shutterPause;
+        unevenSeen=uneven;
+    }
+    unsigned transition=0; // previous step, in half slots
     uint64_t late=0,skipped=0,quiet=0,refused=0,throttles=0;
+    uint64_t queuedBridges=0;
     uint64_t bridges=0,settles=0,projects=0,duplicates=0,expired=0,queued=0;
     // A real pair longer than 1/30 s, or a held slot which proves
     // such an interval is already in progress. Do not infer input rate
@@ -41,9 +55,13 @@ struct KfgForecast {
         return hz && (30u*span>hz || (s.phase==Phase::Project &&
                last>=anchor && 30*(last-anchor+1)>hz));
     }
+    bool aperture(const Pair &pair,unsigned hz) const {
+        return !shutterPause && hz>=85 && span>=2 && pair.ready() && !pair.cut && !pair.quiet &&
+               pair.turn && pair.fast && !cooldown && !slow && !slowWarp && !misses;
+    }
     void reset() {
         id=0; sustained=span=delay=misses=slow=slowWarp=cooldown=0;
-        projected=-1;entering=false;
+        projected=-1;entering=false;slip=0;transition=0;shutterPause=0;
         anchor=0;last=-1;due=lateSeen=primed=false;
     }
     void pressure(unsigned &streak) {
@@ -52,10 +70,12 @@ struct KfgForecast {
         }
     }
     void sample(double us,uint64_t periodNs) {
+        if(periodNs && us>.60*(double(periodNs)/1000.0))shutterPause=12;
         if(periodNs && us>0.75*(double(periodNs)/1000.0))pressure(slow);
         else slow=0;
     }
     void warpSample(double us,uint64_t periodNs) {
+        if(periodNs && us>.27*(double(periodNs)/1000.0))shutterPause=12;
         if(periodNs && us>0.35*(double(periodNs)/1000.0))pressure(slowWarp);
         else slowWarp=0;
     }
@@ -88,9 +108,18 @@ struct KfgForecast {
         // A 45 Hz ceiling does not imply 45 distinct sources per second.
         // On three consecutive slow intervals, spend one display slot on
         // a second in-pair sample rather than a second blind prediction.
-        // Return to one slot as soon as the game delivers a two-slot pair.
+        // For moving views, a single on-time delivery between late
+        // ones does not justify compressing two display instants into one.
         sustained=(hz>=85 && cap*2>=hz && span>=3)?std::min(sustained+1,3u):0u;
-        if(sustained==3)delay=2;
+        const bool oled=hz>=85 && cap*2==hz && span>=2 && !cooldown;
+        const bool pan=oled && prior.ready() && prior.turn && !prior.cut && !prior.quiet;
+        // E.g. 2,3,2,3 and 3,4,3,2,2,4. A single miss does not
+        // change latency. Once confirmed, keep the same phase through
+        // the pan; the second slot is retired when the camera settles.
+        const bool arm=primed && pan && span>=3 && slip && previousDelay==1;
+        slip=oled?((slip<<1)|unsigned(span>=3))&15u:0;
+        const bool buffered=pan && (arm || (previousDelay==2 && (pending || span>=3)));
+        if(sustained==3 || buffered)delay=2;
         if(span>0)delay=span==1?0u:std::min(delay,span);
         else primed=false;
         bool paired=span!=0;
@@ -106,7 +135,14 @@ struct KfgForecast {
             return {Phase::Carry,0,1,1.f,true};
         }
         if(pending)++expired;
-        if(!pending && paired && delay && before && usable(prior) && !cooldown) {
+        // The previous analysis is on the SAME ordered queue. When it
+        // misses the CPU poll once, let Confirm inspect its classification
+        // on the GPU. No host read, wait or blind projection. Still charge
+        // a miss and retain the normal overload protection.
+        const bool ordered=!pending && paired && delay && before && oled && prior.valid &&
+            prior.seq>prior.completed && prior.mapped && !slow && !slowWarp && !misses;
+        if(!pending && paired && delay && before && (usable(prior) || ordered) && !cooldown) {
+            if(ordered)++queuedBridges;
             due=true;
             if(primed && span==delay)--delay;
             primed=true;
@@ -124,7 +160,13 @@ struct KfgForecast {
             entering=hz>=85 && cap*2>=hz && previousDelay==1 && delay==2 &&
                      justProjected && span>=3;
             s.num=span-delay;s.den=span;
-            if(entering){s.num=3*s.num+2;s.den*=3;}
+            // Prior presentation time is previousAnchor + elapsed.
+            // Close the remaining distance in three equal steps. The
+            // late projection can be shorter than one display interval.
+            if(entering){
+                unsigned factor=transition==1?6:3;
+                s.num=factor*s.num+2;s.den*=factor;
+            }
             s.ratio=std::clamp(float(span)/float(before),.5f,2.f);
             ++bridges;
         }
@@ -147,7 +189,10 @@ struct KfgForecast {
                 if(ordered)++queued;
                 ++settles;
                 unsigned n=unsigned(span-delay+age);
-                if(entering)return {Phase::Settle,3*n+1,3*span};
+                if(entering){
+                    unsigned factor=transition==1?6:3;
+                    return {Phase::Settle,factor*n+1,factor*span};
+                }
                 return {Phase::Settle,n,span};
             }
             due=false;
@@ -172,17 +217,24 @@ struct KfgForecast {
         // the next possible arrival as its duration makes alternating
         // 4/5-slot pairs speed up and slow down. Limit a second step so
         // it cannot overtake the earliest possible incoming bridge.
-        const unsigned measured=(hz>=85 && ((delay==2 && span>=3) ||
-            (nominal==2 && delay==1 && span>=2 && elapsed==1)))?
-            std::max(span,unsigned(age)):ticks;
+        const bool measured=hz>=85 && ((delay==2 && span>=3) ||
+            (nominal==2 && delay==1 && span>=2 && elapsed==1));
+        float horizon=float(elapsed)/(measured?std::max(span,unsigned(age)):ticks);
+        // After a carry the last displacement spans only two ticks.
+        // Leave room for one more step without ever exceeding half
+        // that displacement, even on a five-slot miss.
+        if(hz>=85 && nominal==2 && delay==2 && span==2 && pair.turn)
+            horizon=elapsed==1?.40f:.50f;
         if(3*elapsed>2*ticks || !usable(pair))return repeat;
         // The extra half-pair on a 3→4 miss reaches 1.5 slots,
         // not 2. Only a full step can coincide with the next bridge.
-        if(pair.turn && span>=3 && span>=unsigned(age+1) && !slow && !slowWarp)
+        if(pair.turn && span>=unsigned(age) && !slow && !slowWarp){
             projected=slot;
+            transition=span==3 && elapsed==2 ? 1u : 2u;
+        }
         ++projects;
         // Keep the conservative horizon for unmodelled motion. Only
         // a corroborated camera ray may use this measured horizon.
-        return {Phase::Project,elapsed,ticks,float(elapsed)/measured};
+        return {Phase::Project,elapsed,ticks,horizon};
     }
 };

@@ -110,7 +110,22 @@ vec4 selectSurface(vec2 p,vec4 v) {
 }
 // Evaluate both rays directly. k = tan(theta)^2. The cubic expansion
 // of tan(t*atan(sqrt(k))) / sqrt(k) avoids a per-pixel angle solve.
-vec2 ray(vec2 at, vec2 c, vec2 lens, float t, float ih) {
+// The fitted map is H = I + D in homogeneous coordinates. For a
+// tilted orbit include the similarity part of D and integrate both
+// endpoints with the same second order fractional power of H.
+// In particular t=0 is identity and t=1 is the measured transform.
+vec2 affine(vec2 a,vec2 x){return a.x*x+a.y*vec2(-x.y,x.x);}
+vec2 ray(vec2 at, vec2 c, vec2 lens, vec2 m, float t, float ih) {
+    if(length(m)>=2.){
+        vec2 axis=lens*inversesqrt(max(.01,dot(lens,lens)));
+        float b=.5*ih*dot(c,lens);
+        vec2 v=c+affine(m,at)+b*(at-axis*dot(at,axis));
+        float w=-dot(at,lens);
+        vec2 v2=affine(m,v)+w*c+b*(v-axis*dot(v,axis));
+        float h=.5*t*(t-1.)*ih;
+        float z=t*w-h*dot(v,lens);
+        return (t*v+h*v2-at*z)/max(.6,1.+z*ih);
+    }
     float k=ih*ih*dot(c,lens);
     float r=t*(1.+(t*t-1.)*(k/3.));
     float v=dot(at,lens)*r;
@@ -231,6 +246,38 @@ float follows(vec2 p,vec2 span){
     float f=dot(v,span)/speed2;
     return smoothstep(.18,.62,f)*(1.-smoothstep(.07,.33,dot(v-f*span,v-f*span)/speed2));
 }
+// Finite shutter on the output only. Estimate the distance travelled
+// during one refresh, not during the whole (variable) source interval.
+// Both sides of a tap must exist. No temporal history or edge smear.
+vec2 shutter(vec2 displacement) {
+    if(u_radius<=0)return vec2(0);
+    float speed=length(displacement)/float(u_radius);
+    float radius=min(2.15,.087*speed)*smoothstep(10.,26.,speed);
+    return displacement*(radius/max(length(displacement),1.));
+}
+vec3 exposed(int slot,vec2 q,vec2 h,vec3 centreColour){
+    if(!inside(q-h) || !inside(q+h))return centreColour;
+    vec3 halfPair=kfg_tap(slot,q-.5*h,u_fullSize).rgb+kfg_tap(slot,q+.5*h,u_fullSize).rgb;
+    vec3 ends=kfg_tap(slot,q-h,u_fullSize).rgb+kfg_tap(slot,q+h,u_fullSize).rgb;
+    return .41*centreColour+.205*halfPair+.09*ends;
+}
+vec3 turnSample(int slot,vec2 q,vec2 h){
+    if(dot(h,h)<.09 || centre(q))return tap_sharp(slot,q,u_fullSize).rgb;
+    return exposed(slot,q,h,kfg_tap(slot,q,u_fullSize).rgb);
+}
+#define KFG_FLAG_EXPOSE_REAL 32768
+vec3 exposeReal(vec2 p,vec3 b,float unit,vec4 lens){
+    if(centre(p) || dot(lens.xy,lens.xy)<4.)return b;
+    vec2 motion=field(p).xy*u_scale;
+    vec2 h=shutter(motion);
+    if(dot(h,h)<.09)return b;
+    vec2 camera=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw*u_scale;
+    if(dot(motion,camera)<.68*length(motion)*length(camera))return b;
+    // The local field may straddle a fixed sight or a HUD glyph.
+    // Avoid painting through thin, stationary high-contrast elements.
+    if(diff(here(0,ivec2(p)),b)<.012*unit)return b;
+    return exposed(1,p,h,b);
+}
 // Reconstruct from the actual source coordinates. Geometric support,
 // sight coverage and foreground ownership take precedence over phase.
 vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
@@ -244,14 +291,55 @@ vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
     vec2 span=q0-q1;
     float speed=length(span);
     vec2 d=field(p).xy*u_scale;
+    vec2 h=shutter(span);
     bool slowLayer=length(d)<max(2.,.40*speed);
     if(!ok0 || !ok1){
         if(change<.01*unit && slowLayer && pinned(p,unit))return hold;
-        return ok1?tap_sharp(1,q1,u_fullSize).rgb:tap_sharp(0,q0,u_fullSize).rgb;
+        return ok1?turnSample(1,q1,h):turnSample(0,q0,h);
     }
-    vec3 x=tap_sharp(0,q0,u_fullSize).rgb;
-    vec3 y=tap_sharp(1,q1,u_fullSize).rgb;
+    // A close fence can move faster than the horizon. Interpolate
+    // the local surface only where nearby motion samples agree, its
+    // displacement is distinct and the two real patches match better.
+    if(speed>22. && !slowLayer && bridge){
+        vec2 local=bridgePhase() && u_level==0?p:q1;
+        vec4 mv=field(local);
+        vec2 offset=mv.xy*u_scale;
+        float disparity=length(offset-span);
+        if(mv.z>.37 && disparity>max(3.,.075*speed) && disparity<.65*speed){
+            vec2 side=vec2(-span.y,span.x)*(5./speed);
+            vec2 l=field(local+side).xy*u_scale, r=field(local-side).xy*u_scale;
+            if(min(length(offset-l),length(offset-r))<max(2.,.09*speed)){
+                vec2 va=p+u_t*offset,vb=va-offset;
+                if(inside(va) && inside(vb) && !covered(va) && !covered(vb)){
+                    float next=patchError(va,vb,unit);
+                    if(next+.065*unit<.74*patchError(q0,q1,unit)){
+                        q0=va;q1=vb;span=offset;
+                    }
+                }
+            }
+        }
+    }
+    vec3 x=turnSample(0,q0,h);
+    vec3 y=turnSample(1,q1,h);
     float err=diff(x,y);
+    // With appreciable exposure, subtexel precision no longer picks
+    // the better endpoint. Avoid a 4x4 decision or a per-texel phase
+    // reversal on scenery. Still suppress an occluded background.
+    if(dot(h,h)>.32 && speed>24.){
+        if(change<.003*unit && strokeAt(ip,unit))return hold;
+        float at=foreground(p,unit);
+        if(slowLayer && at>.70 && change<.08*unit)return hold;
+        if(err<.06*unit)return bridge?mix(x,y,u_t):y;
+        float hideX=foreground(q0,unit),hideY=foreground(q1,unit);
+        if(at>.55 && max(hideX,hideY)>.5 && slowLayer)return hold;
+        if(pinned(q0,unit))hideX=1.;
+        if(pinned(q1,unit))hideY=1.;
+        float owner=hideX-hideY;
+        if(abs(owner)>.42)return owner>0.?y:x;
+        if(!bridge)return y;
+        float t=clamp(u_t+owner,0.,1.);
+        return mix(x,y,smoothstep(.04,.96,t));
+    }
     float w0=1.,w1=1.;
     bool sameTone=colourDelta(a,b)<.066*unit;
     // A rotating view is a single continuous surface until a local
@@ -360,8 +448,15 @@ void main() {
     }
     float unit=(u_flags&KFG_FLAG_SCRGB)!=0?max(1.,kfg_luma(abs(b))):1.;
     vec4 lens=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0);
+    if((u_flags&KFG_FLAG_EXPOSE_REAL)!=0){
+        imageStore(dst,ip,vec4(exposeReal(p,b,unit,lens),1));return;
+    }
     bool trackedTurn=(phaseLevel==1 || !bridge || meta.w<0.) && dot(lens.xy,lens.xy)>1.;
-    if(trackedTurn && length(texelFetch(s_samplers[3],ivec2(3,0),0).xz)<2.) {
+    vec2 tilt=texelFetch(s_samplers[3],ivec2(3,0),0).xz;
+    // Only lift the roll restriction for a measured turn. Strong zoom
+    // and independent rotations still need the local solver.
+    if(trackedTurn && abs(tilt.x)<max(2.,abs(tilt.y)) &&
+       length(tilt)<max(2.,.65*length(lens.xy))) {
         vec2 c=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
         float ih=2./float(u_srcSize.x);
         vec2 at=((p+.5)/u_scale-.5*vec2(u_srcSize))*ih;
@@ -383,8 +478,8 @@ void main() {
             horizon*=1.-clamp(max(brake,-u_cutThreshold),0.,1.);
             time=1.+horizon;
         }
-        vec2 q0=p+ray(at,c*gain,lens.xy*gain,time,ih)*u_scale;
-        vec2 q1=p+ray(at,c*gain,lens.xy*gain,time-1.,ih)*u_scale;
+        vec2 q0=p+ray(at,c*gain,lens.xy*gain,tilt*gain,time,ih)*u_scale;
+        vec2 q1=p+ray(at,c*gain,lens.xy*gain,tilt*gain,time-1.,ih)*u_scale;
         vec3 a=bridge?anchor:here(0,ip);
         imageStore(dst,ip,vec4(turn(p,q0,q1,a,b,unit,bridge),1));
         return;

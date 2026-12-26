@@ -33,6 +33,7 @@
 #include "kfg_auto.h"
 #include "kfg_sched.h"
 #include "kfg_forecast.hpp"
+#include "kfg_display.hpp"
 #include "kfg_predict.h"
 #include "kfg_pad.hpp"
 
@@ -209,6 +210,9 @@ namespace kfg
 	// and flipped rows waiting to be written (KMS thread -> steamcompmgr).
 	static std::mutex g_TraceMutex;
 	static KfgPresentMatch<TraceRow_t> g_InFlight;
+    // Access only under g_TraceMutex, including the status snapshot.
+    static KfgDisplay g_Display;
+    static uint64_t g_onTime=0;
 	// Every KMS page flip of the output (KMS thread), for the displayed frame rate.
 	static std::atomic<uint64_t> flipReal{}, flipGen{}, flipRepeat{}, flipUnknown{}, flipMissed{}, flipUneven{}, flipCut{};
 	static std::atomic<uint64_t> g_ulFlips{ 0 };
@@ -772,7 +776,7 @@ namespace kfg
 			return;
 		const kfg_sched &q = s.sched;
 
-        uint64_t flips, realFlips, genFlips, repeatFlips, unknownFlips, missedFlips, unevenFlips, cutFlips;
+        uint64_t flips, realFlips, genFlips, repeatFlips, unknownFlips, missedFlips, unevenFlips, cutFlips, onTime, displayNs;
 		{
 			std::scoped_lock lock( g_TraceMutex );
 
@@ -780,6 +784,7 @@ namespace kfg
             realFlips=flipReal.load(); genFlips=flipGen.load(); repeatFlips=flipRepeat.load();
             unknownFlips=flipUnknown.load(); missedFlips=flipMissed.load();
             unevenFlips=flipUneven.load(); cutFlips=flipCut.load();
+            onTime=g_onTime; displayNs=g_Display.last;
 		}
 		uint32_t asz[ 2 ] = { 0, 0 };
 		if ( s.uWidth )
@@ -816,9 +821,11 @@ namespace kfg
 			asz[ 0 ], asz[ 1 ], s.bVRRHeld ? "true" : "false", g_Hud.uOutputHeight );
         fprintf(f, ",\"flip_real\":%" PRIu64 ",\"flip_gen\":%" PRIu64 ",\"flip_repeat\":%" PRIu64 ",\"flip_unknown\":%" PRIu64 ",\"flip_missed\":%" PRIu64 ",\"flip_uneven\":%" PRIu64 ",\"flip_cut\":%" PRIu64,
             realFlips,genFlips,repeatFlips,unknownFlips,missedFlips,unevenFlips,cutFlips);
+        fprintf(f,",\"flip_ontime\":%" PRIu64 ",\"flip_ns\":%" PRIu64,onTime,displayNs);
         fprintf(f,",\"predict_us_sum\":%.1f,\"predict_us_last\":%.1f,\"predict_samples\":%" PRIu64,
             s.predictedUsSum,s.predictedUsLast,s.predictedSamples);
         const auto &fc=s.forecast;
+        fprintf(f,",\"predict_queued_bridge\":%" PRIu64 ",\"shutter_pause\":%u",fc.queuedBridges,fc.shutterPause);
         fprintf(f,",\"predict_queued_settle\":%" PRIu64,fc.queued);
         fprintf(f,",\"predict_bridge\":%" PRIu64 ",\"predict_settle\":%" PRIu64
             ",\"predict_project\":%" PRIu64 ",\"predict_duplicate\":%" PRIu64
@@ -1071,7 +1078,7 @@ namespace kfg
 
     // Analysis writes become inspectable only after timeline completion and
     // the existing shader->host barrier. Never wait here.
-    static KfgForecast::Pair Motion(Frame_t *end, bool needTurn)
+    static KfgForecast::Pair Motion(Frame_t *end, bool needTurn, unsigned span)
     {
         KfgForecast::Pair info;
         if(!end || !end->ulPrevID)return info;
@@ -1093,6 +1100,13 @@ namespace kfg
                 std::memcpy(lens,end->pStats->mappedData()+end->statsOffset+5*8,sizeof lens);
                 const int magnitude=std::max(lens[0]&0x7fff,lens[1]&0x7fff);
                 info.turn=magnitude>=0x4000 && magnitude<0x7c00;
+                uint16_t centre[2];
+                std::memcpy(centre,end->pStats->mappedData()+end->statsOffset+12,sizeof centre);
+                // Magnitude bits of the centre displacement in analysis px.
+                // Threshold 8 pixels per slot along either axis at 2..5 slots.
+                const int speed=std::max(centre[0]&0x7fff,centre[1]&0x7fff);
+                static constexpr int threshold[]={0,0,0x4c00,0x4e00,0x5000,0x5100};
+                info.fast=span>=2 && span<=5 && speed>=threshold[span] && speed<0x7c00;
             }
         }
         return info;
@@ -1101,7 +1115,7 @@ namespace kfg
     // One small GPU witness, read after DRMBackend's existing vulkan_wait.
     // Has the synthesized image changed since scanout? Is it merely a copy
     // of the endpoint? No full-frame readback and no extra host wait.
-    static void CheckChange(CVulkanCmdBuffer *cmd,State_t &s,CVulkanTexture *result,CVulkanTexture *endpoint)
+    static void CheckChange(CVulkanCmdBuffer *cmd,State_t &s,CVulkanTexture *result,CVulkanTexture *endpoint,CVulkanTexture *origin)
     {
         if(!s.pWitness || !s.pLastShown){
             s.unverified=true;
@@ -1113,8 +1127,8 @@ namespace kfg
         p.dst_size[0]=p.dst_size[1]=1;
         cmd->bindPipeline(g_device.pipeline(ShaderFor(KFG_SHADER_STATS)));
         for(unsigned i=0;i<KFG_MAX_SLOTS;i++){
-            cmd->bindTexture(i,i==0?result:i==1?s.pLastShown.get():i==2?endpoint:nullptr);
-            if(i<3){
+            cmd->bindTexture(i,i==0?result:i==1?s.pLastShown.get():i==2?endpoint:i==3?origin:nullptr);
+            if(i<4){
                 cmd->setTextureSrgb(i,true);
                 cmd->setSamplerNearest(i,true);
                 cmd->setSamplerUnnormalized(i,false);
@@ -1165,8 +1179,13 @@ namespace kfg
         const auto slot=s.nPendingVBlank;
         auto *end=FindFrame(s,fc.id);
         auto *start=end?FindFrame(s,end->ulPrevID):nullptr;
-        const bool needTurn=!s.bNewSource && !fc.due && fc.span>=3 && hz>=85 && cap*2>=hz;
-        const auto prior=start?Motion(end,needTurn):KfgForecast::Pair{};
+        // Arrival and exposure need the same completed turn evidence
+        // as a missed deadline, including after a short on-time pair.
+        const bool needTurn=hz>=85 && cap*2>=hz;
+        const auto prior=start?Motion(end,needTurn,fc.span):KfgForecast::Pair{};
+        fc.displayPressure(flipUneven.load(std::memory_order_relaxed));
+        const bool expose=fc.aperture(prior,hz);
+        const unsigned priorSpan=fc.span;
         if(!fc.cooldown)ObserveCamera(s.intent,end,prior);
         else s.intent.clear();
         KfgForecast::Step step{Phase::Repeat};
@@ -1228,11 +1247,13 @@ namespace kfg
             if(!fc.cooldown && !fc.slow && !fc.slowWarp && !fc.misses)
                 plan.pass[plan.n-1].params.cut_threshold=s.intent.correction(
                     start->ulLatchNs,end->ulLatchNs,t,step.phase==Phase::Project);
+            if(expose && fc.span>=2)
+                plan.pass[plan.n-1].params.radius=int(fc.span);
             if(fc.longPair(step,hz))
                 plan.pass[plan.n-1].params.flags|=KFG_FLAG_LONG_PAIR;
             RecordPlan(cmd,plan,r);
             auto *out=s.pOutput[s.uNextOutput].get();
-            CheckChange(cmd,s,out,end->pColor.get());
+            CheckChange(cmd,s,out,end->pColor.get(),start->pColor.get());
             s.pLastShown=out;
             s.uNextOutput^=1u;
             layer0.tex=s.pLastShown;
@@ -1255,6 +1276,22 @@ namespace kfg
             if(!s.pLastShown)return;
             layer0.tex=s.pLastShown;
             ++s.sched.n_repeat;
+        }
+        if(expose && (step.phase==Phase::Carry ||
+                     (step.phase==Phase::Native && !s.bNewSource))){
+            // Carry retires the PREVIOUS real even after this paint has
+            // latched a fresh commit. Read only the completed older pair.
+            auto *real=step.phase==Phase::Carry?start:end;
+            auto *past=real?FindFrame(s,real->ulPrevID):nullptr;
+            if(past && real){
+                kfg_plan filter;
+                kfg_expose_output(&filter,s.uWidth,s.uHeight,
+                    FrameIndex(s,past),FrameIndex(s,real),int(priorSpan),s.nTransfer);
+                RecordPlan(cmd,filter,r);
+                s.pLastShown=s.pOutput[s.uNextOutput].get();
+                s.uNextOutput^=1u;
+                layer0.tex=s.pLastShown;
+            }
         }
         s.bApplied=true;
         ++s.ulApplied;
@@ -1388,7 +1425,7 @@ namespace kfg
             std::memcpy(tag,s.pWitness->mappedData()+s.witnessOffset,sizeof tag);
             s.checkChange=false;
             if(tag[3]!=0x3c00) s.unverified=true;
-            else if(!tag[0] || (!tag[1] && !s.forecast.due)){
+            else if(!tag[0] || !tag[2] || (!tag[1] && !s.forecast.due)){
                 s.pending.show=KFG_SHOW_REPEAT;
                 --s.sched.n_gen; ++s.sched.n_repeat; ++s.forecast.duplicates;
             }else if(!tag[1]){
@@ -1411,27 +1448,25 @@ namespace kfg
 
 	void OnPageFlip( uint64_t ulVBlankNs, uint32_t uSequence, const void *ctx, uint64_t presentID )
 	{
-		(void) uSequence;
 		std::scoped_lock lock( g_TraceMutex );
         g_ulFlips.fetch_add(1,std::memory_order_relaxed);
-        static uint64_t previousFlip, previousRefresh;
         auto matched = g_InFlight.take(ctx,presentID);
         if (!matched) {
             ++flipUnknown;
-            previousFlip = previousRefresh = 0;
+            g_Display={};
             return;
         }
-		TraceRow_t row = *matched;
-		row.ulFlipNs = ulVBlankNs;
-        if (previousFlip && ulVBlankNs > previousFlip && row.ulRefreshNs && previousRefresh == row.ulRefreshNs) {
-            double periods = double(ulVBlankNs - previousFlip) / row.ulRefreshNs;
-            if (periods < 20.0) {
-                flipMissed += uint64_t(std::max(0LL, std::llround(periods)-1));
-                if (std::abs(periods-1.0) > .25) ++flipUneven;
-            }
-        }
-        previousFlip = ulVBlankNs;
-        previousRefresh = row.ulRefreshNs;
+        TraceRow_t row = *matched;
+        row.ulFlipNs = ulVBlankNs;
+        const auto dt=g_Display.observe(ulVBlankNs,row.ulRefreshNs,uSequence);
+        flipMissed+=dt.missed;
+        if(!dt.regular)++flipUneven;
+        // Count the intersection, not the smaller of two marginal
+        // counters. A unique late flip and a regular repeated flip
+        // must never add up to one good presentation.
+        if(dt.regular && !row.cutRepeat && !row.unverified && !row.bBypass &&
+           (row.decision.show==KFG_SHOW_GEN || row.decision.show==KFG_SHOW_REAL))
+            ++g_onTime;
         if (row.cutRepeat) ++flipCut;
         if (row.bBypass || row.unverified) ++flipUnknown;
         else if (row.cutRepeat || row.decision.show == KFG_SHOW_REPEAT) ++flipRepeat;

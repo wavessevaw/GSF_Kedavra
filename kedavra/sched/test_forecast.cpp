@@ -2,10 +2,42 @@
 #include <cassert>
 #include <cstdio>
 #include "kfg_forecast.hpp"
+#include "kfg_display.hpp"
 using F=KfgForecast;
 using P=F::Phase;
 const F::Pair good{true,1,1,true,false,false};
 int main(){
+    {
+        constexpr uint64_t dt=11111111;
+        KfgDisplay d;
+        assert(!d.observe(dt,dt,0xffffffffu).regular);
+        assert(d.observe(2*dt,dt,0).regular);
+        auto miss=d.observe(4*dt,dt,2);
+        assert(!miss.regular && miss.missed==1);
+        assert(d.observe(37*dt,dt,35).missed==32);
+        assert(!d.observe(38*dt,dt,37).regular);
+        assert(!d.observe(39*dt,dt+1,38).regular);
+        assert(!d.observe(39*dt,dt+1,39).regular);
+    }
+    {
+        F x;
+        x.arrive(1,0,45,90,false,{});
+        x.arrive(2,2,45,90,true,{});
+        auto late=good;
+        late.completed=0;
+        auto b=x.arrive(3,4,45,90,true,late);
+        assert(b.phase==P::Bridge && x.queuedBridges==1 && x.late==1);
+        assert(x.held(3,5,45,90,late).phase==P::Native);
+        assert(x.held(3,6,45,90,late).phase==P::Repeat);
+        assert(!x.projects);
+        // No-submission must never be treated as an ordered bridge.
+        late.seq=0;
+        assert(x.arrive(4,7,45,90,true,late).phase==P::Native);
+        x.displayPressure(4);
+        assert(x.shutterPause==12);
+        for(unsigned i=0;i<12;++i)x.displayPressure(4);
+        assert(!x.shutterPause);
+    }
     for(unsigned cap:{24u,30u,35u,40u,45u}){
         F f;
         unsigned real=0,gen=0,repeat=0;
@@ -191,6 +223,45 @@ int main(){
         auto p=x.held(3,6,45,90,good);
         assert(p.phase==P::Project && p.num==1 && p.den==3 && p.ratio==.5f);
         assert(x.held(3,7,45,90,good).phase==P::Repeat);
+    }
+    // A two-slot on-time pair inside a late turn used to retire
+    // both ticks in one jump, followed by holds on the next miss.
+    {
+        F x;
+        auto fit=good;
+        fit.turn=fit.fast=true;
+        const int slots[]={0,2,5,9,12,14,16,20,25};
+        unsigned next=0;
+        double pos=0,previous=0;
+        for(int i=0;i<=25;++i){
+            bool fresh=next<sizeof(slots)/sizeof(slots[0]) && i==slots[next];
+            auto before=x.anchor;
+            auto b=fresh?x.arrive(next+1,i,45,90,next!=0,next>=2?fit:F::Pair{}):
+                         x.held(next,i,45,90,fit);
+            if(fresh)++next;
+            if(i<5)continue;
+            if(i==5)assert(x.delay==1);
+            if(i>=9)assert(x.delay==2);
+            if(i==14 || i==16)assert(b.phase==P::Carry);
+            if(i==15 || i==17)assert(b.phase==P::Settle);
+            assert(b.phase!=P::Repeat);
+            if(b.phase==P::Carry)pos=double(before);
+            else if(b.phase==P::Native)pos=double(x.anchor);
+            else if(b.phase==P::Project)pos=x.anchor+x.span*double(b.ratio);
+            else pos=x.anchor-x.span*(1.-double(b.num)/b.den);
+            if(i>5)assert(pos>previous && pos<=previous+1.25);
+            previous=pos;
+        }
+        assert(x.aperture(fit,90) && !x.aperture(fit,60));
+        auto invalid=fit;
+        invalid.completed=0;
+        assert(!x.aperture(invalid,90));
+        invalid=fit;invalid.cut=true;
+        assert(!x.aperture(invalid,90));
+        x.warpSample(4800.,11111111);
+        assert(!x.aperture(fit,90));
+        x.reset();
+        assert(!x.slip && !x.aperture(fit,90));
     }
     f.reset();
     assert(f.held(18,53,30,90,good).phase==P::Repeat);

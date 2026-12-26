@@ -9,6 +9,10 @@ int main(int argc, char **argv){
     if(argc<7)return 2;
     kfg_vk v; engine e;
     if(kfg_vk_init(&v,argv[1],0)||!v.timestamps||engine_init(&e,&v,WIDTH,HEIGHT,VK_FORMAT_R8G8B8A8_UNORM))return 3;
+    // With KFG_REPLAY_PRESENT=1 stdout additionally contains the
+    // display-only filtered endpoints (E lines). Source inputs stay raw.
+    const char *present=getenv("KFG_REPLAY_PRESENT");
+    int display=present && present[0]=='1';
     const char *path=getenv("KFG_REPLAY_PAD");
     FILE *axes=path?fopen(path,"r"):NULL;
     if(path&&!axes)return 8;
@@ -33,6 +37,8 @@ int main(int argc, char **argv){
             adjustment=intent_at(tick,last,prev,mode,ph,valid,st,pad);
             fprintf(stderr,"ADJUST %d %c %.6f\n",tick,mode,adjustment);
         }
+        int expose=display && valid && prev>=2 && prev<=5 && turn && !st[0] && st[3]>0 &&
+            fmaxf(fabsf(st[6]),fabsf(st[7]))>=8.f*prev;
         kfg_plan p;
         double warp=0,an=0;
         if(mode=='B'||mode=='S'||mode=='P'){
@@ -44,8 +50,18 @@ int main(int argc, char **argv){
             }
             if(slow)p.pass[p.n-1].params.flags|=KFG_FLAG_LONG_PAIR;
             p.pass[p.n-1].params.cut_threshold=adjustment;
+            int span=arrival?tick-last:prev;
+            if(expose && span>=2)p.pass[p.n-1].params.radius=span;
             warp=ms(&e,&p);
             if(kfg_vk_download_rgba8(&v,&e.output,pixels))return 6;
+            emit();
+        }
+        if(expose && ((mode=='N' && !arrival) || mode=='C')){
+            unsigned real=mode=='C'?a:b;
+            kfg_expose_output(&p,WIDTH,HEIGHT,(real+KFG_RING-1)%KFG_RING,real,prev,KFG_TRANSFER_SDR);
+            warp=ms(&e,&p);
+            if(kfg_vk_download_rgba8(&v,&e.output,pixels))return 6;
+            fprintf(stderr,"E %d\n",tick);
             emit();
         }
         if(arrival){
