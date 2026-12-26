@@ -29,7 +29,7 @@ struct KfgPad {
         unsigned codes[6]={ABS_RX,ABS_RY,ABS_X,ABS_Y,ABS_Z,ABS_RZ};
         input_absinfo limits[6]{};
         KfgIntent::Pad staging{},current{};
-        bool dirty=false;
+        bool dirty=false, monotonic=false;
         void axis(int i,int v){
             auto &a=limits[i];
             if(a.maximum<=a.minimum)return;
@@ -51,7 +51,11 @@ struct KfgPad {
             }
             return true;
         }
-        bool readPad(KfgIntent::Pad &out){
+        bool readPad(KfgIntent::Pad &out,KfgIntent *model=nullptr,uint64_t now=0){
+            // Preserve SYN_REPORT boundaries, including a release and
+            // restart between paints. Only accept this FD's monotonic
+            // events inside the last observed display interval.
+            uint64_t after=model && model->count?model->back(0).stamp:now;
             input_event buf[64];
             for(int batch=0;batch<4;batch++){
                 ssize_t n=read(fd,buf,sizeof(buf));
@@ -61,7 +65,18 @@ struct KfgPad {
                     return !dirty;
                 }
                 if(n<=0 || n%sizeof(*buf))return false;
-                for(size_t i=0;i<size_t(n)/sizeof(*buf);i++)if(!event(buf[i]))return false;
+                for(size_t i=0;i<size_t(n)/sizeof(*buf);i++){
+                    const auto &ev=buf[i];
+                    bool complete=dirty && ev.type==EV_SYN && ev.code==SYN_REPORT;
+                    if(!event(ev))return false;
+                    if(!complete || !monotonic || !model || after>=now)continue;
+                    uint64_t stamp=uint64_t(ev.input_event_sec)*1000000000ull+
+                                   uint64_t(ev.input_event_usec)*1000ull;
+                    if(stamp>after && stamp<now && now-stamp<=65*KfgIntent::ms){
+                        model->sample(stamp,current);
+                        after=stamp;
+                    }
+                }
             }
             return false; // overflow or backlog: reacquire an absolute snapshot
         }
@@ -73,6 +88,8 @@ struct KfgPad {
             uint64_t skipped[(KEY_CNT+63)/64]{};
             input_mask mask{EV_KEY,sizeof(skipped),reinterpret_cast<uintptr_t>(skipped)};
             if(ioctl(fd,EVIOCSMASK,&mask)<0){closePad();return false;}
+            int clockId=CLOCK_MONOTONIC;
+            monotonic=ioctl(fd,EVIOCSCLOCKID,&clockId)==0;
             // Native hid-steam exposes the Deck triggers as HAT2Y/X.
             // Steam Input's virtual Xbox device uses Z/RZ.
             input_id id{};
@@ -203,7 +220,7 @@ struct KfgPad {
         status=device.source;
         if(device.fd<0){model.clear();return;}
         KfgIntent::Pad pad;
-        if(!device.readPad(pad)){
+        if(!device.readPad(pad,&model,now)){
             device.closePad();
             status=device.source=Absent;
             model.clear();wake();return;

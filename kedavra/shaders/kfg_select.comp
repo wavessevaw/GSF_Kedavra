@@ -3,12 +3,14 @@
 // Slots: 0 = luma A (level 1), 1 = luma B (level 1), 2 = flow (level 2), 3 = stats (texel 1: global motion).
 // With KFG_FLAG_REPAIR slot 2 is a selection field instead and one repair round runs (see repair()).
 // Output: xy = chosen motion A->B in pixels, z = weight of B, w = match error.
+#ifndef KFG_ECLIPSE_SELECT
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "kfg_common.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+#endif
 ivec2 lsize;
 float cost(vec2 c1, vec2 v)
 {
@@ -127,7 +129,11 @@ void repair(ivec2 p, vec2 c1, bool inBounds)
 	imageStore(dst, p, best);
 }
 
+#ifdef KFG_ECLIPSE_SELECT
+void pairSelect()
+#else
 void main()
+#endif
 {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 	bool inBounds = all(lessThan(p, u_dstSize));

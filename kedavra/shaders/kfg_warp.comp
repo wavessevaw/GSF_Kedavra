@@ -2,6 +2,7 @@
 // Full-resolution synthesis of one generated frame at phase u_t.
 // Slots: 0 = colour A, 1 = colour B, 2 = selected motion (4x4 blocks), 3 = stats.
 // Colour is interpolated in the source's stored encoding (sRGB, PQ or linear scRGB).
+#ifndef KFG_ECLIPSE_WARP
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "kfg_common.glsl"
@@ -36,6 +37,7 @@ vec4 tap_sharp(int slot, vec2 pos, ivec2 size)
 	return (u_flags & KFG_FLAG_SCRGB) != 0 ? r : max(r, vec4(0.0));
 }
 
+#endif
 // Mean colour difference of A at pa and B at pb over three taps along one axis (centre, +-d).
 float line_error(vec2 pa, vec2 pb, vec2 d, ivec2 size)
 {
@@ -87,7 +89,11 @@ float phaseWeight(vec4 sel, bool pair)
 	return w_b;
 }
 
+#ifdef KFG_ECLIPSE_WARP
+void pairWarp()
+#else
 void main()
+#endif
 {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 	if (any(greaterThanEqual(p, u_dstSize)))
@@ -297,6 +303,15 @@ void main()
 	// Out-of-frame samples: take the other side when only one is inside the image.
 	bool ina = all(greaterThanEqual(pa, vec2(0.0))) && all(lessThan(pa, vec2(size)));
 	bool inb = all(greaterThanEqual(pb, vec2(0.0))) && all(lessThan(pb, vec2(size)));
+#ifdef KFG_ECLIPSE_WARP
+    // Retain Eclipse sight protection during a current-pair recovery.
+    if(centre(vec2(p)) && ink(p)){
+        imageStore(dst,p,vec4(here(0,p),1.));return;
+    }
+    ina=ina && !covered(pa);
+    inb=inb && !covered(pb);
+    if(!ina && !inb){imageStore(dst,p,vec4(here(0,p),1.));return;}
+#endif
 	float w_b = phaseWeight(sel, pair);
 	if (ina && !inb)
 		w_b = 0.0;

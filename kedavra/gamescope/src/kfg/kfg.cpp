@@ -158,6 +158,7 @@ namespace kfg
 		uint64_t ulPaints = 0, ulApplied = 0, ulBypass = 0, ulRingMiss = 0, ulUnsupported = 0;
 		uint64_t ulOverBudget = 0, ulSources = 0, ulLastSourceNs = 0;
 
+        uint64_t reassessed=0;
         KfgNativeCadence nativeCadence;
         uint64_t observedRefreshNs = 0;
 		bool bSteamUI = false;  // the Steam client is the base plane (its menus, not the game)
@@ -179,7 +180,7 @@ namespace kfg
 		double flPeriodNs = 1.0;
 		uint64_t ulValidMask = ~0ull;
 		uint32_t uNextQuery = 0;
-		struct PendingTiming { uint32_t slot; bool prediction; };
+		struct PendingTiming { uint32_t slot; bool prediction, current; };
         std::deque<PendingTiming> pendingQueries;
         uint64_t predictedSamples = 0;
         double predictedUsSum = 0., predictedUsLast = 0.;
@@ -554,6 +555,7 @@ namespace kfg
 			kfg_sched_reset_history( &s.sched );
 		s.ulLastCommitID = 0;
         s.forecast.reset();
+        s.flAnalysisUsLast=s.predictedUsLast=0;
         s.intent.clear();
         ++s.analysisSerial;
 		kfg_auto_reset_source( &s.autoc );
@@ -637,7 +639,7 @@ namespace kfg
 	{
 		while ( !s.pendingQueries.empty() )
 		{
-			const auto [uSlot,prediction] = s.pendingQueries.front();
+			const auto [uSlot,prediction,current] = s.pendingQueries.front();
 			// {value, available} for generation start and end.
 			uint64_t ulResults[ 2 * k_uTimingQueries ] = {};
 			VkResult res = g_device.vk.GetQueryPoolResults( g_device.device(), s.queryPool, uSlot * k_uTimingQueries, k_uTimingQueries,
@@ -658,6 +660,7 @@ namespace kfg
                 ++s.predictedSamples;
                 s.predictedUsSum += flUs;
                 s.predictedUsLast = flUs;
+                s.forecast.cost(current,flUs,s.ulGridPeriod);
                 s.forecast.warpSample(flUs,s.ulGridPeriod);
             }
             s.flGpuUsLast = flUs;
@@ -701,10 +704,12 @@ namespace kfg
 		{
 			const kfg_pass &pass = plan.pass[ i ];
             // KFG uses constant ID 0 as a variant key, never for compositing.
-            // Match the precompiled 1..5 layer keys and blur_layers=1.
+            // Match the precompiled 1..7 layer keys and blur_layers=1.
             const auto shader=ShaderFor(pass.shader);
             if(pass.shader==KFG_SHADER_WARP)
                 pCmd->bindPipeline(g_device.pipeline(shader,kfg_warp_variant(&pass.params),0,1));
+            else if(pass.shader==KFG_SHADER_SELECT)
+                pCmd->bindPipeline(g_device.pipeline(shader,(pass.params.flags&KFG_FLAG_PAIR)?2:1,0,1));
             else
                 pCmd->bindPipeline(g_device.pipeline(shader));
             bindings.bind(pCmd, pass.nearest_mask, [&](uint32_t slot) {
@@ -831,10 +836,11 @@ namespace kfg
             ",\"predict_project\":%" PRIu64 ",\"predict_duplicate\":%" PRIu64
             ",\"predict_expired\":%" PRIu64 ",\"predict_delay_slots\":%u",
             fc.bridges,fc.settles,fc.projects,fc.duplicates,fc.expired,fc.delay);
-        fprintf(f, ",\"predictive\":true,\"predictive_version\":7,\"predict_late\":%" PRIu64 ",\"predict_pressure\":%" PRIu64
+        fprintf(f, ",\"predictive\":true,\"predictive_version\":8,\"predict_late\":%" PRIu64 ",\"predict_pressure\":%" PRIu64
             ",\"predict_skipped\":%" PRIu64 ",\"predict_quiet\":%" PRIu64 ",\"predict_cut\":%" PRIu64
             ",\"predict_span\":%u,\"predict_cooldown\":%u",
             fc.late,fc.throttles,fc.skipped,fc.quiet,fc.refused,fc.span,fc.cooldown);
+        fprintf(f,",\"predict_current_pair\":%" PRIu64,s.reassessed);
         fprintf(f,",\"pulse_turns\":%" PRIu64 ",\"input_source\":\"%s\",\"input_confidence\":%d,"
             "\"input_pairs\":%u,\"input_retimed\":%" PRIu64 ",\"input_braked\":%" PRIu64,
             s.intent.turns,KfgPad::label(s.pad.status),
@@ -1106,6 +1112,14 @@ namespace kfg
                 // Threshold 8 pixels per slot along either axis at 2..5 slots.
                 const int speed=std::max(centre[0]&0x7fff,centre[1]&0x7fff);
                 static constexpr int threshold[]={0,0,0x4c00,0x4e00,0x5000,0x5100};
+                if(info.turn && speed<0x7c00){
+                    auto decode=[](uint16_t h){
+                        int e=(h>>10)&31, m=(h&1023)+(e?1024:0);
+                        return std::ldexp(float(h&32768?-m:m),e?e-25:-24);
+                    };
+                    info.x=decode(centre[0]);info.y=decode(centre[1]);
+                    info.lx=decode(lens[0]);info.ly=decode(lens[1]);
+                }
                 info.fast=span>=2 && span<=5 && speed>=threshold[span] && speed<0x7c00;
             }
         }
@@ -1181,19 +1195,32 @@ namespace kfg
         auto *start=end?FindFrame(s,end->ulPrevID):nullptr;
         // Arrival and exposure need the same completed turn evidence
         // as a missed deadline, including after a short on-time pair.
-        const bool needTurn=hz>=85 && cap*2>=hz;
+        const bool needTurn=KfgForecast::tracks(hz,cap);
         const auto prior=start?Motion(end,needTurn,fc.span):KfgForecast::Pair{};
         fc.displayPressure(flipUneven.load(std::memory_order_relaxed));
         const bool expose=fc.aperture(prior,hz);
         const unsigned priorSpan=fc.span;
         if(!fc.cooldown)ObserveCamera(s.intent,end,prior);
         else s.intent.clear();
+        // The extra selection must fit *before* presentation. Start
+        // with ordinary bridges. Missing timestamp support, pressure or
+        // a missed flip disables this optional route. Its entire prefix
+        // is charged by TimingDrain to the real presentation workload.
+        const bool budget=s.queryPool && !s.bQueryUnsupported && !s.analysisTimingFailed &&
+            s.pendingQueries.size()<k_uTimingSlots &&
+            fc.headroom(s.flAnalysisUsLast,s.predictedUsLast,s.ulGridPeriod);
+        bool freshField=false;
         KfgForecast::Step step{Phase::Repeat};
         if(s.bNewSource){
             Frame_t &cur=s.frames[s.uNextFrame];
             s.uNextFrame=(s.uNextFrame+1)%k_uRing;
             bool adjacent=end && end!=&cur && end->bAnalysisReady && end->analysisSeq;
-            step=fc.arrive(s.ulPendingID,slot,cap,hz,adjacent,prior);
+            freshField=budget && adjacent && fc.currentPair(slot,cap,hz,prior);
+            auto trust=prior;
+            // Never reuse a cut's vectors. Independently validate the
+            // NEXT interval, which can be continuous after a flash.
+            if(freshField)trust.cut=false;
+            step=fc.arrive(s.ulPendingID,slot,cap,hz,adjacent,trust);
             s.ulLastCommitID=s.ulPendingID;
             RecordCopy(cmd,layer0.tex,cur.pColor.get());
             cur.ulLatchNs=s.ulLastSourceNs;
@@ -1236,7 +1263,15 @@ namespace kfg
             const float t=float(step.num)/step.den;
             const uint32_t b=FrameIndex(s,start), c=FrameIndex(s,end);
             kfg_plan plan;
-            if(step.phase==Phase::Bridge)
+            if(freshField && step.phase==Phase::Bridge){
+                static_assert(k_uRing==3);
+                // Run the pyramid and flow once. Keep the final velocity
+                // dispatch in the original ordered post-composite job.
+                s.uAnalysisNext=s.analysisPlan.n-1;
+                RecordPlan(cmd,s.analysisPlan,r,0,s.uAnalysisNext);
+                kfg_current_pair(&plan,s.uWidth,s.uHeight,b,c,(c+1)%k_uRing,s.nTransfer);
+                ++s.reassessed;
+            }else if(step.phase==Phase::Bridge)
                 kfg_bridge_output(&plan,s.uWidth,s.uHeight,b,c,t,step.ratio,s.nTransfer);
             else if(step.phase==Phase::Settle)
                 kfg_settle_output(&plan,s.uWidth,s.uHeight,b,c,t,s.nTransfer);
@@ -1244,11 +1279,13 @@ namespace kfg
                 kfg_predict_output(&plan,s.uWidth,s.uHeight,b,c,t,s.nTransfer);
                 plan.pass[0].params.lambda=step.ratio;
             }
-            if(!fc.cooldown && !fc.slow && !fc.slowWarp && !fc.misses)
-                plan.pass[plan.n-1].params.cut_threshold=s.intent.correction(
-                    start->ulLatchNs,end->ulLatchNs,t,step.phase==Phase::Project);
+            float shift=0;
+            if(!freshField && !fc.cooldown && !fc.slow && !fc.slowWarp && !fc.misses)
+                shift=s.intent.correction(start->ulLatchNs,end->ulLatchNs,
+                    KfgForecast::horizon(step),step.phase==Phase::Project);
+            plan.pass[plan.n-1].params.cut_threshold=fc.retime(step,shift);
             if(expose && fc.span>=2)
-                plan.pass[plan.n-1].params.radius=int(fc.span);
+                plan.pass[plan.n-1].params.radius=KfgForecast::shutterTicks(fc.span,hz);
             if(fc.longPair(step,hz))
                 plan.pass[plan.n-1].params.flags|=KFG_FLAG_LONG_PAIR;
             RecordPlan(cmd,plan,r);
@@ -1286,7 +1323,7 @@ namespace kfg
             if(past && real){
                 kfg_plan filter;
                 kfg_expose_output(&filter,s.uWidth,s.uHeight,
-                    FrameIndex(s,past),FrameIndex(s,real),int(priorSpan),s.nTransfer);
+                    FrameIndex(s,past),FrameIndex(s,real),KfgForecast::shutterTicks(priorSpan,hz),s.nTransfer);
                 RecordPlan(cmd,filter,r);
                 s.pLastShown=s.pOutput[s.uNextOutput].get();
                 s.uNextOutput^=1u;
@@ -1317,10 +1354,11 @@ namespace kfg
 			g_device.vk.CmdResetQueryPool(pCmd->rawBuffer(),s.queryPool,*query*k_uTimingQueries,k_uTimingQueries);
 			g_device.vk.CmdWriteTimestamp(pCmd->rawBuffer(),VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,s.queryPool,*query*k_uTimingQueries);
 		}
+        const auto count=s.reassessed;
 		RecordGenerate(pCmd,s,layer0);
 		if(query) {
 			g_device.vk.CmdWriteTimestamp(pCmd->rawBuffer(),VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,s.queryPool,*query*k_uTimingQueries+1);
-			s.pendingQueries.push_back({*query,s.bApplied && s.pending.show==KFG_SHOW_GEN});
+			s.pendingQueries.push_back({*query,s.bApplied && s.pending.show==KFG_SHOW_GEN,count!=s.reassessed});
 		}
 	}
 

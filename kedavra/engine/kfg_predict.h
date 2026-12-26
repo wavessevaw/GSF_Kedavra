@@ -59,6 +59,7 @@ static inline void kfg_predict_output(kfg_plan *p,uint32_t w,uint32_t h,
 // regular paths. 1/3 = bridge/settle, 2 = long bridge OR settle,
 // 4 = long projection, 5 = regular projection. See kfg_predict.comp.
 static inline uint32_t kfg_warp_variant(const kfg_params *p) {
+    if(p->flags & KFG_FLAG_PAIR)return 7u;
     if(p->flags & KFG_FLAG_EXPOSE_REAL)return 6u;
     int slow = p->flags & KFG_FLAG_LONG_PAIR;
     if (p->flags & KFG_FLAG_BRIDGE)
@@ -110,4 +111,28 @@ static inline void kfg_expose_output(kfg_plan *p,uint32_t w,uint32_t h,
     kfg_predict_output(p,w,h,a,b,0.f,transfer);
     p->pass[0].params.flags|=KFG_FLAG_EXPOSE_REAL;
     p->pass[0].params.radius=slots;
+}
+
+// Use the NEW pair's bidirectional field on a difficult half-refresh
+// arrival. Run the existing pyramid and flow only once. Velocity still
+// follows presentation so the next slot can always extrapolate.
+// Reuse B and one retired velocity texture on the same ordered queue.
+// Never alias the previous pair A or the colour/pyramid/stats images.
+static inline void kfg_current_pair(kfg_plan *p,uint32_t w,uint32_t h,
+                                    uint32_t a,uint32_t b,uint32_t spare,int transfer) {
+    uint32_t sz[2];
+    kfg_analysis_size(w,h,sz);
+    p->n=0;
+    kfg_plan_selection(p,sz[0],sz[1],a,b,b,.5f,KFG_FLAG_PAIR,
+                       kfg_ref(KFG_ROLE_PAIR_SELECT,b,0));
+    for(uint32_t i=0;i<p->n;++i){
+        kfg_pass *x=&p->pass[i];
+        if(x->dst.role==KFG_ROLE_SELECT)
+            x->dst=kfg_ref(KFG_ROLE_PAIR_SELECT,x->dst.ring?spare:b,0);
+        if(x->slots[2].role==KFG_ROLE_SELECT)
+            x->slots[2]=kfg_ref(KFG_ROLE_PAIR_SELECT,x->slots[2].ring?spare:b,0);
+    }
+    kfg_plan warp;
+    kfg_plan_generate(&warp,w,h,a,b,b,.5f,kfg_transfer_flags(transfer));
+    p->pass[p->n++]=warp.pass[warp.n-1];
 }

@@ -59,6 +59,60 @@ int main(){
         assert(real+unsigned(f.due)==60*cap && gen+real>=5394 && gen+real+repeat==5400);
         if(cap==30 || cap==45)assert(!f.projects);
     }
+    {
+        F x;
+        assert(!x.headroom(0,200,11111111) && !x.headroom(1500,1100,11111111));
+        assert(x.headroom(1000,1000,11111111));
+        x.cost(true,2600,11111111);
+        assert(x.headroom(1000,2600,11111111));
+        x.cost(true,3200,11111111);
+        x.cost(false,700,11111111);
+        assert(!x.headroom(1000,700,11111111));
+        for(int i=0;i<90;++i)x.displayPressure(0);
+        assert(x.headroom(1000,700,11111111));
+    }
+    for(unsigned hz : {60u,90u}){
+        unsigned cap=hz/2;
+        F x;
+        unsigned fresh=0,generated=0,repeat=0;
+        for(unsigned t=0;t<hz*60;++t){
+            auto s=t%2?x.held(fresh,t,cap,hz,good):
+                       x.arrive(++fresh,t,cap,hz,t!=0,t>=4?good:F::Pair{});
+            if(s.phase==P::Bridge){assert(s.num*2==s.den);++generated;}
+            repeat+=s.phase==P::Repeat;
+            if(t>=4)assert(s.phase==(t%2?P::Native:P::Bridge));
+        }
+        assert(repeat==2 && generated==fresh-2 && x.projects==0 && !x.expired);
+        printf("%u Hz x2 sources=%u bridges=%u startup_holds=%u\n",hz,fresh,generated,repeat);
+        assert(x.currentPair(hz*60,cap,hz,good));
+        x.displayPressure(1);
+        assert(!x.currentPair(hz*60,cap,hz,good));
+        for(int variant=0;variant<7;++variant){
+            F y;
+            F::Pair a{true,1,1,true,false,false,true,true,18,0,12,0};
+            auto b=a;b.seq=b.completed=2;
+            y.arrive(1,0,cap,hz,false,{});
+            y.arrive(2,2,cap,hz,true,{});
+            y.arrive(3,4,cap,hz,true,a);
+            y.held(3,5,cap,hz,b);
+            if(variant==1)b.x=-16;
+            if(variant==2)b.lx=9;
+            if(variant==3)b.seq=1;
+            if(variant==4)y.displayPressure(2);
+            if(variant==5)b.completed=1;
+            if(variant==6)b.cut=true;
+            auto p=y.held(3,6,cap,hz,b);
+            if(variant<5)assert(p.phase==P::Project && p.ratio==.5f);
+            else assert(p.phase==P::Repeat);
+            y.retime(p,0);
+            auto next=y.held(3,7,cap,hz,b);
+            if(!variant){
+                assert(next.phase==P::Project && next.ratio==.85f);
+                float brake=y.retime(next,-.9f);
+                assert(next.ratio*(1+brake)>=.49999f && brake<0);
+            }else assert(next.phase==P::Repeat);
+        }
+    }
     F f;
     assert(!f.arrive(1,0,30,90,false,{}).analyze);
     assert(f.arrive(2,3,30,90,true,{}).phase==P::Native);
@@ -252,7 +306,7 @@ int main(){
             if(i>5)assert(pos>previous && pos<=previous+1.25);
             previous=pos;
         }
-        assert(x.aperture(fit,90) && !x.aperture(fit,60));
+        assert(x.aperture(fit,90) && x.aperture(fit,60) && !x.aperture(fit,50));
         auto invalid=fit;
         invalid.completed=0;
         assert(!x.aperture(invalid,90));

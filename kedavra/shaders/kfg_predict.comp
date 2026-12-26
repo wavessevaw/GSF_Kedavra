@@ -4,7 +4,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "kfg_common.glsl"
 
-// Gamescope caches the six variants via specialization 0. Standalone
+// Gamescope caches the seven variants via specialization 0. Standalone
 // tools without specialization data derive both predicates from flags.
 layout(constant_id=0) const uint warpVariant=0u;
 bool bridgePhase(){
@@ -252,14 +252,17 @@ float follows(vec2 p,vec2 span){
 vec2 shutter(vec2 displacement) {
     if(u_radius<=0)return vec2(0);
     float speed=length(displacement)/float(u_radius);
-    float radius=min(2.15,.087*speed)*smoothstep(10.,26.,speed);
+    float radius=min(1.38,.074*speed)*smoothstep(10.,26.,speed);
     return displacement*(radius/max(length(displacement),1.));
 }
 vec3 exposed(int slot,vec2 q,vec2 h,vec3 centreColour){
     if(!inside(q-h) || !inside(q+h))return centreColour;
-    vec3 halfPair=kfg_tap(slot,q-.5*h,u_fullSize).rgb+kfg_tap(slot,q+.5*h,u_fullSize).rgb;
-    vec3 ends=kfg_tap(slot,q-h,u_fullSize).rgb+kfg_tap(slot,q+h,u_fullSize).rgb;
-    return .41*centreColour+.205*halfPair+.09*ends;
+    // Match the second moment of the five-point shutter:
+    // 2*(.205/4 + .09) = .2825. Fold the two lobes into one
+    // bilinear pair. No additional pass or history buffer.
+    vec2 lobe=.7516648*h;
+    return .5*centreColour+.25*(kfg_tap(slot,q-lobe,u_fullSize).rgb+
+                                 kfg_tap(slot,q+lobe,u_fullSize).rgb);
 }
 vec3 turnSample(int slot,vec2 q,vec2 h){
     if(dot(h,h)<.09 || centre(q))return tap_sharp(slot,q,u_fullSize).rgb;
@@ -327,7 +330,7 @@ vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
     // reversal on scenery. Still suppress an occluded background.
     if(dot(h,h)>.32 && speed>24.){
         if(change<.003*unit && strokeAt(ip,unit))return hold;
-        float at=foreground(p,unit);
+        float at=slowLayer?foreground(p,unit):0.;
         if(slowLayer && at>.70 && change<.08*unit)return hold;
         if(err<.06*unit)return bridge?mix(x,y,u_t):y;
         float hideX=foreground(q0,unit),hideY=foreground(q1,unit);
@@ -426,7 +429,12 @@ vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
     w1*=u_t*max(.15,1.-1.65*k1);
     return mix(x,y,w1/(w0+w1));
 }
+#define KFG_ECLIPSE_WARP
+#include "kfg_warp.comp"
 void main() {
+    if(warpVariant==7u || (warpVariant==0u && (u_flags&KFG_FLAG_PAIR)!=0)){
+        pairWarp();return;
+    }
     // Bridge and Settle share the long-pair path; at regular cadence
     // specialize them separately to bound register pressure.
     int phaseLevel=(warpVariant==0u || warpVariant==2u)?u_level:int(warpVariant==3u);
@@ -468,7 +476,7 @@ void main() {
             if(phaseLevel==0 && abs(gain-u_lambda)<.06)bend=0.;
             time=u_cutThreshold!=0.?u_t+u_cutThreshold:u_t-.5*u_t*(1.-u_t)*bend;
         }else{
-            float horizon=u_lambda>0. && u_lambda<=.5?u_lambda:u_t;
+            float horizon=u_lambda>0. && u_lambda<=.85?u_lambda:u_t;
             // After a fast pan, extrapolating at the preceding average
             // velocity can push the view past the stop and then snap back.
             // Require deceleration both in the fitted displacement and
@@ -512,7 +520,7 @@ void main() {
     bool weak=v.z<.15 || dot(d,d)<.04;
     if(weak){
         vec3 still=slow && bridge && u_t>.5?b:anchor;
-        if(slow && bridge && !centre(p) && any(notEqual(b,anchor))){
+        if(bridge && !centre(p) && any(notEqual(b,anchor))){
             // Preserve identical FP16 values verbatim. Mixing equal
             // samples at one third can round down by one half-float ULP.
             // Untracked or nearly stationary. Do not phase-switch

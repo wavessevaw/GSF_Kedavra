@@ -3,7 +3,11 @@
 // stdin: ONLY real 800p frames. stdout: generated RGBA. stderr: schedule and costs.
 #define KFG_TRACE
 #include "replay.c"
-extern int step_at(int,unsigned,unsigned,int,int,int,int,int,float *,float *,int *,int *,int *);
+extern int reassess(void);
+extern int shutter_ticks(int);
+extern int turn_clock(unsigned);
+extern float set_timing(float);
+extern int step_at(int,unsigned,unsigned,int,int,int,int,int,const float *,float *,float *,int *,int *,int *);
 extern float intent_at(int,int,int,char,float,int,const float *,const float *);
 int main(int argc, char **argv){
     if(argc<7)return 2;
@@ -17,6 +21,9 @@ int main(int argc, char **argv){
     FILE *axes=path?fopen(path,"r"):NULL;
     if(path&&!axes)return 8;
     unsigned cap=atoi(argv[2]), count=0;
+    unsigned hz=getenv("KFG_REPLAY_HZ")?atoi(getenv("KFG_REPLAY_HZ")):90;
+    if(hz<30 || hz>240)return 2;
+    const uint64_t dt=1000000000ull/hz;
     int end=atoi(argv[argc-1]);
     float st[KFG_STATS_WIDTH*4]={0};
     int valid=0, prev=0,last=0;
@@ -27,8 +34,8 @@ int main(int argc, char **argv){
         unsigned b=(count-1)%KFG_RING,a=(b+KFG_RING-1)%KFG_RING;
         float ph,ratio;
         int analyze,delay,slow;
-        int turn=isfinite(st[20])&&isfinite(st[21])&&fmaxf(fabsf(st[20]),fabsf(st[21]))>=2.f;
-        int mode=step_at(tick,cap,count,arrival,valid,st[0]==1,st[3]==0,turn,&ph,&ratio,&analyze,&delay,&slow);
+        int turn=turn_clock(cap)&&isfinite(st[20])&&isfinite(st[21])&&fmaxf(fabsf(st[20]),fabsf(st[21]))>=2.f;
+        int mode=step_at(tick,cap,count,arrival,valid,st[0]==1,st[3]==0,turn,st,&ph,&ratio,&analyze,&delay,&slow);
         if(arrival && (fread(pixels,1,BYTES,stdin)!=BYTES||kfg_vk_upload_rgba8(&v,&e.color[b],pixels)))return 5;
         float adjustment=0;
         if(axes){
@@ -37,12 +44,29 @@ int main(int argc, char **argv){
             adjustment=intent_at(tick,last,prev,mode,ph,valid,st,pad);
             fprintf(stderr,"ADJUST %d %c %.6f\n",tick,mode,adjustment);
         }
+        adjustment=set_timing(adjustment);
         int expose=display && valid && prev>=2 && prev<=5 && turn && !st[0] && st[3]>0 &&
             fmaxf(fabsf(st[6]),fabsf(st[7]))>=8.f*prev;
         kfg_plan p;
         double warp=0,an=0;
+        kfg_plan flow;
+        if(arrival){
+            kfg_tuning tune=kfg_default_tuning();
+            int seed=analyze&&valid&&!st[0]?(int)a:-1;
+            if(seed>=0)tune.camera_ratio=kfg_camera_ratio(dt*prev,dt*(tick-last));
+            kfg_predict_analyze(&flow,WIDTH,HEIGHT,analyze?a:b,b,analyze,seed,&tune);
+            if(reassess()){
+                if(mode!='B'||!analyze||ph!=.5f)return 10;
+                --flow.n;
+                warp=ms(&e,&flow);
+                flow.pass[0]=flow.pass[flow.n];
+                flow.n=1;
+                fprintf(stderr,"CURRENT %d\n",tick);
+            }
+        }
         if(mode=='B'||mode=='S'||mode=='P'){
-            if(mode=='B')kfg_bridge_output(&p,WIDTH,HEIGHT,a,b,ph,ratio,KFG_TRANSFER_SDR);
+            if(reassess())kfg_current_pair(&p,WIDTH,HEIGHT,a,b,(b+1)%KFG_RING,KFG_TRANSFER_SDR);
+            else if(mode=='B')kfg_bridge_output(&p,WIDTH,HEIGHT,a,b,ph,ratio,KFG_TRANSFER_SDR);
             if(mode=='S')kfg_settle_output(&p,WIDTH,HEIGHT,a,b,ph,KFG_TRANSFER_SDR);
             if(mode=='P'){
                 kfg_predict_output(&p,WIDTH,HEIGHT,a,b,ph,KFG_TRANSFER_SDR);
@@ -51,25 +75,21 @@ int main(int argc, char **argv){
             if(slow)p.pass[p.n-1].params.flags|=KFG_FLAG_LONG_PAIR;
             p.pass[p.n-1].params.cut_threshold=adjustment;
             int span=arrival?tick-last:prev;
-            if(expose && span>=2)p.pass[p.n-1].params.radius=span;
-            warp=ms(&e,&p);
+            if(expose && span>=2)p.pass[p.n-1].params.radius=shutter_ticks(span);
+            warp+=ms(&e,&p);
             if(kfg_vk_download_rgba8(&v,&e.output,pixels))return 6;
             emit();
         }
         if(expose && ((mode=='N' && !arrival) || mode=='C')){
             unsigned real=mode=='C'?a:b;
-            kfg_expose_output(&p,WIDTH,HEIGHT,(real+KFG_RING-1)%KFG_RING,real,prev,KFG_TRANSFER_SDR);
-            warp=ms(&e,&p);
+            kfg_expose_output(&p,WIDTH,HEIGHT,(real+KFG_RING-1)%KFG_RING,real,shutter_ticks(prev),KFG_TRANSFER_SDR);
+            warp+=ms(&e,&p);
             if(kfg_vk_download_rgba8(&v,&e.output,pixels))return 6;
             fprintf(stderr,"E %d\n",tick);
             emit();
         }
         if(arrival){
-            kfg_tuning tune=kfg_default_tuning();
-            int seed=analyze&&valid&&!st[0]?(int)a:-1;
-            if(seed>=0)tune.camera_ratio=kfg_camera_ratio(11111111ull*prev,11111111ull*(tick-last));
-            kfg_predict_analyze(&p,WIDTH,HEIGHT,analyze?a:b,b,analyze,seed,&tune);
-            an=ms(&e,&p);
+            an=ms(&e,&flow);
             valid=analyze;
             if(analyze&&kfg_vk_download_rgba16f(&v,&e.stats[b],st))return 7;
             prev=tick-last;last=tick;

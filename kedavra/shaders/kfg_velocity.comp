@@ -230,7 +230,13 @@ void confirm(ivec2 block){
     if(all(lessThan(block,u_dstSize)))storeMotion(block,v);
 }
 
+// Full bidirectional selection for a new, non-rotating pair with
+// measured headroom. No prior direction survives a cut.
+layout(constant_id=0) const uint selection=0u;
+#define KFG_ECLIPSE_SELECT
+#include "kfg_select.comp"
 void main() {
+    if(selection==2u || (selection==0u && (u_flags&KFG_FLAG_PAIR)!=0)){pairSelect();return;}
     ivec2 block=ivec2(gl_GlobalInvocationID.xy);
     if((u_flags&KFG_FLAG_BRIDGE)!=0){confirm(block);return;}
     if(any(greaterThanEqual(block,u_dstSize))) return;

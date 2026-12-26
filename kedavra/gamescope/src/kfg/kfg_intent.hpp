@@ -17,7 +17,7 @@ struct KfgIntent {
         float lt=0, rt=0;
     };
     struct Sample { Ns stamp; Pad pad; };
-    static constexpr int history=48, delays=9;
+    static constexpr int history=192, delays=9;
     std::array<Sample,history> samples{};
     unsigned head=0, count=0;
     Ns lastPair=0, blockedUntil=0;
@@ -54,6 +54,7 @@ struct KfgIntent {
         Ns interval=0;
         float along(const Pad &p) const {return dx*p.axis[0]+dy*p.axis[1];}
     } pulse;
+    bool continuous=false;
     uint64_t turns=0;
     unsigned trained=0;
     uint64_t retimed=0, braked=0;
@@ -158,7 +159,9 @@ struct KfgIntent {
                  float forwardX=0,float forwardY=0) {
         if(!count || b<=lastPair || b>back(0).stamp)return;
         if(cut){clear();return;}
-        lastPair=b; use={}; pulse={};
+        Pulse prior=pulse;
+        bool linked=lastPair==a;
+        lastPair=b; use={}; pulse={}; continuous=false;
         if(a>=b || b-a<10*ms || b-a>80*ms || a<blockedUntil ||
            !validFloat(x) || !validFloat(y) ||
            !validFloat(lensX) || !validFloat(lensY))return;
@@ -174,6 +177,9 @@ struct KfgIntent {
             if(!lens && !(validFloat(ex) && validFloat(ey) &&
                           ex*ex+ey*ey<.04f*(x*x+y*y)))return;
             direct(a,b,x,y);
+            continuous=linked && lens && prior.level>.25f && pulse.level>.25f &&
+                prior.dx*pulse.dx+prior.dy*pulse.dy>.97f &&
+                std::abs(prior.level-pulse.level)<.15f;
             if(!lens)return;
         }
         float unit=float(lagStep)/float(b-a);
@@ -220,11 +226,23 @@ struct KfgIntent {
         Ns h=Ns(double(b-a)*phase);
         float first=0,second=0;
         if(project) {
-            if(!segment(b,b+h,first))return 0;
-            float ratio=first/pulse.level;
-            if(ratio>=.74f || pulse.level-first<.12f)return 0;
-            ++braked;
-            return -.52f*std::clamp(1.f-ratio,0.f,1.f);
+            // The interval average is delayed. Until a lag is learned,
+            // a new, collinear release can already shorten the first
+            // missing slot after two agreeing visual pairs. Ignore
+            // lateral motion and never add or reverse displacement.
+            const Pad &p=back(0).pad;
+            float now=pulse.along(p);
+            float side=std::abs(pulse.dx*p.axis[1]-pulse.dy*p.axis[0]);
+            float brake=0;
+            if(continuous && !aiming && !firing && back(0).stamp>=b &&
+               back(0).stamp-b<=52*ms && side<.10f &&
+               std::abs(p.axis[2])<.20f && std::abs(p.axis[3])<.20f &&
+               now<.12f*pulse.level)
+                brake=now<-.28f*pulse.level?.72f:.38f;
+            if(segment(b,b+h,first) && first<.74f*pulse.level && pulse.level-first>=.12f)
+                brake=std::max(brake,.52f*std::clamp(1.f-first/pulse.level,0.f,1.f));
+            if(brake>0)++braked;
+            return -brake;
         }
         if(!segment(a,a+h,first) || !segment(a+h,b,second) ||
            std::min(first,second)<0 || std::abs(first-second)<.095f)return 0;

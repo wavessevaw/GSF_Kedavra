@@ -104,6 +104,27 @@ int main(){
         early.observe(at(4),at(6),x,y,0,0,false,true);
         assert(!early.pulse.level);
     }
+    // A settled fit can brake on the very next paint, before the
+    // delayed average has crossed the new release. No invented yaw.
+    for(int dir:{-1,1}){
+        Pad held{{.65f*dir,0,0,0}};
+        M z;
+        for(int i=0;i<=6;++i) {
+            z.sample(at(i),held);
+            if(i==4 || i==6)z.observe(at(i-2),at(i),dir*18,0,dir*12,0,false,false);
+        }
+        assert(z.continuous && !z.use.confidence);
+        auto edge=[&](Pad change){
+            auto next=z;
+            next.sample(at(7),held);
+            next.sample(at(8),change);
+            return next.correction(at(4),at(6),.5f,true);
+        };
+        assert(edge({})<-.35f);
+        assert(edge({{-.60f*dir,0,0,0}})<-.70f);
+        assert(edge(held)==0 && edge({{0,.50f,0,0}})==0);
+        assert(edge({{0,0,.50f,0}})==0 && edge({{},0,1})==0);
+    }
     M stop;
     for(int i=0;i<9;i++)stop.sample(at(i),{{i<5?.8f:0.f,0,0,0}});
     stop.observe(at(0),at(4),32,0,16,0,false,false);
@@ -140,6 +161,20 @@ int main(){
     assert(write(fds[1],events,sizeof(events))==sizeof(events));
     assert(d.readPad(p) && p.axis[0]==-1 && p.axis[3]==1 && p.lt==1 && p.rt>.5f);
     assert(d.readPad(p) && p.axis[0]==-1);
+    M sub;
+    d.monotonic=true;
+    sub.sample(1100000000ull,p);
+    input_event pulse[]={
+        {{1,104000},EV_ABS,ABS_RX,32767},{{1,104000},EV_SYN,SYN_REPORT,0},
+        {{1,108000},EV_ABS,ABS_RX,-32768},{{1,108000},EV_SYN,SYN_REPORT,0}
+    };
+    assert(write(fds[1],pulse,sizeof(pulse))==sizeof(pulse));
+    assert(d.readPad(p,&sub,1112000000ull));
+    sub.sample(1112000000ull,p);
+    assert(sub.count==4 && sub.back(2).pad.axis[0]==1);
+    Pad mean{},quad{};
+    assert(sub.average(1100000000ull,1112000000ull,0,mean,quad));
+    assert(std::abs(mean.axis[0]+1.f/3.f)<.001f);
     input_event drop{{},EV_SYN,SYN_DROPPED,0};
     assert(write(fds[1],&drop,sizeof(drop))==sizeof(drop));
     assert(!d.readPad(p));

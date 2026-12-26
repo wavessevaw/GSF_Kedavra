@@ -2,14 +2,54 @@
 // Exercise the actual compositor decision code, including cut/quiet metadata.
 #include "kfg_forecast.hpp"
 #include "kfg_intent.hpp"
+#include <cstdlib>
+static unsigned panel(){
+    const char *hz=std::getenv("KFG_REPLAY_HZ");
+    return hz?unsigned(std::atoi(hz)):90u;
+}
+extern "C" int shutter_ticks(int span){
+#ifdef KFG_PANEL_CLOCK
+    return KfgForecast::shutterTicks(span,panel());
+#else
+    return span;
+#endif
+}
+extern "C" int turn_clock(unsigned cap) {
+#ifdef KFG_PANEL_CLOCK
+    return KfgForecast::tracks(panel(),cap);
+#else
+    return panel()>=85 && cap*2>=panel();
+#endif
+}
+static KfgForecast clockModel;
+static KfgForecast::Step current{};
+static bool freshField=false;
+extern "C" int reassess(){return freshField;}
+extern "C" float set_timing(float adjustment){
+#ifdef KFG_PANEL_CLOCK
+    return clockModel.retime(current,adjustment);
+#else
+    return adjustment;
+#endif
+}
 extern "C" int step_at(int slot, unsigned cap, unsigned id, int arrival, int valid,
-                       int cut, int quiet, int turn, float *phase, float *ratio, int *analyze, int *delay, int *slow) {
-    static KfgForecast clock;
+                       int cut, int quiet, int turn, const float *stats, float *phase, float *ratio, int *analyze, int *delay, int *slow) {
+    auto &clock=clockModel;
     KfgForecast::Pair pair{bool(valid),1,1,true,bool(cut),bool(quiet)};
 #ifndef KFG_P4_CONTROL
-    pair.turn=turn;
+    pair.turn=turn && !cut && !quiet;
+#ifdef KFG_PANEL_CLOCK
+    pair.seq=pair.completed=arrival?id-1:id;
+    pair.x=stats[6];pair.y=stats[7];
+    pair.lx=stats[20];pair.ly=stats[21];
+    const char *spare=std::getenv("KFG_REPLAY_SPARE");
+    freshField=arrival && spare && spare[0]=='1' && clock.bridges &&
+               clock.currentPair(slot,cap,panel(),pair);
+    if(freshField)pair.cut=false;
 #endif
-    const auto s=arrival?clock.arrive(id,slot,cap,90,id>1,pair):clock.held(id,slot,cap,90,pair);
+#endif
+    const auto s=arrival?clock.arrive(id,slot,cap,panel(),id>1,pair):clock.held(id,slot,cap,panel(),pair);
+    current=s;
     *phase=float(s.num)/s.den;
     *ratio=s.ratio;
     *analyze=s.analyze;
@@ -17,7 +57,7 @@ extern "C" int step_at(int slot, unsigned cap, unsigned id, int arrival, int val
 #ifdef KFG_P4_CONTROL
     *slow=0;
 #else
-    *slow=clock.longPair(s,90);
+    *slow=clock.longPair(s,panel());
 #endif
     switch(s.phase) {
         case KfgForecast::Phase::Bridge:return 'B';
@@ -33,12 +73,16 @@ extern "C" int step_at(int slot, unsigned cap, unsigned id, int arrival, int val
 // contain sample-and-hold axes in display order, never game motion labels.
 extern "C" float intent_at(int tick, int last, int interval, char mode,
                            float phase, int valid, const float *stats, const float *pad) {
+#ifdef KFG_PANEL_CLOCK
+    if(mode=='P')phase=KfgForecast::horizon(current);
+#endif
     static KfgIntent intent;
-    constexpr uint64_t dt=11111111;
+    const uint64_t dt=1000000000ull/panel();
     auto now=(tick+1000)*dt, b=(last+1000)*dt, a=b-interval*dt;
     intent.sample(now,{{pad[0],pad[1],pad[2],pad[3]},pad[4],pad[5]});
     if(valid)
         intent.observe(a,b,stats[6],stats[7],stats[20],stats[21],stats[0]==1,stats[3]==0,stats[4],stats[5]);
+    if(freshField)return 0;
     if(mode=='B')return intent.correction(b,now,phase,false);
     if(mode=='S'||mode=='P')return intent.correction(a,b,phase,mode=='P');
     return 0;
