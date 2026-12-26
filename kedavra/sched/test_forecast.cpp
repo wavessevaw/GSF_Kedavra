@@ -204,15 +204,15 @@ int main(){
                 if(k==1){
                     assert(step.phase==P::Settle);
                     if(id==4 && span<5){
-                        assert(b.den==3*span && b.num==3*span-4);
-                        assert(step.den==3*span && step.num==3*span-2);
+                        assert(b.den==30*span && b.num==30*span-40);
+                        assert(step.den==30*span && step.num==30*span-20);
                     }else assert(b.num==span-2 && b.den==span);
                 }
                 if(k==2)assert(step.phase==P::Native);
             }
         }
         x.reset();
-        assert(!x.entering && x.projected<0);
+        assert(!x.residual && !x.reached && x.projected<0);
     }
     {
         F x;
@@ -262,6 +262,35 @@ int main(){
         assert(!x.aperture(fit,90));
         x.reset();
         assert(!x.slip && !x.aperture(fit,90));
+    }
+    // A long unpredictable interval after a 2-slot carry must neither
+    // extrapolate beyond half a pair nor use one large catch-up step.
+    for(unsigned old: {2u,3u,4u,5u}){
+        for(unsigned gap: {3u,4u,5u}){
+            F x;
+            auto pan=good;
+            pan.turn=true;
+            const unsigned times[]={0,3,6,9,9+old,9+old+gap,12+old+gap};
+            unsigned k=0;
+            double prior=0;
+            for(unsigned t=0;t<times[6];++t){
+                auto before=x.anchor;
+                auto s=t==times[k]?x.arrive(k+1,t,45,90,k>0,k>=2?pan:F::Pair{}):
+                                    x.held(k,t,45,90,pan);
+                if(t==times[k])++k;
+                if(t<times[4]+2)continue;
+                assert(s.phase!=P::Repeat);
+                double pos=x.anchor;
+                if(s.phase==P::Carry)pos=before;
+                if(s.phase==P::Project){
+                    assert(s.ratio<=.5f);
+                    pos+=x.span*double(s.ratio);
+                }else if(s.generated())pos-=x.span*(1.-double(s.num)/s.den);
+                if(t>times[4]+2)assert(pos>prior+.29 && pos<prior+1.334);
+                if(t==times[5]+2)assert(pos==times[5]);
+                prior=pos;
+            }
+        }
     }
     f.reset();
     assert(f.held(18,53,30,90,good).phase==P::Repeat);

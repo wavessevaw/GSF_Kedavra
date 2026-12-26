@@ -29,9 +29,13 @@ struct KfgForecast {
     int64_t anchor=0, last=-1;
     unsigned sustained=0,span=0,delay=0,misses=0,slow=0,slowWarp=0,cooldown=0;
     bool due=false,lateSeen=false,primed=false;
-    // A one-slot increase in delay must not reconstruct the projection
-    // we just displayed. Spread it over Bridge, Settle and the real frame.
-    bool entering=false;
+    // Position already reached by the last camera projection and
+    // residual at the next real arrival, in tenths of a display slot.
+    // Store the partial step after a carry as well as a full projection.
+    int reached=0, residual=0;
+    unsigned split(unsigned position,int weight) const {
+        return unsigned(30*int(position)+weight*residual);
+    }
     // Misses in the last four real intervals. Never build a frame queue.
     unsigned slip=0;
     int64_t projected=-1;
@@ -44,7 +48,6 @@ struct KfgForecast {
         else if(shutterPause)--shutterPause;
         unevenSeen=uneven;
     }
-    unsigned transition=0; // previous step, in half slots
     uint64_t late=0,skipped=0,quiet=0,refused=0,throttles=0;
     uint64_t queuedBridges=0;
     uint64_t bridges=0,settles=0,projects=0,duplicates=0,expired=0,queued=0;
@@ -61,7 +64,7 @@ struct KfgForecast {
     }
     void reset() {
         id=0; sustained=span=delay=misses=slow=slowWarp=cooldown=0;
-        projected=-1;entering=false;slip=0;transition=0;shutterPause=0;
+        projected=-1;reached=residual=0;slip=0;shutterPause=0;
         anchor=0;last=-1;due=lateSeen=primed=false;
     }
     void pressure(unsigned &streak) {
@@ -95,7 +98,7 @@ struct KfgForecast {
         unsigned before=span,previousDelay=delay;
         bool justProjected=slot>0 && projected==slot-1;
         projected=-1;
-        entering=false;
+        residual=0;
         bool pending=due;
         span=(id && source>id && adjacent && slot>anchor && slot-anchor<=5)?
             unsigned(slot-anchor):0;
@@ -153,21 +156,19 @@ struct KfgForecast {
                 return {Phase::Repeat,0,1,1.f,true};
             }
             s.phase=Phase::Bridge;
-            // The previous forecast already reached slot-2. At the
-            // old phase the new pair would show that instant again.
-            // Advance 2/3, 2/3, 2/3 of a slot to reach the new real
-            // endpoint on its original deadline. No source is queued.
-            entering=hz>=85 && cap*2>=hz && previousDelay==1 && delay==2 &&
-                     justProjected && span>=3;
+            // The previous slot would normally show (span - 3).
+            // A new delay can put us ahead of that position. A short
+            // projection followed by a five-slot gap leaves us behind.
+            // Close either error over Bridge, Settle, Native in thirds,
+            // reaching the exact real endpoint on its original deadline.
+            if(hz>=85 && cap*2>=hz && delay==2 && justProjected && span>=3)
+                residual=std::clamp(reached-10*int(span-3),-10,10);
             s.num=span-delay;s.den=span;
-            // Prior presentation time is previousAnchor + elapsed.
-            // Close the remaining distance in three equal steps. The
-            // late projection can be shorter than one display interval.
-            if(entering){
-                unsigned factor=transition==1?6:3;
-                s.num=factor*s.num+2;s.den*=factor;
-            }
-            s.ratio=std::clamp(float(span)/float(before),.5f,2.f);
+            if(residual){s.num=split(s.num,2);s.den*=30;}
+            // Confirm checks this candidate on the new real pair.
+            // A 2 -> 5 gap needs a 2.5x trial even at constant speed.
+            s.ratio=pan && before==2 && span==5?2.5f:
+                std::clamp(float(span)/float(before),.5f,2.f);
             ++bridges;
         }
         lateSeen=false;
@@ -189,10 +190,7 @@ struct KfgForecast {
                 if(ordered)++queued;
                 ++settles;
                 unsigned n=unsigned(span-delay+age);
-                if(entering){
-                    unsigned factor=transition==1?6:3;
-                    return {Phase::Settle,factor*n+1,factor*span};
-                }
+                if(residual)return {Phase::Settle,split(n,1),30*span};
                 return {Phase::Settle,n,span};
             }
             due=false;
@@ -224,13 +222,11 @@ struct KfgForecast {
         // Leave room for one more step without ever exceeding half
         // that displacement, even on a five-slot miss.
         if(hz>=85 && nominal==2 && delay==2 && span==2 && pair.turn)
-            horizon=elapsed==1?.40f:.50f;
+            horizon=elapsed==1?.35f:.50f;
         if(3*elapsed>2*ticks || !usable(pair))return repeat;
-        // The extra half-pair on a 3→4 miss reaches 1.5 slots,
-        // not 2. Only a full step can coincide with the next bridge.
-        if(pair.turn && span>=unsigned(age) && !slow && !slowWarp){
+        if(pair.turn && !slow && !slowWarp && horizon<=.5f){
             projected=slot;
-            transition=span==3 && elapsed==2 ? 1u : 2u;
+            reached=int(horizon*float(span)*10.f+.5f);
         }
         ++projects;
         // Keep the conservative horizon for unmodelled motion. Only

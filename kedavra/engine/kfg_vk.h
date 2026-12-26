@@ -36,7 +36,7 @@ typedef struct kfg_vk {
 	VkPipelineLayout layout;
 	VkPipeline pipelines[KFG_SHADER_COUNT];
 #ifdef KFG_TEST_VARIANTS
-    VkPipeline specialized[5];
+    VkPipeline specialized[6];
 #endif
 	VkDescriptorPool dpool;
 	VkSampler sampler;

@@ -258,7 +258,7 @@ int kfg_vk_init(kfg_vk *vk, const char *spv_dir, bool validation)
 #ifdef KFG_TEST_VARIANTS
         if(i==KFG_SHADER_WARP) {
             VkSpecializationMapEntry entry={0,0,sizeof(uint32_t)};
-            for(uint32_t key=1;key<=5;++key){
+            for(uint32_t key=1;key<=sizeof(vk->specialized)/sizeof(vk->specialized[0]);++key){
                 VkSpecializationInfo data={1,&entry,sizeof(key),&key};
                 cpci.stage.pSpecializationInfo=&data;
                 VKCHECK(vkCreateComputePipelines(vk->device,VK_NULL_HANDLE,1,&cpci,NULL,&vk->specialized[key-1]));
@@ -325,7 +325,7 @@ void kfg_vk_destroy(kfg_vk *vk)
 	for (int i = 0; i < KFG_SHADER_COUNT; i++)
 		vkDestroyPipeline(vk->device, vk->pipelines[i], NULL);
 #ifdef KFG_TEST_VARIANTS
-    for(int i=0;i<5;i++)vkDestroyPipeline(vk->device,vk->specialized[i],NULL);
+    for(size_t i=0;i<sizeof(vk->specialized)/sizeof(vk->specialized[0]);i++)vkDestroyPipeline(vk->device,vk->specialized[i],NULL);
 #endif
 	vkDestroyPipelineLayout(vk->device, vk->layout, NULL);
 	vkDestroyDescriptorSetLayout(vk->device, vk->dsl, NULL);

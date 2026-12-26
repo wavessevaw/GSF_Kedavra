@@ -25,6 +25,9 @@ def run(root, model, scene, rate, frames, bank):
     y,x,grid,index=bank
     if rate=='jitter':
         ticks=[0,2,5,9,12,14,16,20,25]
+    elif rate=='late':
+        # Follow a two-slot carry with a five-slot gap, then recover.
+        ticks=[0,2,5,9,12,14,16,21,24,26]
     else:
         ticks=list(range(0,len(frames),int(90/float(rate))))
     d=root/model
@@ -52,6 +55,10 @@ def run(root, model, scene, rate, frames, bank):
         out.writerow('tick mode delay tl bl tr br position spread'.split())
         out.writerows(rows)
     step=np.diff([r[-2] for r in rows])
+    if rate=='late':
+        # Four independently tracked quadrants. No two-step catch-up
+        # on this constant-speed pan, including when a real returns.
+        assert np.all((step>0) & (step<1.5)),step
     print(model,scene,rate,len(step),'stalls',sum(step<=0),'backsteps',sum(step<0),
         'RMS',round(float(np.sqrt(((step-1)**2).mean())),5),
         'spread',round(float(np.mean([r[-1] for r in rows])),5),flush=True)
@@ -62,5 +69,5 @@ if __name__=='__main__':
         frames=np.memmap(root/'low'/(scene+'.raw'),dtype=np.uint8,mode='r').reshape((-1,*shape))
         bank=poses(root,scene,len(frames))
         for model in sys.argv[2:]:
-            for rate in (['45','30','22.5','jitter'] if scene=='orbit' else ['45']):
+            for rate in (['45','30','22.5','jitter','late'] if scene=='orbit' else ['45']):
                 run(root,model,scene,rate,frames,bank)

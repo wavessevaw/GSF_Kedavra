@@ -4,7 +4,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "kfg_common.glsl"
 
-// Gamescope caches the five variants via specialization 0. Standalone
+// Gamescope caches the six variants via specialization 0. Standalone
 // tools without specialization data derive both predicates from flags.
 layout(constant_id=0) const uint warpVariant=0u;
 bool bridgePhase(){
@@ -448,7 +448,9 @@ void main() {
     }
     float unit=(u_flags&KFG_FLAG_SCRGB)!=0?max(1.,kfg_luma(abs(b))):1.;
     vec4 lens=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0);
-    if((u_flags&KFG_FLAG_EXPOSE_REAL)!=0){
+    // Do not reserve the full reprojection register set for a real
+    // frame. Unspecified pipelines retain the dynamic path for tests.
+    if(warpVariant==6u || (warpVariant==0u && (u_flags&KFG_FLAG_EXPOSE_REAL)!=0)){
         imageStore(dst,ip,vec4(exposeReal(p,b,unit,lens),1));return;
     }
     bool trackedTurn=(phaseLevel==1 || !bridge || meta.w<0.) && dot(lens.xy,lens.xy)>1.;
