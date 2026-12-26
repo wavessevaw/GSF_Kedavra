@@ -221,6 +221,19 @@ float foreground(vec2 pos,float unit){
     }
     return 1.-smoothstep(.085*unit,.265*unit,total);
 }
+// A screen-fixed hairline has an unchanged centre, a steady
+// neighbour along it and contrast across BOTH sides. A flat patch
+// that merely repeats at the old coordinate fails that last test.
+bool fixedStroke(ivec2 p,float unit){
+    vec3 a=here(0,p);
+    for(int k=0;k<2;k++){
+        ivec2 off=k==0?ivec2(2,0):ivec2(0,2);
+        if(min(diff(a,here(0,safe(p-off))),diff(a,here(0,safe(p+off))))>.075*unit &&
+           min(diff(a,here(1,safe(p-off))),diff(a,here(1,safe(p+off))))>.075*unit)
+            return strokeAt(p,unit);
+    }
+    return false;
+}
 bool pinned(vec2 p,float unit) {
     ivec2 at=safe(ivec2(round(p)));
     if(diff(here(0,at),here(1,at))>=.003*unit)return false;
@@ -315,7 +328,7 @@ vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
                 vec2 va=p+u_t*offset,vb=va-offset;
                 if(inside(va) && inside(vb) && !covered(va) && !covered(vb)){
                     float next=patchError(va,vb,unit);
-                    if(next+.065*unit<.74*patchError(q0,q1,unit)){
+                    if(next+.095*unit<.55*patchError(q0,q1,unit)){
                         q0=va;q1=vb;span=offset;
                     }
                 }
@@ -325,13 +338,26 @@ vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
     vec3 x=turnSample(0,q0,h);
     vec3 y=turnSample(1,q1,h);
     float err=diff(x,y);
+    // Transport the whole camera layer. In particular a repeated
+    // colour at p must not punch through two matched displaced rays.
+    if(change<.003*unit && fixedStroke(ip,unit))return hold;
+    if(speed>8. && err<.09*unit){
+        bool lockScreen=slowLayer && change<.11*unit && stablePatch(ip,unit);
+        if(lockScreen && diff(hold,y)>.09*unit){
+            // A whole stripe can land on the same colour one period
+            // away. Check the motion on either side outside this block.
+            vec2 side=vec2(-span.y,span.x)*(clamp(speed,18.,30.)/speed);
+            if(follows(p+side,span)+follows(p-side,span)>1.35)lockScreen=false;
+        }
+        if(!lockScreen)return bridge?mix(x,y,u_t):y;
+    }
     // With appreciable exposure, subtexel precision no longer picks
     // the better endpoint. Avoid a 4x4 decision or a per-texel phase
     // reversal on scenery. Still suppress an occluded background.
     if(dot(h,h)>.32 && speed>24.){
-        if(change<.003*unit && strokeAt(ip,unit))return hold;
+
         float at=slowLayer?foreground(p,unit):0.;
-        if(slowLayer && at>.70 && change<.08*unit)return hold;
+        if(slowLayer && at>.70 && change<.08*unit && stablePatch(ip,unit))return hold;
         if(err<.06*unit)return bridge?mix(x,y,u_t):y;
         float hideX=foreground(q0,unit),hideY=foreground(q1,unit);
         if(at>.55 && max(hideX,hideY)>.5 && slowLayer)return hold;
@@ -353,11 +379,10 @@ vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
         float ends=follows(q0,span)+follows(q1,span);
         float around=follows(p,span)+follows(p+side,span)+follows(p-side,span);
         bool scenery=ends>1.3 && around>1.3;
-        bool stroke=change<.003*unit && pinned(p,unit);
-        if(!scenery || stroke){
+        if(!scenery){
             float cost=patchError(q0,q1,unit);
             float split=colourDelta(x,y);
-            if(cost>.137*unit || slowLayer || stroke || (sameTone && split>.25*unit && err>.26*unit)){
+            if(cost>.137*unit || slowLayer || (sameTone && split>.25*unit && err>.26*unit)){
                 float stay=foreground(p,unit);
                 if(sameTone && slowLayer && stay>.48 && (change<.075*unit || err>.14*unit)){
                     if(!bridge || change<.003*unit || change>.11*unit)return hold;
@@ -386,7 +411,7 @@ vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
                     }
                     if(fixedPatch){
                         float conflict=max(diff(a,l),diff(b,r));
-                        if(conflict>.085*unit && (stay>.68 || stroke))return hold;
+                        if(conflict>.085*unit && stay>.68)return hold;
                         if(stay>.72 && (err>.15*unit || (slowLayer && diff(hold,y)>.055*unit)))return hold;
                     }
                 }
