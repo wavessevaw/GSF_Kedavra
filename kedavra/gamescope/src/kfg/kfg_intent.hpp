@@ -215,7 +215,7 @@ struct KfgIntent {
     // A timing change is only useful for a *change* in stick speed.
     // Integrate over displayed time, not the most recent raw axis alone.
     // Bound the less certain early estimate more tightly than a measured fit.
-    float pulseCorrection(Ns a,Ns b,float phase,bool project) {
+    float pulseCorrection(Ns a,Ns b,float phase,bool project,bool live) {
         if(pulse.level==0)return 0;
         auto segment=[&](Ns l,Ns r,float &out) {
             Pad u{},q{};
@@ -234,7 +234,9 @@ struct KfgIntent {
             float now=pulse.along(p);
             float side=std::abs(pulse.dx*p.axis[1]-pulse.dy*p.axis[0]);
             float brake=0;
-            if(continuous && !aiming && !firing && back(0).stamp>=b &&
+            // Do not apply a fresh edge to an older *buffered* view.
+            // There only time-aligned input may shorten the projection.
+            if(live && continuous && !aiming && !firing && back(0).stamp>=b &&
                back(0).stamp-b<=52*ms && side<.10f &&
                std::abs(p.axis[2])<.20f && std::abs(p.axis[3])<.20f &&
                now<.12f*pulse.level)
@@ -263,12 +265,12 @@ struct KfgIntent {
     // Signed scalar sent through the warp's otherwise unused cut_threshold.
     // Projection: negative fractional horizon change. Interpolation:
     // correction to the linear phase. Zero leaves visual timing unchanged.
-    float correction(Ns a,Ns b,float phase,bool project) {
+    float correction(Ns a,Ns b,float phase,bool project,bool live=false) {
         if(!count || !lastPair || a>=b ||
            b-a>80*ms || a<blockedUntil || !(phase>0 && phase<1) ||
            (project?lastPair!=b:(lastPair!=a && lastPair!=b)) ||
            back(0).stamp-lastPair>85*ms)return 0;
-        if(use.confidence<.15f)return pulseCorrection(a,b,phase,project);
+        if(use.confidence<.15f)return pulseCorrection(a,b,phase,project,live);
         auto mean=[&](Ns l,Ns r,float &v){
             Pad u[2]{};
             if(!average(l,r,use.lag,u[0],u[1]))return false;

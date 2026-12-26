@@ -69,18 +69,37 @@ def run(which,model):
         _,k,j,mode,*_=line.split()
         k,j=int(k),int(j)
         prev=views[ticks[j]] if mode=='N' else views[ticks[j-1]] if mode=='C' else prev if mode=='R' else next(pixels)
-        yield k,mode,prev,changes.get(k,0.),int(line.split()[4])
+        yield k,mode,prev,changes.get(k,0.),int(line.split()[4]),float(line.split()[5])
     assert next(pixels,None) is None
     out.unlink()
 
 def metrics():
     lastA=lastB=0
+    direct={}
+    bridge_delta={}
     for a,b in zip(run('baseline',control),run(variant,test),strict=True):
-        k,mode,A,_,delay=a
+        k,mode,A,_,delay,phase=a
         assert b[:2]==a[:2]
-        _,_,B,delta,_=b
+        _,_,B,delta,other_delay,other_phase=b
+        assert delay==other_delay
+        direct[k]=(mode,delta)
         same=np.array_equal(A,B)
-        if not delta and mode!='R':assert same,(key,k)
+        # A braked projection can change the next pair's two recovery
+        # phases. Validate causality, sign and the exact 2:1 carry, then
+        # require pixel identity at equal timing, even on a recovery pair.
+        shift=other_phase-phase
+        if shift:
+            assert variant=='active' and mode in ('B','S') and shift<0,(key,k,shift)
+            bridge=k if mode=='B' else k-1
+            prev_mode,brake=direct[bridge-1]
+            assert prev_mode=='P' and brake<0,(key,k,brake)
+            if mode=='B':
+                bridge_delta[k]=shift
+            else:
+                assert delay==2 and abs(2*shift-bridge_delta[bridge])<.00004,(key,k)
+        if not delta and not shift and mode!='R':assert same,(key,k)
+        if variant=='unrelated':assert same and not shift
+        if mode in ('C','N'):assert not delta and not shift
         if ads and 100<=k<=116:assert not delta
         if variant=='unrelated':assert not delta
         if mode in ('N','R','C'):

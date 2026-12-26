@@ -165,19 +165,23 @@ float patchLuma(int slot,vec2 at){
                      textureLod(s_samplers[slot],at+vec2(d.x,-d.y),0).rgb+
                      textureLod(s_samplers[slot],at+vec2(-d.x,d.y),0).rgb)*.25);
 }
-bool distribution(uint lid) {
+bool distribution(uint lid,float scale) {
     if(lid<4u)panEvidence[lid]=0;
     barrier();
     vec2 p=(vec2(lid%8u,lid/8u)+.5)*.125;
-    vec2 q=p+cameraAt(p*vec2(u_srcSize),
-        texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw,
-        texelFetch(s_samplers[3],ivec2(3,0),0),
-        texelFetch(s_samplers[3],KFG_LENS_TEXEL,0))/vec2(u_srcSize);
-    for(int i=0;i<2;++i){
-        vec2 shift=i==0?vec2(0.):vec2(.018,-.015);
-        if(all(lessThan(abs(q+shift-.5),vec2(.495)))){
-            float l=patchLuma(1,p+shift);
-            float err=abs(l-patchLuma(0,q+shift)),zero=abs(l-patchLuma(0,p+shift));
+    vec4 lens=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0);
+    lens.xy*=scale;
+    lens.w*=scale*scale;
+    vec2 velocity=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw*scale;
+    vec4 gradient=texelFetch(s_samplers[3],ivec2(3,0),0)*scale;
+    for(int i=0;i<(scale==1.?2:4);++i){
+        vec2 shift=i==0?vec2(0.):i==1?vec2(.018,-.015):
+                   i==2?vec2(-.023,.022):vec2(.023,.037);
+        vec2 sampleAt=p+shift;
+        vec2 q=sampleAt+cameraAt(sampleAt*vec2(u_srcSize),velocity,gradient,lens)/vec2(u_srcSize);
+        if(all(lessThan(abs(q-.5),vec2(.495)))){
+            float l=patchLuma(1,sampleAt);
+            float err=abs(l-patchLuma(0,q)),zero=abs(l-patchLuma(0,sampleAt));
             if(err<.032 && 1.75*err+.009<zero){
                 atomicAdd(panEvidence[((lid/4u)&1u)+(lid/32u)*2u],1u);
                 break;
@@ -216,8 +220,20 @@ void confirm(ivec2 block){
         float gain=turnGain(lid,supported);
         vec2 lens=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).xy;
         if(dot(lens,lens)>4. && gain==1.){
-            bool distributed=distribution(lid);
-            supported=supported || distributed;
+            // The interval hypothesis can fail the point-sampled
+            // residual on periodic textures. Verify its projected
+            // neighbourhoods as well, requiring all four quadrants.
+            // Every lane executes the same shared-memory barriers.
+            bool timed=false;
+            if(u_lambda>=.5 && u_lambda<=2.5 && u_lambda!=1.){
+                timed=distribution(lid,u_lambda);
+                barrier();
+            }
+            if(timed)gain=u_lambda;
+            else{
+                bool distributed=distribution(lid,1.);
+                supported=supported || distributed;
+            }
         }
         if(lid==0u){
             // A negative second moment marks a verified turn, including

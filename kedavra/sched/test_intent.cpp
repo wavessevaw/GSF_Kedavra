@@ -118,7 +118,10 @@ int main(){
             auto next=z;
             next.sample(at(7),held);
             next.sample(at(8),change);
-            return next.correction(at(4),at(6),.5f,true);
+            // A release at tick 8 is not evidence that an older buffered
+            // image should already have been stationary.
+            assert(next.correction(at(4),at(6),.5f,true,false)==0);
+            return next.correction(at(4),at(6),.5f,true,true);
         };
         assert(edge({})<-.35f);
         assert(edge({{-.60f*dir,0,0,0}})<-.70f);

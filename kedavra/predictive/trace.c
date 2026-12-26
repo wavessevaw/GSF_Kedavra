@@ -42,9 +42,9 @@ int main(int argc, char **argv){
             float pad[6];
             for(int i=0;i<6;i++)if(fscanf(axes,"%f",&pad[i])!=1)return 9;
             adjustment=intent_at(tick,last,prev,mode,ph,valid,st,pad);
-            fprintf(stderr,"ADJUST %d %c %.6f\n",tick,mode,adjustment);
         }
         adjustment=set_timing(adjustment);
+        if(axes)fprintf(stderr,"ADJUST %d %c %.9g\n",tick,mode,adjustment);
         int expose=display && valid && prev>=2 && prev<=5 && turn && !st[0] && st[3]>0 &&
             fmaxf(fabsf(st[6]),fabsf(st[7]))>=8.f*prev;
         kfg_plan p;

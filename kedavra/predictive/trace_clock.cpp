@@ -84,6 +84,11 @@ extern "C" float intent_at(int tick, int last, int interval, char mode,
         intent.observe(a,b,stats[6],stats[7],stats[20],stats[21],stats[0]==1,stats[3]==0,stats[4],stats[5]);
     if(freshField)return 0;
     if(mode=='B')return intent.correction(b,now,phase,false);
+#ifdef KFG_PANEL_CLOCK
+    if(mode=='S'||mode=='P')return intent.correction(a,b,phase,mode=='P',
+        clockModel.delay==1 && clockModel.span==2);
+#else
     if(mode=='S'||mode=='P')return intent.correction(a,b,phase,mode=='P');
+#endif
     return 0;
 }

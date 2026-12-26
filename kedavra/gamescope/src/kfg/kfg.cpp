@@ -1282,7 +1282,7 @@ namespace kfg
             float shift=0;
             if(!freshField && !fc.cooldown && !fc.slow && !fc.slowWarp && !fc.misses)
                 shift=s.intent.correction(start->ulLatchNs,end->ulLatchNs,
-                    KfgForecast::horizon(step),step.phase==Phase::Project);
+                    KfgForecast::horizon(step),step.phase==Phase::Project,fc.delay==1 && fc.span==2);
             plan.pass[plan.n-1].params.cut_threshold=fc.retime(step,shift);
             if(expose && fc.span>=2)
                 plan.pass[plan.n-1].params.radius=KfgForecast::shutterTicks(fc.span,hz);
