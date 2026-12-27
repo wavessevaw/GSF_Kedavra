@@ -45,6 +45,8 @@ layout(binding = 0, scalar) uniform kfg_params_t {
 // centre (xy forward, zw backward, pixels), texels 2 and 3 = forward and backward gradients
 // (x: xy, y: zw, pixels per half image).
 #define KFG_CURVE_TEXEL ivec2(4, 0)
+#define KFG_LENS_TEXEL ivec2(5, 0)
+#define KFG_FIT_TEXEL ivec2(6, 0)
 #define KFG_GLOBAL_TEXEL ivec2(1, 0)
 
 float kfg_luma(vec3 c)
@@ -92,4 +94,29 @@ vec4 kfg_global_at(int slot, vec2 pix)
 	vec4 mf = texelFetch(s_samplers[slot], KFG_GLOBAL_TEXEL + ivec2(1, 0), 0);
 	vec4 mb = texelFetch(s_samplers[slot], KFG_GLOBAL_TEXEL + ivec2(2, 0), 0);
 	return c + vec4(dot(mf.xy, u), dot(mf.zw, u), dot(mb.xy, u), dot(mb.zw, u));
+}
+
+// Evaluate both rays directly. k = tan(theta)^2. The cubic expansion
+// of tan(t*atan(sqrt(k))) / sqrt(k) avoids a per-pixel angle solve.
+// The fitted map is H = I + D in homogeneous coordinates. For a
+// tilted orbit include the similarity part of D and integrate both
+// endpoints with the same second order fractional power of H.
+// In particular t=0 is identity and t=1 is the measured transform.
+vec2 affine(vec2 a,vec2 x){return a.x*x+a.y*vec2(-x.y,x.x);}
+vec2 ray(vec2 at, vec2 c, vec2 lens, vec2 m, float t, float ih) {
+    if(length(m)>=2.){
+        vec2 axis=lens*inversesqrt(max(.01,dot(lens,lens)));
+        float b=.5*ih*dot(c,lens);
+        vec2 v=c+affine(m,at)+b*(at-axis*dot(at,axis));
+        float w=-dot(at,lens);
+        vec2 v2=affine(m,v)+w*c+b*(v-axis*dot(v,axis));
+        float h=.5*t*(t-1.)*ih;
+        float z=t*w-h*dot(v,lens);
+        return (t*v+h*v2-at*z)/max(.6,1.+z*ih);
+    }
+    float k=ih*ih*dot(c,lens);
+    float r=t*(1.+(t*t-1.)*(k/3.));
+    float v=dot(at,lens)*r;
+    vec2 transverse=at-lens*dot(at,lens)/max(.01,dot(lens,lens));
+    return (c*r+at*v+transverse*(.5*k*r*r/ih))/max(.6,1.-v*ih);
 }

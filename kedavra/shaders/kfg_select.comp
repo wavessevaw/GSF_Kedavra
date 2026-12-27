@@ -127,6 +127,43 @@ void repair(ivec2 p, vec2 c1, bool inBounds)
 	imageStore(dst, p, best);
 }
 
+// Solve the dominant background once per pair. Sample along the
+// perspective arc at both endpoints instead of testing a straight chord
+// against the repeating pattern. Reject stationary strokes, incoherent
+// pairs and occlusions so the ordinary bidirectional search can handle them.
+bool cameraBlock(ivec2 p, vec2 cpix, vec2 c1)
+{
+	vec4 lens = texelFetch(s_samplers[3], KFG_LENS_TEXEL, 0);
+	if (dot(lens.xy, lens.xy) <= 1.)
+		return false;
+	vec4 cam = texelFetch(s_samplers[3], KFG_FIT_TEXEL, 0);
+	float ih = 2./float(u_fullSize.x);
+	vec2 at = (cpix+.5-.5*vec2(u_fullSize))*ih;
+	float t = .5-.125*lens.z;
+	vec2 a = ray(at, cam.xy, lens.xy, cam.zw, t, ih);
+	vec2 b = ray(at, cam.xy, lens.xy, cam.zw, t-1., ih);
+	vec2 v = b-a;
+	vec2 qa = c1+.5*a, qb = c1+.5*b;
+	vec2 lo = min(qa,qb), hi = max(qa,qb);
+	bool border = any(lessThan(lo,vec2(0))) || any(greaterThanEqual(hi,vec2(lsize)));
+	float fit = 0., zero = 0.;
+	const vec2 offsets[5] = vec2[5](vec2(0),vec2(-1,-1),vec2(1,-1),vec2(-1,1),vec2(1,1));
+	for(int i=0; i<5; ++i) {
+		vec2 o = offsets[i];
+		fit += abs(kfg_tap(0,qa+o,lsize).r - kfg_tap(1,qb+o,lsize).r);
+		zero += abs(kfg_tap(0,c1+o,lsize).r - kfg_tap(1,c1+o,lsize).r);
+	}
+	float r = max(3.,.12*length(v));
+	bool fa = length(flow_at(cpix+a,u_dstSize).xy-v) < r;
+	bool fb = length(flow_at(cpix+b,u_dstSize).zw+v) < r;
+	if (zero < .035 || (!border && (fit >= 1.05*zero || fit > (fa && fb ? .40 : .27))))
+		return false;
+	if (border && !(fa || fb) && zero < .18)
+		return false;
+	imageStore(dst,p,vec4(v,.5,min(.019,fit*.2)));
+	return true;
+}
+
 void main()
 {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -148,6 +185,8 @@ void main()
 	vec2 cpix = vec2(4 * p) + vec2(1.5);   // block centre in pixels
 	vec2 c1 = vec2(2 * p) + vec2(0.5);     // same point in level-1 texels
 
+	if ((u_flags & KFG_FLAG_PAIR) != 0 && cameraBlock(p, cpix, c1))
+		return;
 	vec4 f = texelFetch(s_samplers[2], p, 0);
 	vec2 cand[12];
 	cand[0] = vec2(0.0);

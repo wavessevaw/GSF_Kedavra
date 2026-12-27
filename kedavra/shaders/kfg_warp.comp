@@ -87,6 +87,15 @@ float phaseWeight(vec4 sel, bool pair)
 	return w_b;
 }
 
+// The selected field describes the whole interval at its midpoint. Check
+// neighbouring vectors *before* selecting a single pixel by colour. On
+// repeated patterns the colour winner can oscillate from pixel to pixel.
+bool supports(vec2 v, vec2 expected, float radius2)
+{
+	vec2 e = v - expected;
+	return dot(e,e) < radius2;
+}
+
 void main()
 {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -174,7 +183,34 @@ void main()
 	// Only a threshold is needed: avoid three square roots per output pixel.
 	vec2 d10 = s00.xy - s10.xy, d01 = s00.xy - s01.xy, d11 = s00.xy - s11.xy;
 	float spread2 = max(max(dot(d10, d10), dot(d01, d01)), dot(d11, d11));
-	if (spread2 < 4.0) {
+	// Project the two real endpoints from this output phase. No future
+	// extrapolation, extra history image or extra full-resolution pass.
+	bool project = false;
+	vec2 left = vec2(0), right = vec2(0);
+	if (pair && haveScreenPair) {
+		vec4 lens = texelFetch(s_samplers[3], KFG_LENS_TEXEL, 0);
+		if (dot(lens.xy, lens.xy) > 1.) {
+			vec4 camera = texelFetch(s_samplers[3], KFG_FIT_TEXEL, 0);
+			float ih = 2. / float(u_srcSize.x);
+			vec2 at = ((vec2(p)+.5)/sc - .5*vec2(u_srcSize))*ih;
+			float t = u_t - .5*u_t*(1.-u_t)*lens.z;
+			left = ray(at,camera.xy,lens.xy,camera.zw,t,ih);
+			right = ray(at,camera.xy,lens.xy,camera.zw,t-1.,ih);
+			vec2 expected = right - left;
+			float r2 = max(6.25, .0081*dot(expected,expected));
+			int n = int(supports(s00.xy,expected,r2)) + int(supports(s10.xy,expected,r2)) +
+			        int(supports(s01.xy,expected,r2)) + int(supports(s11.xy,expected,r2));
+			// Only one endpoint is observable at a leading border.
+			// A single matching vector there is sufficient.
+			vec2 qa = vec2(p) + sc*left, qb = vec2(p) + sc*right;
+			bool border = any(lessThan(min(qa,qb),vec2(0))) ||
+			              any(greaterThan(max(qa,qb),vec2(size-1)));
+			project = n >= 3 || (n >= 2 && !still_near) || (border && n >= 1);
+		}
+	}
+	if (project) {
+		sel = vec4(right-left, .5, 0.);
+	} else if (spread2 < 4.0) {
 		sel = mix(mix(s00, s10, fr.x), mix(s01, s11, fr.x), fr.y);
 	} else {
 		// Motion boundary: choose per pixel among the four neighbouring block motions by
@@ -242,7 +278,7 @@ void main()
 		}
 	}
 
-	if ((u_flags & KFG_FLAG_VARIABLE_INTERVAL) != 0 && pair && !still && spread2 > 16.0) {
+	if (!project && (u_flags & KFG_FLAG_VARIABLE_INTERVAL) != 0 && pair && !still && spread2 > 16.0) {
 		// Re-evaluate only a motion boundary. Project the current solution into
 		// each real endpoint and recover competing velocities from those surfaces.
 		vec2 q = (vec2(p) + 0.5) / sc;
@@ -281,7 +317,10 @@ void main()
 
 	// On a turn, a camera-following surface can lie off the straight chord
 	// between its real positions. Leave independent motion and stationary UI alone.
-	if (pair && !still && (u_flags & (KFG_FLAG_PQ | KFG_FLAG_SCRGB)) == 0 && dot(sel.xy, sel.xy) > 1.0) {
+	if (project && !still) {
+		pa = vec2(p) + sc * left;
+		pb = vec2(p) + sc * right;
+	} else if (pair && !still && (u_flags & (KFG_FLAG_PQ | KFG_FLAG_SCRGB)) == 0 && dot(sel.xy, sel.xy) > 1.0) {
 		vec2 curve = texelFetch(s_samplers[3], KFG_CURVE_TEXEL, 0).zw;
 		if (any(notEqual(curve, vec2(0.0)))) {
 			vec4 global = texelFetch(s_samplers[3], KFG_GLOBAL_TEXEL, 0);
@@ -298,6 +337,15 @@ void main()
 	bool ina = all(greaterThanEqual(pa, vec2(0.0))) && all(lessThan(pa, vec2(size)));
 	bool inb = all(greaterThanEqual(pb, vec2(0.0))) && all(lessThan(pb, vec2(size)));
 	float w_b = phaseWeight(sel, pair);
+	if (project && !still) {
+		// Prefer the sharper sampling lattice on coherent surfaces.
+		// Fractional offsets near .5 suppress high frequencies the most.
+		vec2 fa = fract(pa), fb = fract(pb);
+		float phase = dot(fa, 1.-fa) - dot(fb, 1.-fb);
+		w_b += u_t * (1.-u_t) * clamp(3.*phase, -1., 1.);
+		ina = ina && all(lessThanEqual(pa, vec2(size-1)));
+		inb = inb && all(lessThanEqual(pb, vec2(size-1)));
+	}
 	if (ina && !inb)
 		w_b = 0.0;
 	else if (inb && !ina)
@@ -336,7 +384,9 @@ void main()
 // Keep fast, mutually matching samples sharp only inside a coherent motion region.
 // Ambiguous motion, occlusions and noise retain the existing reconstruction.
 #ifndef KFG_EXPERIMENT_NO_BLUR
-	if (w_b > 0.1 && w_b < 0.9 && sel.w < 0.005 && spread2 < 1.0 && dot(sel.xy, sel.xy) > 1024.0)
+	if (project)
+		blur = 0.;
+	else if (w_b > 0.1 && w_b < 0.9 && sel.w < 0.005 && spread2 < 1.0 && dot(sel.xy, sel.xy) > 1024.0)
 		blur *= smoothstep(0.005, 0.03, dot(abs(ca.rgb - cb.rgb), vec3(1.0 / 3.0)));
 #endif
 	if (blur > 0.25 && !still) {

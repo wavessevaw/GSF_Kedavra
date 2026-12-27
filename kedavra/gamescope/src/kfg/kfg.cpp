@@ -4,6 +4,7 @@
 // KEDAVRA frame generation inside Gamescope. See kfg.hpp for the data flow.
 
 #include "kfg_native_cadence.hpp"
+#include "kfg_display.hpp"
 #include "kfg_present_match.hpp"
 #include "kfg_analysis_timing.hpp"
 #include "kfg_resource_policy.hpp"
@@ -279,6 +280,8 @@ namespace kfg
 	// Presented decisions waiting for their page flip (steamcompmgr -> KMS thread)
 	// and flipped rows waiting to be written (KMS thread -> steamcompmgr).
 	static std::mutex g_TraceMutex;
+	static KfgDisplay g_Display;
+	static uint64_t g_onTime = 0;
 	static KfgPresentMatch<TraceRow_t> g_InFlight;
 	static std::vector<TraceRow_t> g_Flipped;
 	// The trace file belongs to its own writer thread (TraceWriterMain): opening, writing,
@@ -1235,7 +1238,7 @@ namespace kfg
 			return;
 		const kfg_sched &q = s.sched;
 		std::string sTrace;
-        uint64_t flips, realFlips, genFlips, repeatFlips, unknownFlips, missedFlips, unevenFlips, cutFlips;
+        uint64_t flips, realFlips, genFlips, repeatFlips, unknownFlips, missedFlips, unevenFlips, cutFlips, onTime, displayNs;
 		{
 			std::scoped_lock lock( g_TraceMutex );
 			sTrace = g_sTraceOpen;
@@ -1243,6 +1246,7 @@ namespace kfg
             realFlips=flipReal.load(); genFlips=flipGen.load(); repeatFlips=flipRepeat.load();
             unknownFlips=flipUnknown.load(); missedFlips=flipMissed.load();
             unevenFlips=flipUneven.load(); cutFlips=flipCut.load();
+            onTime=g_onTime; displayNs=g_Display.last;
 		}
 		uint32_t asz[ 2 ] = { 0, 0 };
 		if ( s.uWidth )
@@ -1291,6 +1295,7 @@ namespace kfg
         fprintf(f, ",\"filtered_reuse\":%" PRIu64, s.filteredReuse);
         fprintf(f, ",\"flip_real\":%" PRIu64 ",\"flip_gen\":%" PRIu64 ",\"flip_repeat\":%" PRIu64 ",\"flip_unknown\":%" PRIu64 ",\"flip_missed\":%" PRIu64 ",\"flip_uneven\":%" PRIu64 ",\"flip_cut\":%" PRIu64,
             realFlips,genFlips,repeatFlips,unknownFlips,missedFlips,unevenFlips,cutFlips);
+        fprintf(f,",\"flip_ontime\":%" PRIu64 ",\"flip_ns\":%" PRIu64,onTime,displayNs);
         const bool srLive=s.srSelected && s.srCascadeActive && s.lastSrApp==s.uPaintAppID &&
             s.lastSrNs && ulNow-s.lastSrNs<250000000;
         fprintf(f, ",\"sr_active\":%s,\"focus_active\":%s",
@@ -2037,27 +2042,25 @@ namespace kfg
 
 	void OnPageFlip( uint64_t ulVBlankNs, uint32_t uSequence, const void *ctx, uint64_t presentID )
 	{
-		(void) uSequence;
 		std::scoped_lock lock( g_TraceMutex );
         g_ulFlips.fetch_add(1,std::memory_order_relaxed);
-        static uint64_t previousFlip, previousRefresh;
         auto matched = g_InFlight.take(ctx,presentID);
         if (!matched) {
             ++flipUnknown;
-            previousFlip = previousRefresh = 0;
+            g_Display={};
             return;
         }
-		TraceRow_t row = *matched;
-		row.ulFlipNs = ulVBlankNs;
-        if (previousFlip && ulVBlankNs > previousFlip && row.ulRefreshNs && previousRefresh == row.ulRefreshNs) {
-            double periods = double(ulVBlankNs - previousFlip) / row.ulRefreshNs;
-            if (periods < 20.0) {
-                flipMissed += uint64_t(std::max(0LL, std::llround(periods)-1));
-                if (std::abs(periods-1.0) > .25) ++flipUneven;
-            }
-        }
-        previousFlip = ulVBlankNs;
-        previousRefresh = row.ulRefreshNs;
+        TraceRow_t row = *matched;
+        row.ulFlipNs = ulVBlankNs;
+        const auto dt=g_Display.observe(ulVBlankNs,row.ulRefreshNs,uSequence);
+        flipMissed+=dt.missed;
+        if(!dt.regular)++flipUneven;
+        // Count the intersection, not the smaller of two marginal
+        // counters. A unique late flip and a regular repeated flip
+        // must never add up to one good presentation.
+        if(dt.regular && !row.cutRepeat && !row.unverified && !row.bBypass &&
+           (row.decision.show==KFG_SHOW_GEN || row.decision.show==KFG_SHOW_REAL))
+            ++g_onTime;
         if (row.cutRepeat) ++flipCut;
         if (row.bBypass || row.unverified) ++flipUnknown;
         else if (row.cutRepeat || row.decision.show == KFG_SHOW_REPEAT) ++flipRepeat;

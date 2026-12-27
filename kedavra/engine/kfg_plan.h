@@ -14,10 +14,11 @@
 //   me       L4 A,B               -> flow L4   (bidirectional)
 //   me       L3 A,B + flow L4     -> flow L3
 //   me       L2 A,B + flow L3     -> flow L2   (one vector pair per 4x4 pixels)
-//   stats    L2 A,B + flow L2     -> stats     (scene cut)
-// Per generated output at phase t:
+//   stats    L2 A,B + flow L2     -> stats     (scene cut and SDR camera fit)
+// Still once per pair (default path):
 //   select   L1 A,B + flow L2 + stats -> selection (4x4 blocks)
 //   repair   x2: selection -> selection (neighbour agreement, ping-pong between two fields)
+// Per generated output at phase t:
 //   warp     colour A,B + selection + stats -> output (full resolution)
 //
 // Above about 1.44x the Deck's pixel count the analysis runs on a frame scaled down to that
@@ -38,7 +39,7 @@ extern "C" {
 #endif
 
 #define KFG_LEVELS 4      // luma levels 1..4
-#define KFG_STATS_WIDTH 5
+#define KFG_STATS_WIDTH 7
 #define KFG_RING 4        // frames / pairs kept so delayed outputs can still use their pair
 #define KFG_MAX_SLOTS 12 // four-frame SR uses 12 of the shared 16 sampler slots
 #define KFG_MAX_PASSES 16
@@ -71,7 +72,7 @@ enum kfg_role {
 	KFG_ROLE_COLOR,     // source colour of a frame (host-owned, e.g. a compositor commit)
 	KFG_ROLE_LUMA,      // luma pyramid of a frame; level 1..4
 	KFG_ROLE_FLOW,      // bidirectional flow of a pair; level 2..4
-	KFG_ROLE_STATS,     // cut test, camera motion (texels 1-3), camera curvature (texel 4)
+	KFG_ROLE_STATS,     // cut test, camera motion (texels 1-3), curvature (4), verified camera (5-6)
 	KFG_ROLE_SELECT,    // selection field scratch (select and repair ping-pong)
 	KFG_ROLE_PAIR_SELECT, // a pair's selection field at mid-phase (ring-indexed like FLOW)
 	KFG_ROLE_OUTPUT,    // generated output (host-owned)
@@ -430,7 +431,14 @@ static inline void kfg_plan_analyze(kfg_plan *p, uint32_t w, uint32_t h, uint32_
 	x->params.src_size[0] = (int32_t)sz[2][0];
 	x->params.src_size[1] = (int32_t)sz[2][1];
 	x->params.cut_threshold = tune->cut_threshold;
-	x->params.dst_size[0] = 1;
+	x->params.flags = kfg_transfer_flags(tune->transfer);
+	if (prev_pair >= 0 && (uint32_t)prev_pair != pr && tune->camera_ratio > 0.0f && tune->transfer == KFG_TRANSFER_SDR) {
+		x->slots[3] = kfg_ref(KFG_ROLE_STATS, (uint32_t)prev_pair, 0);
+		x->nslots = 4;
+		x->params.t = tune->camera_ratio;
+		x->params.flags |= KFG_FLAG_TEMPORAL;
+	}
+	x->params.dst_size[0] = KFG_STATS_WIDTH;
 	x->params.dst_size[1] = 1;
 	x->groups[0] = 1;
 	x->groups[1] = 1;
