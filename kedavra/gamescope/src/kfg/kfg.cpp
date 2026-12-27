@@ -830,13 +830,16 @@ namespace kfg
         fprintf(f,",\"predict_us_sum\":%.1f,\"predict_us_last\":%.1f,\"predict_samples\":%" PRIu64,
             s.predictedUsSum,s.predictedUsLast,s.predictedSamples);
         const auto &fc=s.forecast;
+        fprintf(f,",\"motion_lock\":%u,\"motion_locks\":%" PRIu64 ",\"projection_checks\":%" PRIu64
+            ",\"projection_misses\":%" PRIu64 ",\"pulse_lead_samples\":%" PRIu64 ",\"motion_safety\":%" PRIu64,
+            fc.motion.fixed,fc.locks,fc.validated,fc.rejected,s.intent.leadSamples,fc.safetyTrips);
         fprintf(f,",\"predict_queued_bridge\":%" PRIu64 ",\"shutter_pause\":%u",fc.queuedBridges,fc.shutterPause);
         fprintf(f,",\"predict_queued_settle\":%" PRIu64,fc.queued);
         fprintf(f,",\"predict_bridge\":%" PRIu64 ",\"predict_settle\":%" PRIu64
             ",\"predict_project\":%" PRIu64 ",\"predict_duplicate\":%" PRIu64
             ",\"predict_expired\":%" PRIu64 ",\"predict_delay_slots\":%u",
             fc.bridges,fc.settles,fc.projects,fc.duplicates,fc.expired,fc.delay);
-        fprintf(f, ",\"predictive\":true,\"predictive_version\":8,\"predict_late\":%" PRIu64 ",\"predict_pressure\":%" PRIu64
+        fprintf(f, ",\"predictive\":true,\"predictive_version\":9,\"predict_late\":%" PRIu64 ",\"predict_pressure\":%" PRIu64
             ",\"predict_skipped\":%" PRIu64 ",\"predict_quiet\":%" PRIu64 ",\"predict_cut\":%" PRIu64
             ",\"predict_span\":%u,\"predict_cooldown\":%u",
             fc.late,fc.throttles,fc.skipped,fc.quiet,fc.refused,fc.span,fc.cooldown);
@@ -1035,7 +1038,8 @@ namespace kfg
 		if ( uAppID != s.uLastAppID )
 		{
 			s.uLastAppID = uAppID;
-            s.intent.turns=s.intent.braked=s.intent.retimed=0;
+            s.intent.turns=s.intent.braked=s.intent.retimed=s.intent.leadSamples=0;
+            s.forecast.locks=s.forecast.validated=s.forecast.rejected=s.forecast.safetyTrips=0;
 			s.bAutoInit = false;  // a new game starts Auto from scratch, without the old one's history
 			ResetHistory( s, "focus change" );
 		}
@@ -1248,6 +1252,13 @@ namespace kfg
             step=fc.held(s.ulPendingID,slot,cap,hz,prior);
         }
 
+        // The pad was sampled during this paint, after the last source latch.
+        // Generated and real presentations share the same bounded camera time.
+        const bool cameraOnly=expose && fc.allowLead(prior,hz) &&
+            s.nTransfer==KFG_TRANSFER_SDR && !freshField &&
+            (step.generated() || step.phase==Phase::Carry ||
+             (step.phase==Phase::Native && !s.bNewSource));
+        const float lead=s.intent.cameraLead(get_time_in_nanos(),s.ulGridPeriod,cameraOnly,fc.delay);
         auto &d=s.pending;
         d.content=slot;
         d.pos=slot*KFG_SCHED_SUB;
@@ -1284,6 +1295,7 @@ namespace kfg
                 shift=s.intent.correction(start->ulLatchNs,end->ulLatchNs,
                     KfgForecast::horizon(step),step.phase==Phase::Project,fc.delay==1 && fc.span==2);
             plan.pass[plan.n-1].params.cut_threshold=fc.retime(step,shift);
+            plan.pass[plan.n-1].params.flags|=kfg_late_camera(lead,fc.span);
             if(expose && fc.span>=2)
                 plan.pass[plan.n-1].params.radius=KfgForecast::shutterTicks(fc.span,hz);
             if(fc.longPair(step,hz))
@@ -1324,6 +1336,7 @@ namespace kfg
                 kfg_plan filter;
                 kfg_expose_output(&filter,s.uWidth,s.uHeight,
                     FrameIndex(s,past),FrameIndex(s,real),KfgForecast::shutterTicks(priorSpan,hz),s.nTransfer);
+                filter.pass[0].params.flags|=kfg_late_camera(lead,priorSpan);
                 RecordPlan(cmd,filter,r);
                 s.pLastShown=s.pOutput[s.uNextOutput].get();
                 s.uNextOutput^=1u;

@@ -8,7 +8,7 @@
 
 // All times are CLOCK_MONOTONIC nanoseconds. No controller coordinates
 // leave this process. Pulse can retime an observed camera
-// trajectory. It cannot start a turn, move a native image or issue input.
+// trajectory. A verified ray may advance at presentation. Raw real frames stay unmodified.
 struct KfgIntent {
     using Ns = uint64_t;
     static constexpr Ns ms = 1000000, lagStep = 11111111;
@@ -56,15 +56,40 @@ struct KfgIntent {
     } pulse;
     bool continuous=false;
     uint64_t turns=0;
+    // Display-space only. No raw control coordinates leave the process.
+    // Lead is in panel ticks, not in fractions of a variable length pair.
+    float lead=0;
+    uint64_t leadSamples=0;
+    float cameraLead(Ns now, Ns period, bool supported, unsigned delay) {
+        if(!supported || !count || !continuous || aiming || firing ||
+           !period || now<blockedUntil || now<back(0).stamp ||
+           now-back(0).stamp>period || now<lastPair || now-lastPair>6*period ||
+           (use.confidence>.15f && use.axis>=2)){
+            lead=0;return 0;
+        }
+        const Pad &p=back(0).pad;
+        float along=pulse.along(p);
+        float side=std::abs(pulse.dx*p.axis[1]-pulse.dy*p.axis[0]);
+        if(side>.13f || along<.12f || pulse.level<.25f ||
+           std::abs(p.axis[2])>.25f || std::abs(p.axis[3])>.25f){
+            lead=0;return 0;
+        }
+        // Only a corroborated, sustained view turn may consume a small
+        // part of a display tick. Retain margin for a sudden stop.
+        float target=std::clamp((delay==2?.32f:.14f)*along/pulse.level,0.f,delay==2?.44f:.20f);
+        lead+=std::clamp(target-lead,-.12f,.08f);
+        ++leadSamples;
+        return lead;
+    }
     unsigned trained=0;
     uint64_t retimed=0, braked=0;
 
     void clear() {
         // Preserve only aggregate counters for this Gamescope process.
         if(count || lastPair){
-            auto a=retimed,b=braked,c=turns;
+            auto a=retimed,b=braked,c=turns,d=leadSamples;
             *this=KfgIntent{};
-            retimed=a; braked=b; turns=c;
+            retimed=a; braked=b; turns=c; leadSamples=d;
         }
     }
     const Sample& back(unsigned i) const {

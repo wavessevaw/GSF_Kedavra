@@ -8,8 +8,9 @@
 // commits on arrival; extrapolate only when a display slot lacks a new commit.
 // Anchors are display slots rather than paints. No CPU wait and no FIFO drain.
 #define KFG_PANEL_CLOCK 1
+#define KFG_MOTION_LOCK 1
 struct KfgForecast {
-    static constexpr bool panel(unsigned hz) {return hz==60 || hz>=85;}
+    static constexpr bool panel(unsigned hz) {return hz==60 || hz==80 || hz>=85;}
     static constexpr bool tracks(unsigned hz,unsigned cap) {
         return panel(hz) && cap*2==hz;
     }
@@ -36,6 +37,72 @@ struct KfgForecast {
             return phase==Phase::Bridge || phase==Phase::Settle || phase==Phase::Project;
         }
     };
+    // Motion Lock. No queue of pictures. Keep a clock for the active turn
+    // and a one-interval, out-of-sample test of the camera forecast.
+    struct Motion {
+        unsigned fixed=0, coast=0, steady=0, loss=0;
+        bool verified=false, canPrime=false, starting=false, predicted=false, awaiting=false;
+        float vx=0,vy=0,error=0;
+        uint64_t issued=0;
+        static bool fit(const Pair &p){
+            return p.ready() && p.turn && !p.cut && !p.quiet &&
+                   p.x*p.x+p.y*p.y>=4 && p.lx*p.lx+p.ly*p.ly>=4;
+        }
+    } motion;
+    uint64_t locks=0, validated=0, rejected=0, safetyTrips=0;
+    // Evaluate a velocity only once a different real pair is complete.
+    // The slot count is measured, not inferred from the game's cap.
+    void checkForecast(const Pair &p){
+        auto &m=motion;
+        if(!m.awaiting || !p.ready() || p.seq==m.issued || !span)return;
+        m.awaiting=false;
+        if(p.cut)return;
+        float dx=p.x/span-m.vx,dy=p.y/span-m.vy;
+        float q=Motion::fit(p) ? (dx*dx+dy*dy)/std::max(1.f,m.vx*m.vx+m.vy*m.vy) : 1.f;
+        m.verified=q<.01f;
+        ++validated;
+        m.error+=.375f*(std::min(q,1.f)-m.error);
+        if(q>.09f){ ++rejected; m.loss=4; }
+        else if(m.loss)--m.loss;
+    }
+    void clockTurn(const Pair &p, bool eligible, bool pending, bool justProjected,
+                   unsigned previousDelay,unsigned before){
+        auto &m=motion;
+        if(!eligible || p.cut){m={};return;}
+        m.awaiting=m.predicted;
+        m.predicted=false;
+        const bool supported=Motion::fit(p);
+        if(!supported){
+            // Carry through a short loss of the fit. Retire an extra tick on
+            // quiet/unsupported motion, never on a camera projection.
+            if((m.fixed==2 || (previousDelay==2 && m.loss)) && !p.quiet && m.coast<3 && pending && span==2){
+                ++m.coast;m.fixed=delay=2;
+            }else m.fixed=0;
+            m.canPrime=false;m.steady=0;m.verified=false;
+            return;
+        }
+        m.coast=0;
+        if(!m.fixed){
+            // Acquire the extra display tick only before priming or when
+            // an actual missed shot has already left an empty interval.
+            bool startup=!primed && span>2;
+            m.fixed=(startup || (pending && previousDelay==2) || delay==2) ? 2 : 1;
+            ++locks;
+        }
+        m.canPrime=false;
+        if(m.fixed==1 && span>=3 && (m.loss || m.error>.04f || !justProjected)){
+            m.fixed=2;++safetyTrips;
+        }
+        // Never consume an extra tick by speeding through a moving view.
+        // On a recovered one-tick stream, stay short through the gesture.
+        delay=m.fixed;
+        if(m.fixed==2 && !pending && span==2 && primed){
+            // A new one-tick bridge is the only causal position.
+            m.fixed=delay=1;
+        }
+        if(before>=2 && referenceSpan && !m.loss)m.steady=std::min(16u,m.steady+1);
+        else m.steady=0;
+    }
     uint64_t id=0;
     int64_t anchor=0, last=-1;
     unsigned sustained=0,span=0,delay=0,misses=0,slow=0,slowWarp=0,cooldown=0;
@@ -86,7 +153,9 @@ struct KfgForecast {
         float k=float(span)/float(referenceSpan);
         auto norm=[](float x,float y){return x*x+y*y;};
         float speed=norm(p.x,p.y), lens=norm(p.lx,p.ly);
-        return speed>=16 && speed<=1600 && lens>=4 && lens<=2500 &&
+        // Bound angular motion per tick, including 3-slot LCD intervals.
+        const float span2=float(span)*span;
+        return speed>=16 && speed<=400*span2 && lens>=4 && lens<=625*span2 &&
             norm(p.x-k*reference.x,p.y-k*reference.y)<=.0121f*speed &&
             norm(p.lx-k*reference.lx,p.ly-k*reference.ly)<=.0225f*lens;
     }
@@ -94,7 +163,7 @@ struct KfgForecast {
     // pair. Visual braking is shared by the two projections in Warp.
     float previousProjection=0;
     static float horizon(const Step &s){
-        return s.phase==Phase::Project && s.ratio>0 && s.ratio<=.85f ?
+        return s.phase==Phase::Project && s.ratio>0 && s.ratio<=.97f ?
             s.ratio : float(s.num)/s.den;
     }
     float retime(const Step &s,float change) {
@@ -121,7 +190,12 @@ struct KfgForecast {
                delay==1 && !cooldown && !shutterPause && !slow && !slowWarp &&
                !misses && prior.ready() && !prior.turn && !prior.quiet;
     }
+    bool allowLead(const Pair &p,unsigned hz) const {
+        return motion.fixed==delay && delay && motion.steady>=2 && !motion.loss &&
+               motion.error<.025f && aperture(p,hz) && Motion::fit(p);
+    }
     void reset() {
+        motion={};
         id=0; sustained=span=delay=misses=slow=slowWarp=cooldown=0;
         fieldPause=0;lastCurrent=false;
         reference={};referenceSpan=0;previousProjection=0;
@@ -156,6 +230,7 @@ struct KfgForecast {
     }
     Step arrive(uint64_t source,int64_t slot,unsigned cap,unsigned hz,bool adjacent,
                 const Pair &prior) {
+        checkForecast(prior);
         unsigned before=span,previousDelay=delay;
         bool justProjected=slot>0 && projected==slot-1;
         projected=-1;
@@ -188,6 +263,16 @@ struct KfgForecast {
         slip=halfRate?((slip<<1)|unsigned(span>=3))&15u:0;
         const bool buffered=pan && (arm || (previousDelay==2 && (pending || span>=3)));
         if(sustained==3 || buffered)delay=2;
+        const bool seed=!before && !primed && halfRate && span>2 && motion.canPrime && !pending;
+        clockTurn(prior,halfRate,pending,justProjected,previousDelay,before);
+        if(seed){
+            // During startup, replace the usual native-then-hold by a
+            // hold while the first real flow is measured. Only a fitted
+            // moving camera gets a midpoint before the pending real.
+            motion.starting=true; delay=2; due=true; lateSeen=false;
+            return {Phase::Repeat,0,1,1.f,true};
+        }
+        motion.starting=false;
         if(span>0)delay=span==1?0u:std::min(delay,span);
         else primed=false;
         bool paired=span!=0;
@@ -248,6 +333,19 @@ struct KfgForecast {
         if(!id || id!=current || slot<=last || slot<=anchor)return repeat;
         last=slot;
         int64_t age=slot-anchor;
+        if(age==1 && !motion.awaiting && follows(pair)){
+            if(motion.loss)--motion.loss;
+            motion.error*=.875f;
+        }
+        checkForecast(pair);
+        if(!primed && !due && age==1 && !span && !cooldown)motion.canPrime=true;
+        if(motion.starting){
+            motion.starting=false;
+            if(age==1 && Motion::fit(pair)){
+                motion.fixed=2; ++locks;
+                primed=true;
+            }else delay=1;
+        }
         if(due) {
             // The final in-pair correction has two real endpoints. Its
             // producer is already ahead of the composite on this same
@@ -276,10 +374,18 @@ struct KfgForecast {
         // Only a continuously visible turn can bridge a two-tick source
         // followed by a four-tick miss. Stay below one pair, never chain.
         const bool extended=tracks(hz,cap) && span==2 && !shutterPause &&
-            !slow && !slowWarp && !misses && follows(pair);
+            !slow && !slowWarp && !misses && !motion.loss && motion.error<.06f && follows(pair);
         const bool slowSource=tracks(hz,cap) && nominal==2 && delay==1 && (span>=3 || extended) &&
                               pair.turn && pair.ready() && !slow && !slowWarp && !misses;
-        if(((hz>=85 || tracks(hz,cap)) && unsigned(age)<nominal) || elapsed>2 || (unsigned(age)>nominal && delay<2 && !slowSource))return repeat;
+        // An already late real pair can cover a third missing position
+        // without extrapolating beyond one measured displacement. Require
+        // consecutive camera fits, two successful projections, a checked
+        // velocity prediction and no display/GPU pressure. Never chain.
+        const bool third=elapsed==3 && slowSource && span>=3 && span<=5 &&
+            motion.fixed==1 && motion.steady>=2 && motion.verified && motion.error<.01f &&
+            !motion.loss && !shutterPause && projected==slot-1 &&
+            previousProjection*span>=1.8f && follows(pair);
+        if(((hz>=85 || tracks(hz,cap)) && unsigned(age)<nominal) || (elapsed>2 && !third) || (unsigned(age)>nominal && delay<2 && !slowSource))return repeat;
         // An input arriving after the nominal interval must span at
         // least age+1 slots. Only extrapolate the uncovered remainder.
         unsigned ticks=std::max(unsigned(age+1),nominal);
@@ -295,11 +401,26 @@ struct KfgForecast {
         // Without consecutive evidence, stay within half that movement.
         if(extended && elapsed==2 && projected!=slot-1)return repeat;
         if(!extended && span==2 && elapsed==2 && previousProjection>=.5f)return repeat;
-        if(extended)horizon=elapsed==1?.5f:.85f;
+        if(third)horizon=std::min(.97f,3.f/span);
+        else if(extended){
+            // A confirmed, steady pan can approach a full pair, never
+            // cross the next possible endpoint or feed a synthetic source.
+            const float limit=motion.fixed==1 && motion.steady>=2 &&
+                motion.error<.01f ? .97f : .85f;
+            horizon=elapsed==1?.5f:limit;
+        }
+        else if(motion.fixed && elapsed==2 && span==3 && !motion.loss &&
+                projected==slot-1 && !shutterPause && follows(pair))
+            horizon=2.f/3.f;
         else if(tracks(hz,cap) && nominal==2 && delay==2 && span==2 && pair.turn)
             horizon=elapsed==1?.35f:.50f;
         if(3*elapsed>2*ticks || !usable(pair))return repeat;
-        if(pair.turn && !slow && !slowWarp && (horizon<=.5f || extended)){
+        if(Motion::fit(pair)){
+            motion.predicted=true;
+            motion.issued=pair.seq;
+            motion.vx=pair.x/span;motion.vy=pair.y/span;
+        }
+        if(pair.turn && !slow && !slowWarp && (horizon<=.5f || extended || projected==slot-1)){
             projected=slot;
             reached=int(horizon*float(span)*10.f+.5f);
         }

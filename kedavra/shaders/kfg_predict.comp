@@ -47,6 +47,13 @@ vec4 field(vec2 pix) {
 }
 vec3 here(int slot,ivec2 p){return texelFetch(s_samplers[slot],p,0).rgb;}
 float diff(vec3 a,vec3 b){vec3 d=abs(a-b);return max(d.r,max(d.g,d.b));}
+// Only the camera component can move in display time. Coordinates
+// are in pixels of the pair, independent of the display refresh rate.
+float cameraTime(){return float((u_flags>>16)&255)*(1./1024.);}
+bool aimCore(ivec2 p){
+    return all(lessThanEqual(abs(p-u_fullSize/2),ivec2(3))) &&
+           here(0,p)==here(1,p);
+}
 // A dot is stationary at the destination but can also enter the filter from
 // a distant source. Only inspect the small reticle region at full detail.
 bool centre(vec2 p) {
@@ -65,7 +72,7 @@ bool covered(vec2 q){
     if(!centre(q))return false;
     ivec2 at=ivec2(round(q));
     for(int y=-2;y<=2;y++)for(int x=-2;x<=2;x++)
-        if(ink(safe(at+ivec2(x,y))))return true;
+        if(ink(safe(at+ivec2(x,y))) || aimCore(safe(at+ivec2(x,y))))return true;
     return false;
 }
 // The fourth component stores E(|v|^2)/16. A single filtered read also
@@ -282,15 +289,40 @@ vec3 turnSample(int slot,vec2 q,vec2 h){
     return exposed(slot,q,h,kfg_tap(slot,q,u_fullSize).rgb);
 }
 #define KFG_FLAG_EXPOSE_REAL 32768
+float supportForLead(vec2 expected,vec2 measured){
+    float speed2=dot(expected,expected);
+    if(speed2<4. || dot(measured,measured)<1.)return 0.;
+    float fraction=dot(expected,measured)/speed2;
+    return smoothstep(.15,.55,fraction)*
+        (1.-smoothstep(.10,.30,length(measured-fraction*expected)*inversesqrt(speed2)));
+}
 vec3 exposeReal(vec2 p,vec3 b,float unit,vec4 lens){
-    if(centre(p) || dot(lens.xy,lens.xy)<4.)return b;
+    float lead=cameraTime();
+    if(dot(lens.xy,lens.xy)<4. || (centre(p) &&
+       (lead==0. || aimCore(ivec2(p)) || ink(ivec2(p)))))return b;
     vec2 motion=field(p).xy*u_scale;
     vec2 h=shutter(motion);
-    if(dot(h,h)<.09)return b;
+    if(lead==0. && dot(h,h)<.09)return b;
     vec2 camera=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw*u_scale;
     if(dot(motion,camera)<.68*length(motion)*length(camera))return b;
     // The local field may straddle a fixed sight or a HUD glyph.
     // Avoid painting through thin, stationary high-contrast elements.
+    if(lead>0.){
+        // Native endpoint: adjust only a validated camera layer. Do not
+        // advance a fixed HUD, a separate silhouette or an uncovered rim.
+        float ih=2./float(u_srcSize.x);
+        vec2 at=((p+.5)/u_scale-.5*vec2(u_srcSize))*ih;
+        vec2 tilt=texelFetch(s_samplers[3],ivec2(3,0),0).xz;
+        if(abs(tilt.x)>=max(2.,abs(tilt.y)) ||
+           length(tilt)>=max(2.,.65*length(lens.xy)))return b;
+        vec2 expected=ray(at,camera/u_scale,lens.xy,tilt,1.,ih)*u_scale;
+        lead*=supportForLead(expected,motion);
+        if(lead<=0.)return b;
+        vec2 q=p+ray(at,camera/u_scale,lens.xy,tilt,lead,ih)*u_scale;
+        if(!inside(q) || covered(q) ||
+           (diff(here(0,ivec2(p)),b)<.003*unit && fixedStroke(ivec2(p),unit)))return b;
+        return turnSample(1,q,h);
+    }
     if(diff(here(0,ivec2(p)),b)<.012*unit)return b;
     return exposed(1,p,h,b);
 }
@@ -300,7 +332,7 @@ vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
     ivec2 ip=ivec2(p);
     vec3 hold=bridge && u_t<=.5?a:b;
     float change=diff(a,b);
-    if(centre(p) && ink(ip))return hold;
+    if(centre(p) && (aimCore(ip) || ink(ip)))return hold;
     bool ok0=inside(q0) && !covered(q0);
     bool ok1=inside(q1) && !covered(q1);
     if(!ok0 && !ok1)return hold;
@@ -341,6 +373,11 @@ vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
     // Transport the whole camera layer. In particular a repeated
     // colour at p must not punch through two matched displaced rays.
     if(change<.003*unit && fixedStroke(ip,unit))return hold;
+    // Temporal Shield. A point on a screen-relative thin object may
+    // have a much faster background on both sides. Protect a supported
+    // continuous stroke only when both projected samples miss it.
+    if(speed>12. && change<.008*unit && min(diff(hold,x),diff(hold,y))>.105*unit
+       && (slowLayer || err>.13*unit) && strokeAt(ip,unit) && stablePatch(ip,unit))return hold;
     if(speed>8. && err<.09*unit){
         bool lockScreen=slowLayer && change<.11*unit && stablePatch(ip,unit);
         if(lockScreen && diff(hold,y)>.09*unit){
@@ -349,7 +386,16 @@ vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
             vec2 side=vec2(-span.y,span.x)*(clamp(speed,18.,30.)/speed);
             if(follows(p+side,span)+follows(p-side,span)>1.35)lockScreen=false;
         }
-        if(!lockScreen)return bridge?mix(x,y,u_t):y;
+        if(!lockScreen){
+            // Corroborated samples of the same surface. Back off the
+            // smoothing caused by two different bilinear footprints.
+            if(bridge && dot(h,h)<.09){
+                vec2 fx=fract(q0),fy=fract(q1);
+                float trust=clamp(dot(fy,1.-fy)-dot(fx,1.-fx),-.40,.40);
+                return mix(x,y,u_t-trust*u_t*(1.-u_t));
+            }
+            return bridge?mix(x,y,u_t):y;
+        }
     }
     // With appreciable exposure, subtexel precision no longer picks
     // the better endpoint. Avoid a 4x4 decision or a per-texel phase
@@ -498,10 +544,14 @@ void main() {
         float time;
         if(bridge){
             float bend=phaseLevel==1?lens.z:clamp(1.-1./gain,-.65,.65);
-            if(phaseLevel==0 && abs(gain-u_lambda)<.06)bend=0.;
+            if(phaseLevel==0 && u_lambda>0.){
+                float relative=gain/u_lambda;
+                bend=relative<1.?max(-1.8,2.*(1.-1./max(.2,relative)))*smoothstep(.09,.22,1.-relative):
+                     min(.55,1.-1./relative)*smoothstep(.06,.14,relative-1.);
+            }
             time=u_cutThreshold!=0.?u_t+u_cutThreshold:u_t-.5*u_t*(1.-u_t)*bend;
         }else{
-            float horizon=u_lambda>0. && u_lambda<=.85?u_lambda:u_t;
+            float horizon=u_lambda>0. && u_lambda<=.97?u_lambda:u_t;
             // After a fast pan, extrapolating at the preceding average
             // velocity can push the view past the stop and then snap back.
             // Require deceleration both in the fitted displacement and
@@ -512,6 +562,14 @@ void main() {
             float brake=.96*smoothstep(.08,.36,min(-lens.z,fall));
             horizon*=1.-clamp(max(brake,-u_cutThreshold),0.,1.);
             time=1.+horizon;
+        }
+        float lead=cameraTime();
+        if(lead>0.){
+            // Camera-only phase. The local solver still uses u_t.
+            vec2 expected=ray(at,c*gain,lens.xy*gain,tilt*gain,1.,ih)*u_scale;
+            vec2 measured=field(p).xy*u_scale;
+            float support=supportForLead(expected,measured);
+            time+=min(lead*support,max(0.,(bridge?.995:1.97)-time));
         }
         vec2 q0=p+ray(at,c*gain,lens.xy*gain,tilt*gain,time,ih)*u_scale;
         vec2 q1=p+ray(at,c*gain,lens.xy*gain,tilt*gain,time-1.,ih)*u_scale;
@@ -557,7 +615,7 @@ void main() {
         }
         imageStore(dst,ip,vec4(still,1));return;
     }
-    if(centre(p)&&ink(ip)) { imageStore(dst,ip,vec4(anchor,1));return; }
+    if(centre(p)&&(aimCore(ip)||ink(ip))) { imageStore(dst,ip,vec4(anchor,1));return; }
     if(diff(b,here(0,ip))<.003){
         // A single-pixel line can be surrounded by moving content. Keep
         // a stationary destination with support along either stroke axis.

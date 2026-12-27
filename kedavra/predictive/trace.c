@@ -4,6 +4,7 @@
 #define KFG_TRACE
 #include "replay.c"
 extern int reassess(void);
+extern float late_at(int);
 extern int shutter_ticks(int);
 extern int turn_clock(unsigned);
 extern float set_timing(float);
@@ -49,6 +50,9 @@ int main(int argc, char **argv){
             fmaxf(fabsf(st[6]),fabsf(st[7]))>=8.f*prev;
         kfg_plan p;
         double warp=0,an=0;
+        float camera=axes ? late_at(tick):0.f;
+        if(!expose)camera=0;
+        if(camera>0)fprintf(stderr,"LEAD %d %.6f\n",tick,camera);
         kfg_plan flow;
         if(arrival){
             kfg_tuning tune=kfg_default_tuning();
@@ -75,6 +79,7 @@ int main(int argc, char **argv){
             if(slow)p.pass[p.n-1].params.flags|=KFG_FLAG_LONG_PAIR;
             p.pass[p.n-1].params.cut_threshold=adjustment;
             int span=arrival?tick-last:prev;
+            p.pass[p.n-1].params.flags|=kfg_late_camera(camera,span);
             if(expose && span>=2)p.pass[p.n-1].params.radius=shutter_ticks(span);
             warp+=ms(&e,&p);
             if(kfg_vk_download_rgba8(&v,&e.output,pixels))return 6;
@@ -83,6 +88,7 @@ int main(int argc, char **argv){
         if(expose && ((mode=='N' && !arrival) || mode=='C')){
             unsigned real=mode=='C'?a:b;
             kfg_expose_output(&p,WIDTH,HEIGHT,(real+KFG_RING-1)%KFG_RING,real,shutter_ticks(prev),KFG_TRANSFER_SDR);
+            p.pass[0].params.flags|=kfg_late_camera(camera,prev);
             warp+=ms(&e,&p);
             if(kfg_vk_download_rgba8(&v,&e.output,pixels))return 6;
             fprintf(stderr,"E %d\n",tick);

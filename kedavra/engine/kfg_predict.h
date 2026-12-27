@@ -55,6 +55,13 @@ static inline void kfg_predict_output(kfg_plan *p,uint32_t w,uint32_t h,
 #define KFG_FLAG_LONG_PAIR 16384
 #define KFG_FLAG_EXPOSE_REAL 32768
 
+// WARP alone reads these bits. Transport a 1/1024-pair offset to
+// verified camera samples, retaining the original time for local motion.
+static inline int kfg_late_camera(float ticks, unsigned span) {
+    if(!(ticks>0 && ticks<=.45f) || span<2 || span>5)return 0;
+    return (int)(ticks*1024.f/(float)span+.5f)<<16;
+}
+
 // Only WARP uses these keys. Keep the low-FPS corrections out of the
 // regular paths. 1/3 = bridge/settle, 2 = long bridge OR settle,
 // 4 = long projection, 5 = regular projection. See kfg_predict.comp.

@@ -348,10 +348,16 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
                 if(length(delta)<.035*length(c))delta=vec2(0);
                 imageStore(dst,KFG_CURVE_TEXEL,vec4(delta,0,0));
             }
-            float gain=length(c)/max(1.,length(old));
-            if(texelFetch(s_samplers[3],ivec2(0),0).x<.5 && length(prior)>.75 && dot(c,old)>.98*length(c)*length(old) &&
-               abs(gain-u_t)>.06 && abs(gain-1.)>.06 && gain>.45 && gain<2.8)
-                bend=clamp(1.-1./gain,-.65,.65);
+            // Work in velocity, not displacement. A 2 -> 4 tick change
+            // on a steady pan must never generate a false acceleration.
+            if(u_t>0. && length(prior)>.75 && dot(c,old)>.98*length(c)*length(old) &&
+               texelFetch(s_samplers[3],ivec2(0),0).x<.5){
+                float gain=length(c)/max(1.,length(old)*u_t);
+                if(gain<1.)
+                    bend=max(-1.8,2.*(1.-1./max(gain,.2)))*smoothstep(.09,.22,1.-gain);
+                else if(gain>1.10)
+                    bend=min(.55,1.-1./gain);
+            }
         }
         imageStore(dst,KFG_LENS_TEXEL,vec4(lens,bend,.5*ih*dot(c,lens)));
         imageStore(dst,KFG_GLOBAL_TEXEL,vec4(f,c));

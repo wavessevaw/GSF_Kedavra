@@ -24,6 +24,16 @@ extern "C" int turn_clock(unsigned cap) {
 static KfgForecast clockModel;
 static KfgForecast::Step current{};
 static bool freshField=false;
+static bool leadEligible=false;
+static KfgIntent intent;
+extern "C" float late_at(int slot) {
+#ifdef KFG_MOTION_LOCK
+    auto period=1000000000ull/panel();
+    return intent.cameraLead((slot+1000)*period,period,leadEligible,clockModel.delay);
+#else
+    return 0;
+#endif
+}
 extern "C" int reassess(){return freshField;}
 extern "C" float set_timing(float adjustment){
 #ifdef KFG_PANEL_CLOCK
@@ -48,7 +58,16 @@ extern "C" int step_at(int slot, unsigned cap, unsigned id, int arrival, int val
     if(freshField)pair.cut=false;
 #endif
 #endif
+#ifdef KFG_MOTION_LOCK
+    pair.fast=clock.span>=2 && std::max(std::abs(pair.x),std::abs(pair.y))>=8.f*clock.span;
+    const bool expose=clock.aperture(pair,panel());
+#endif
     const auto s=arrival?clock.arrive(id,slot,cap,panel(),id>1,pair):clock.held(id,slot,cap,panel(),pair);
+#ifdef KFG_MOTION_LOCK
+    leadEligible=expose && clock.allowLead(pair,panel()) && !freshField &&
+        (s.generated() || s.phase==KfgForecast::Phase::Carry ||
+         (s.phase==KfgForecast::Phase::Native && !arrival));
+#endif
     current=s;
     *phase=float(s.num)/s.den;
     *ratio=s.ratio;
@@ -76,7 +95,7 @@ extern "C" float intent_at(int tick, int last, int interval, char mode,
 #ifdef KFG_PANEL_CLOCK
     if(mode=='P')phase=KfgForecast::horizon(current);
 #endif
-    static KfgIntent intent;
+
     const uint64_t dt=1000000000ull/panel();
     auto now=(tick+1000)*dt, b=(last+1000)*dt, a=b-interval*dt;
     intent.sample(now,{{pad[0],pad[1],pad[2],pad[3]},pad[4],pad[5]});
