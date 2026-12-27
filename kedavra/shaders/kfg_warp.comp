@@ -87,6 +87,31 @@ float phaseWeight(vec4 sel, bool pair)
 	return w_b;
 }
 
+// A solid aim dot has no second stationary colour for stableEdge.
+// Only allow this narrow exception in the central few source pixels.
+// The two real images must agree at the exact same screen position.
+bool aimPixel(ivec2 p, ivec2 size)
+{
+	return all(lessThanEqual(abs(p-size/2),ivec2(3)));
+}
+
+// A warped read of that fixed overlay would create a second aim dot.
+// Verify the source texel against the other image at its own position.
+// Restrict extra texture reads to the two small swept footprints.
+bool aimFootprint(vec2 q, ivec2 size)
+{
+	if (any(greaterThan(abs(q - vec2(size/2)),vec2(4.5)))) return false;
+	ivec2 a = ivec2(floor(q));
+	for (int k = 0; k < 4; ++k) {
+		ivec2 r = a + ivec2(k & 1, k >> 1);
+		if (!aimPixel(r,size) || any(lessThan(r,ivec2(0))) || any(greaterThanEqual(r,size))) continue;
+		vec3 x = texelFetch(s_samplers[0],r,0).rgb;
+		vec3 y = texelFetch(s_samplers[1],r,0).rgb;
+		if (x == y) return true;
+	}
+	return false;
+}
+
 // The selected field describes the whole interval at its midpoint. Check
 // neighbouring vectors *before* selecting a single pixel by colour. On
 // repeated patterns the colour winner can oscillate from pixel to pixel.
@@ -163,6 +188,10 @@ void main()
 	if (haveScreenPair) {
 		screenA = texelFetch(s_samplers[0], p, 0).rgb;
 		screenB = texelFetch(s_samplers[1], p, 0).rgb;
+		if (aimPixel(p,size) && screenA == screenB) {
+			imageStore(dst, p, vec4(screenA,1.));
+			return;
+		}
 		if (stableEdge(p, size, screenA, screenB, stationary)) {
 			imageStore(dst, p, vec4(stationary, 1.0));
 			return;
@@ -350,6 +379,12 @@ void main()
 		w_b = 0.0;
 	else if (inb && !ina)
 		w_b = 1.0;
+	// Only switch to a visible alternative, never to an offscreen tap.
+	if (haveScreenPair && ina && inb && !still && dot(v,v) > 4.) {
+		bool coveredA = aimFootprint(pa, size);
+		bool coveredB = aimFootprint(pb, size);
+		if (coveredA != coveredB) w_b = coveredA ? 1. : 0.;
+	}
 	// A side with no weight is not sampled (occlusions, unreliable matches, frame edges).
 	// Whole-pixel positions (static content, integer motion) need no resampling.
 	vec4 ca = vec4(0.0), cb = vec4(0.0);
