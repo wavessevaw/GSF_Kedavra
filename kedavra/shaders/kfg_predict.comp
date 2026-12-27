@@ -115,30 +115,6 @@ vec4 selectSurface(vec2 p,vec4 v) {
     if(!bridgePhase() && candidate>.065)return near;
     return candidate+(bridgePhase()?.013:.026)<costAt(p,near)?other:near;
 }
-// Evaluate both rays directly. k = tan(theta)^2. The cubic expansion
-// of tan(t*atan(sqrt(k))) / sqrt(k) avoids a per-pixel angle solve.
-// The fitted map is H = I + D in homogeneous coordinates. For a
-// tilted orbit include the similarity part of D and integrate both
-// endpoints with the same second order fractional power of H.
-// In particular t=0 is identity and t=1 is the measured transform.
-vec2 affine(vec2 a,vec2 x){return a.x*x+a.y*vec2(-x.y,x.x);}
-vec2 ray(vec2 at, vec2 c, vec2 lens, vec2 m, float t, float ih) {
-    if(length(m)>=2.){
-        vec2 axis=lens*inversesqrt(max(.01,dot(lens,lens)));
-        float b=.5*ih*dot(c,lens);
-        vec2 v=c+affine(m,at)+b*(at-axis*dot(at,axis));
-        float w=-dot(at,lens);
-        vec2 v2=affine(m,v)+w*c+b*(v-axis*dot(v,axis));
-        float h=.5*t*(t-1.)*ih;
-        float z=t*w-h*dot(v,lens);
-        return (t*v+h*v2-at*z)/max(.6,1.+z*ih);
-    }
-    float k=ih*ih*dot(c,lens);
-    float r=t*(1.+(t*t-1.)*(k/3.));
-    float v=dot(at,lens)*r;
-    vec2 transverse=at-lens*dot(at,lens)/max(.01,dot(lens,lens));
-    return (c*r+at*v+transverse*(.5*k*r*r/ih))/max(.6,1.-v*ih);
-}
 // A point on a moving silhouette often sees a different surface in
 // each real image. A low-confidence block alone cannot tell which one
 // is visible. Test the motion on either side of the silhouette using
@@ -285,8 +261,14 @@ vec3 exposed(int slot,vec2 q,vec2 h,vec3 centreColour){
                                  kfg_tap(slot,q+lobe,u_fullSize).rgb);
 }
 vec3 turnSample(int slot,vec2 q,vec2 h){
-    if(dot(h,h)<.09 || centre(q))return tap_sharp(slot,q,u_fullSize).rgb;
-    return exposed(slot,q,h,kfg_tap(slot,q,u_fullSize).rgb);
+    // Crossfade the kernels over a range of sub-pixel footprints.
+    // A hard switch here toggles a whole band of fine texture as a
+    // slightly different velocity moves the shutter across threshold.
+    float h2=dot(h,h);
+    if(h2<.04 || centre(q))return tap_sharp(slot,q,u_fullSize).rgb;
+    vec3 wide=exposed(slot,q,h,kfg_tap(slot,q,u_fullSize).rgb);
+    if(h2>=.49)return wide;
+    return mix(tap_sharp(slot,q,u_fullSize).rgb,wide,smoothstep(.04,.49,h2));
 }
 #define KFG_FLAG_EXPOSE_REAL 32768
 float supportForLead(vec2 expected,vec2 measured){
@@ -326,6 +308,42 @@ vec3 exposeReal(vec2 p,vec3 b,float unit,vec4 lens){
     if(diff(here(0,ivec2(p)),b)<.012*unit)return b;
     return exposed(1,p,h,b);
 }
+// Interpolate adjacent rows, keeping the horizontal linear taps
+// inside one row. The map is sampled in the prior fit's coordinates.
+vec2 oracleAt(vec2 q){
+    vec2 cell=clamp(16.*(q+.5)/vec2(u_fullSize)-.5,vec2(0),vec2(15));
+    float inv=1./float(textureSize(s_samplers[3],0).x);
+    float x=cell.x+float(KFG_TILE_OFFSET)+.5+16.*floor(cell.y);
+    vec2 a=textureLod(s_samplers[3],vec2(x*inv,.5),0).xy;
+    vec2 b=textureLod(s_samplers[3],vec2((x+16.*(1.-step(15.,cell.y)))*inv,.5),0).xy;
+    return mix(a,b,fract(cell.y));
+}
+// Resonance: return only the corroborated high band to an interpolated
+// surface. Never change a real input, sight, silhouette or HDR sample.
+vec3 resonance(vec3 base,vec2 q,vec2 anchor,float err,float speed,vec2 h){
+    if(u_radius<=0 || (u_flags&(KFG_FLAG_SCRGB|KFG_FLAG_PQ))!=0 ||
+       centre(q) || centre(anchor) || any(lessThan(q,vec2(2))) ||
+       any(greaterThan(q,vec2(u_fullSize)-3.)))return base;
+    vec2 fit=oracleAt(anchor);
+    // Even a sharp single projection loses contrast when the two
+    // endpoints are averaged. Budget this term by motion confidence,
+    // the single-source part separately by the cross-validated gain.
+    float gain=min(.68,fit.y+.44*fit.x)*(1.-smoothstep(.035,.09,err))*smoothstep(8.,16.,speed);
+    if(gain<.008)return base;
+    vec3 a=kfg_tap(1,q+vec2(1,0),u_fullSize).rgb;
+    vec3 b=kfg_tap(1,q-vec2(1,0),u_fullSize).rgb;
+    vec3 c=kfg_tap(1,q+vec2(0,1),u_fullSize).rgb;
+    vec3 d=kfg_tap(1,q-vec2(0,1),u_fullSize).rgb;
+    vec3 low=.25*(a+b+c+d);
+    float detail=kfg_luma(base-low);
+    vec2 f=fract(q);
+    float amount=gain*(.55+dot(f,1.-f))*(1.-.6*smoothstep(.35,1.8,dot(h,h)));
+    float delta=clamp(amount*detail,-.022,.022);
+    vec3 sample1=here(1,ivec2(round(q)));
+    return clamp(base+delta,min(min(base,sample1),min(min(a,b),min(c,d))),
+                             max(max(base,sample1),max(max(a,b),max(c,d))));
+}
+
 // Reconstruct from the actual source coordinates. Geometric support,
 // sight coverage and foreground ownership take precedence over phase.
 vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
@@ -389,12 +407,15 @@ vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
         if(!lockScreen){
             // Corroborated samples of the same surface. Back off the
             // smoothing caused by two different bilinear footprints.
+            float phase=u_t;
             if(bridge && dot(h,h)<.09){
                 vec2 fx=fract(q0),fy=fract(q1);
                 float trust=clamp(dot(fy,1.-fy)-dot(fx,1.-fx),-.40,.40);
-                return mix(x,y,u_t-trust*u_t*(1.-u_t));
+                phase-=trust*u_t*(1.-u_t);
             }
-            return bridge?mix(x,y,u_t):y;
+            vec3 base=bridge?mix(x,y,phase):y;
+            if(!bridge || slowLayer || centre(p))return base;
+            return resonance(base,q1,u_level==0?q0:q1,err,speed,h);
         }
     }
     // With appreciable exposure, subtexel precision no longer picks

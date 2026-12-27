@@ -163,7 +163,7 @@ index 0636ad0..01c9acb 100644
  	SHADER_TYPE_COUNT
  };
 diff --git a/src/steamcompmgr.cpp b/src/steamcompmgr.cpp
-index 397a112..6fa5617 100644
+index 397a112..59562a9 100644
 --- a/src/steamcompmgr.cpp
 +++ b/src/steamcompmgr.cpp
 @@ -124,6 +124,7 @@ static const int g_nBaseCursorScale = 36;
@@ -192,29 +192,33 @@ index 397a112..6fa5617 100644
  	{
  		return;
  	}
-@@ -6833,6 +6843,8 @@ static std::optional<uint64_t> s_oLowestFPSLimitScheduleVRR;
+@@ -6833,6 +6843,18 @@ static std::optional<uint64_t> s_oLowestFPSLimitScheduleVRR;
  
  // Display vblank index of the previous vblank pass. The limiter opens when a pass crosses a divisor boundary.
  static uint64_t s_ulPrevVBlankIdx = 0;
-+// KEDAVRA: vblank index of the last FIFO game frame latched under the base cap.
-+static uint64_t s_ulKfgLatchIdx = UINT64_MAX;
++// KEDAVRA: each FIFO window owns its last actual latch. Rephase after
++// a late game frame, otherwise half refresh can alternate 3 and 1 ticks.
++static uint64_t s_ulKfgEpoch = 1;
++static bool kfg_latch_wait( const steamcompmgr_win_t *w, uint64_t tick, uint64_t target, uint64_t hz )
++{
++	if ( !w || w->kfg_latch_epoch != s_ulKfgEpoch || tick < w->kfg_latch_vblank )
++		return false;
++	if ( target * 2 == hz )
++		return tick - w->kfg_latch_vblank < 2;
++	// Other ratios still use the fractional grid (40 at 90 Hz: 2, 2, 2, 3).
++	return tick * target / hz <= w->kfg_latch_vblank * target / hz;
++}
  
  static bool steamcompmgr_should_vblank_window( bool bShouldLimitFPS, uint64_t vblank_idx, steamcompmgr_win_t *w = nullptr, uint64_t now = 0 )
  {
-@@ -6864,10 +6876,24 @@ static bool steamcompmgr_should_vblank_window( bool bShouldLimitFPS, uint64_t vb
+@@ -6864,10 +6886,18 @@ static bool steamcompmgr_should_vblank_window( bool bShouldLimitFPS, uint64_t vb
  	{
  		if ( g_nSteamCompMgrTargetFPS && bShouldLimitFPS && nRefreshHz > nTargetFPS )
  		{
 -			int nVblankDivisor = nRefreshHz / nTargetFPS;
 +			if ( kfg::SourceCapFPS( nRefreshHz ) == nTargetFPS )
 +			{
-+				// KEDAVRA base cap: one game frame per slot of the cap (40 at 90 Hz: 2, 2, 2, 3
-+				// vblanks), released on any vblank of a slot that has not latched one yet. A frame
-+				// that misses the start of its slot latches on the next vblank instead of waiting
-+				// for the next slot, so a game just under the cap keeps its own rate rather than
-+				// dropping to half of it.
-+				const uint64_t uT = uint64_t( nTargetFPS ), uR = uint64_t( nRefreshHz );
-+				if ( s_ulKfgLatchIdx != UINT64_MAX && vblank_idx * uT / uR <= s_ulKfgLatchIdx * uT / uR )
++				if ( kfg_latch_wait( w, vblank_idx, nTargetFPS, nRefreshHz ) )
 +					bSendCallback = false;
 +			}
 +			else
@@ -229,31 +233,37 @@ index 397a112..6fa5617 100644
  		}
  	}
  
-@@ -8127,7 +8153,11 @@ void handle_done_commits_xwayland( xwayland_ctx_t *ctx, bool vblank, uint64_t vb
+@@ -8127,7 +8157,14 @@ void handle_done_commits_xwayland( xwayland_ctx_t *ctx, bool vblank, uint64_t vb
  		if ( result == gamescope::CommitQueue::SelectionResult::Blocked )
  			commits_before_their_time.push_back( entry );
  		else if ( result == gamescope::CommitQueue::SelectionResult::Ready && entry.fifo )
 +		{
  			fifo_win_seqs.insert(entry.winSeq);
 +			if ( steamcompmgr_window_should_limit_fps( entry_win ) )
-+				s_ulKfgLatchIdx = vblank_idx;
++			{
++				entry_win->kfg_latch_vblank = vblank_idx;
++				entry_win->kfg_latch_epoch = s_ulKfgEpoch;
++			}
 +		}
  	}
  
  	ctx->doneCommits->listCommitsDone.swap( commits_before_their_time );
-@@ -8178,7 +8208,11 @@ void handle_done_commits_xdg( bool vblank, uint64_t vblank_idx )
+@@ -8178,7 +8215,14 @@ void handle_done_commits_xdg( bool vblank, uint64_t vblank_idx )
  		if ( result == gamescope::CommitQueue::SelectionResult::Blocked )
  			commits_before_their_time.push_back( entry );
  		else if ( result == gamescope::CommitQueue::SelectionResult::Ready && entry.fifo )
 +		{
  			fifo_win_seqs.insert(entry.winSeq);
 +			if ( steamcompmgr_window_should_limit_fps( entry_win ) )
-+				s_ulKfgLatchIdx = vblank_idx;
++			{
++				entry_win->kfg_latch_vblank = vblank_idx;
++				entry_win->kfg_latch_epoch = s_ulKfgEpoch;
++			}
 +		}
  	}
  
  	g_steamcompmgr_xdg_done_commits->listCommitsDone.swap( commits_before_their_time );
-@@ -10530,6 +10564,22 @@ steamcompmgr_main(int argc, char **argv)
+@@ -10530,6 +10574,28 @@ steamcompmgr_main(int argc, char **argv)
  			int nRealRefreshmHz = g_nNestedRefresh ? g_nNestedRefresh : g_nOutputRefresh;
  			g_SteamCompMgrAppRefreshCycle = gamescope::mHzToRefreshCycle( nRealRefreshmHz );
  			g_SteamCompMgrLimitedAppRefreshCycle = g_SteamCompMgrAppRefreshCycle;
@@ -265,7 +275,13 @@ index 397a112..6fa5617 100644
 +				static int s_nSteamFPS = 0;
 +				if ( !s_nKfgCapFPS || g_nSteamCompMgrTargetFPS != s_nKfgCapFPS )
 +					s_nSteamFPS = g_nSteamCompMgrTargetFPS;  // set by Steam, not by us
-+				s_nKfgCapFPS = kfg::SourceCapFPS( gamescope::ConvertmHzToHz( nRealRefreshmHz ) );
++				static int s_nKfgHz = 0;
++				const int nHz = gamescope::ConvertmHzToHz( nRealRefreshmHz );
++				const int nCap = kfg::SourceCapFPS( nHz );
++				if ( nCap != s_nKfgCapFPS || nHz != s_nKfgHz )
++					++s_ulKfgEpoch;
++				s_nKfgHz = nHz;
++				s_nKfgCapFPS = nCap;
 +				const int nWantFPS = s_nKfgCapFPS ? s_nKfgCapFPS : s_nSteamFPS;
 +				if ( nWantFPS != g_nSteamCompMgrTargetFPS )
 +				{
@@ -276,7 +292,7 @@ index 397a112..6fa5617 100644
  			if ( g_nSteamCompMgrTargetFPS )
  			{
  				int nRealRefreshHz = gamescope::ConvertmHzToHz( nRealRefreshmHz );
-@@ -10545,6 +10595,8 @@ steamcompmgr_main(int argc, char **argv)
+@@ -10545,6 +10611,8 @@ steamcompmgr_main(int argc, char **argv)
  					int nVblankDivisor = nRealRefreshHz / nTargetFPS;
  
  					g_SteamCompMgrLimitedAppRefreshCycle = g_SteamCompMgrAppRefreshCycle * nVblankDivisor;
@@ -285,7 +301,7 @@ index 397a112..6fa5617 100644
  				}
  			}
  		}
-@@ -10804,6 +10856,10 @@ steamcompmgr_main(int argc, char **argv)
+@@ -10804,6 +10872,10 @@ steamcompmgr_main(int argc, char **argv)
  			// A false vblank value means bShouldPaint will resolve to false below, effectively ignoring this flag and losing any request
  			// to force a repaint. Don't clear g_bForceRepaint unless vblank is true.
  			const bool bForceRepaint = vblank && g_bForceRepaint.exchange(false);
@@ -296,3 +312,12 @@ index 397a112..6fa5617 100644
  			const bool bForceSyncFlip = bForceRepaint || is_fading_out( pPaintFocus );
  
  			// If we are compositing, always force sync flips because we currently wait
+diff --git a/src/steamcompmgr_shared.hpp b/src/steamcompmgr_shared.hpp
+index 9951393..61d287a 100644
+--- a/src/steamcompmgr_shared.hpp
++++ b/src/steamcompmgr_shared.hpp
+@@ -157,2 +157,4 @@ struct steamcompmgr_win_t {
+ 
++	uint64_t kfg_latch_epoch = 0;
++	uint64_t kfg_latch_vblank = 0;
+ 	uint64_t last_commit_first_latch_time = 0;

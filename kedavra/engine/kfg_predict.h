@@ -2,6 +2,8 @@
 #pragma once
 #include "kfg_plan.h"
 
+#define KFG_FLAG_ORACLE (1 << 24)
+
 // Reuse only the real-image pyramid, forward/backward search and camera statistics.
 // The SELECT and WARP pipeline slots in this build contain velocity and predict.
 static inline void kfg_predict_analyze(kfg_plan *p, uint32_t w, uint32_t h,
@@ -13,6 +15,18 @@ static inline void kfg_predict_analyze(kfg_plan *p, uint32_t w, uint32_t h,
     kfg_analysis_size(w,h,asz);
     kfg_level_size(asz[0],asz[1],1,luma);
     kfg_select_size(asz[0],asz[1],blocks);
+    // The final STATS pass already owns one lane per cell. A prior
+    // real pair is the instrument, the new colour is held-out truth.
+    kfg_pass *stats=&p->pass[p->n-1];
+    if (stats->shader==KFG_SHADER_STATS && stats->nslots==4 &&
+        prev_pair==(int)a && a!=b && tune->transfer==KFG_TRANSFER_SDR) {
+        stats->slots[4]=kfg_ref(KFG_ROLE_COLOR,a,0);
+        stats->slots[5]=kfg_ref(KFG_ROLE_COLOR,b,0);
+        stats->nslots=6;
+        stats->params.flags|=KFG_FLAG_ORACLE;
+        stats->params.full_size[0]=(int)asz[0];
+        stats->params.full_size[1]=(int)asz[1];
+    }
     kfg_pass *x=kfg_plan_add(p,KFG_SHADER_SELECT,kfg_ref(KFG_ROLE_PAIR_SELECT,b,0),"velocity");
     x->slots[0]=kfg_ref(KFG_ROLE_LUMA,a,1);
     x->slots[1]=kfg_ref(KFG_ROLE_LUMA,b,1);

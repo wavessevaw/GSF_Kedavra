@@ -839,7 +839,7 @@ namespace kfg
             ",\"predict_project\":%" PRIu64 ",\"predict_duplicate\":%" PRIu64
             ",\"predict_expired\":%" PRIu64 ",\"predict_delay_slots\":%u",
             fc.bridges,fc.settles,fc.projects,fc.duplicates,fc.expired,fc.delay);
-        fprintf(f, ",\"predictive\":true,\"predictive_version\":9,\"predict_late\":%" PRIu64 ",\"predict_pressure\":%" PRIu64
+        fprintf(f, ",\"predictive\":true,\"predictive_version\":10,\"predict_late\":%" PRIu64 ",\"predict_pressure\":%" PRIu64
             ",\"predict_skipped\":%" PRIu64 ",\"predict_quiet\":%" PRIu64 ",\"predict_cut\":%" PRIu64
             ",\"predict_span\":%u,\"predict_cooldown\":%u",
             fc.late,fc.throttles,fc.skipped,fc.quiet,fc.refused,fc.span,fc.cooldown);
@@ -1243,6 +1243,8 @@ namespace kfg
             tune.transfer=s.nTransfer;
             tune.camera_ratio=seed>=0 ? kfg_camera_ratio(start->ulIntervalNs,end->ulIntervalNs) : 0.f;
             kfg_predict_analyze(&s.analysisPlan,s.uWidth,s.uHeight,fa,fb,step.analyze,seed,&tune);
+            if(step.analyze && (fc.shutterPause || fc.cooldown || fc.slow || fc.slowWarp || fc.misses))
+                s.analysisPlan.pass[s.analysisPlan.n-2].params.flags&=~KFG_FLAG_ORACLE;
             s.bAnalysisQueued=true;
             s.analysisFrameID=end->ulID;
             ++s.analysisSerial;

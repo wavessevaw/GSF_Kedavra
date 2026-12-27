@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Pair statistics and scene-cut test, one workgroup writing one texel.
+// Pair statistics and scene-cut test, one workgroup writing metadata and the Oracle map.
 // Slots: 0 = luma A (level 2), 1 = luma B (level 2), 2 = flow (level 2).
 // Output: x = cut (0/1), y = fraction of blocks badly explained by motion,
 //         z = mean motion-compensated error, w = mean zero-motion error.
@@ -366,6 +366,52 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
     }
 }
 
+// Forecast B -> C using only the preceding A -> B fit. Sample C for
+// scoring, never for fitting the motion. Compare to the no-motion null,
+// fit a local luma correction on eight probes and test on the other
+// eight. No generated colour, CPU map transfer or recursive confidence.
+vec4 oracle(ivec2 cell) {
+    if((u_flags&KFG_FLAG_ORACLE)==0 || u_t<.65 || u_t>1.55)return vec4(0);
+    vec4 meta=texelFetch(s_samplers[3],ivec2(0),0);
+    vec2 c=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
+    vec2 lens=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).xy;
+    vec2 tilt=texelFetch(s_samplers[3],ivec2(3,0),0).xz;
+    if(meta.x>.5 || meta.w<=0. || length(c)<6. || length(lens)<2. ||
+       length(tilt)>=max(2.,.65*length(lens)))return vec4(0);
+    vec2 size=vec2(textureSize(s_samplers[5],0));
+    vec2 scale=size/vec2(u_fullSize);
+    float ih=2./float(u_fullSize.x);
+    vec2 corr=vec2(0),power=vec2(0);
+    float error=0.,still=0.,count=0.;
+    for(int i=0;i<16;++i){
+        ivec2 ij=ivec2(i%4,i/4);
+        vec2 p=floor((vec2(cell*4+ij)+.5)*size/64.);
+        vec2 at=((p+.5)/scale-.5*vec2(u_fullSize))*ih;
+        vec2 q=p+scale*ray(at,c,lens,tilt,u_t,ih);
+        if(any(lessThan(q,vec2(1))) || any(greaterThan(q,size-2.)))continue;
+        float actual=kfg_luma(texelFetch(s_samplers[5],ivec2(p),0).rgb);
+        float pred=kfg_luma(kfg_tap(4,q,ivec2(size)).rgb);
+        float e=actual-pred;
+        error+=min(.14,abs(e));
+        still+=min(.14,abs(actual-kfg_luma(texelFetch(s_samplers[4],ivec2(p),0).rgb)));
+        count+=1.;
+        if(abs(e)>.085)continue;
+        vec3 low=kfg_tap(4,q+vec2(1,0),ivec2(size)).rgb+kfg_tap(4,q-vec2(1,0),ivec2(size)).rgb
+                +kfg_tap(4,q+vec2(0,1),ivec2(size)).rgb+kfg_tap(4,q-vec2(0,1),ivec2(size)).rgb;
+        float d=pred-.25*kfg_luma(low);
+        int group=(ij.x+ij.y)&1;
+        corr[group]+=e*d;
+        power[group]+=d*d;
+    }
+    if(count<10. || still<.012*count)return vec4(0);
+    float trust=1.-smoothstep(.26,.86,error/still);
+    float gain=clamp(corr.x/(power.x+.0002),0.,.56);
+    // SSE(g)-SSE(0) = g*(g*power - 2*corr) on the unseen half.
+    float evidence=2.*corr.y-gain*power.y;
+    gain*=smoothstep(0.,.00024,evidence);
+    return vec4(trust,trust*gain,error/count,1.);
+}
+
 void main()
 {
 	uint lid = gl_LocalInvocationID.x;
@@ -427,6 +473,8 @@ void main()
 	ivec2 size = u_srcSize;
 	float bad = 0.0, mc = 0.0, zero = 0.0, inc = 0.0, n = 0.0;
 	ivec2 cell = ivec2(int(lid) % 16, int(lid) / 16);
+    // Clear on missing history as well: the three ring slots are reused.
+    imageStore(dst,ivec2(KFG_TILE_OFFSET+int(lid),0),oracle(cell));
     ivec2 start = size * cell / 16, end = size * (cell + 1) / 16;
     for (int y = start.y; y < end.y; ++y) {
         if (start.x >= end.x)

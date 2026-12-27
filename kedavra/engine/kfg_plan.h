@@ -38,7 +38,7 @@ extern "C" {
 #endif
 
 #define KFG_LEVELS 4      // luma levels 1..4
-#define KFG_STATS_WIDTH 6  // 0..4 pair metadata, 5 perspective and turn rate
+#define KFG_STATS_WIDTH (6 + 16 * 16)  // pair header + Oracle samples in the same row
 #define KFG_RING 4        // frames / pairs kept so delayed outputs can still use their pair
 #define KFG_MAX_SLOTS 12 // preserve the shared push-constant ABI
 #define KFG_MAX_PASSES 16

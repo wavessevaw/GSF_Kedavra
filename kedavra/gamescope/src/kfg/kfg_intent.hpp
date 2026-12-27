@@ -76,8 +76,8 @@ struct KfgIntent {
         }
         // Only a corroborated, sustained view turn may consume a small
         // part of a display tick. Retain margin for a sudden stop.
-        float target=std::clamp((delay==2?.32f:.14f)*along/pulse.level,0.f,delay==2?.44f:.20f);
-        lead+=std::clamp(target-lead,-.12f,.08f);
+        float target=std::clamp((delay==2?.19f:.095f)*along/pulse.level,0.f,delay==2?.26f:.13f);
+        lead+=std::clamp(target-lead,-.07f,.04f);
         ++leadSamples;
         return lead;
     }

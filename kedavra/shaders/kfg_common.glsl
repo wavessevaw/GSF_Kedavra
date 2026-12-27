@@ -40,13 +40,40 @@ layout(binding = 0, scalar) uniform kfg_params_t {
 #define KFG_FLAG_PAIR 512
 #define KFG_FLAG_RESAMPLE 1024
 
-// Pair statistics image (6x1): texel 0 = cut and match statistics; texels 1 to 3 = camera
+#define KFG_FLAG_ORACLE (1 << 24)
+#define KFG_TILE_OFFSET 6
+// Pair statistics header followed by 16x16 Oracle cells, row-major: texel 0 = cut and match statistics; texels 1 to 3 = camera
 // motion as affine fields over normalised image coordinates: texel 1 = motion at the image
 // centre (xy forward, zw backward, pixels), texels 2 and 3 = forward and backward gradients
 // (x: xy, y: zw, pixels per half image).
 #define KFG_LENS_TEXEL ivec2(5, 0)  // xy pinhole coefficient in pixels, z turn acceleration, w off-axis stretch
 #define KFG_CURVE_TEXEL ivec2(4, 0)
 #define KFG_GLOBAL_TEXEL ivec2(1, 0)
+
+// Evaluate both rays directly. k = tan(theta)^2. The cubic expansion
+// of tan(t*atan(sqrt(k))) / sqrt(k) avoids a per-pixel angle solve.
+// The fitted map is H = I + D in homogeneous coordinates. For a
+// tilted orbit include the similarity part of D and integrate both
+// endpoints with the same second order fractional power of H.
+// In particular t=0 is identity and t=1 is the measured transform.
+vec2 affine(vec2 a,vec2 x){return a.x*x+a.y*vec2(-x.y,x.x);}
+vec2 ray(vec2 at, vec2 c, vec2 lens, vec2 m, float t, float ih) {
+    if(length(m)>=2.){
+        vec2 axis=lens*inversesqrt(max(.01,dot(lens,lens)));
+        float b=.5*ih*dot(c,lens);
+        vec2 v=c+affine(m,at)+b*(at-axis*dot(at,axis));
+        float w=-dot(at,lens);
+        vec2 v2=affine(m,v)+w*c+b*(v-axis*dot(v,axis));
+        float h=.5*t*(t-1.)*ih;
+        float z=t*w-h*dot(v,lens);
+        return (t*v+h*v2-at*z)/max(.6,1.+z*ih);
+    }
+    float k=ih*ih*dot(c,lens);
+    float r=t*(1.+(t*t-1.)*(k/3.));
+    float v=dot(at,lens)*r;
+    vec2 transverse=at-lens*dot(at,lens)/max(.01,dot(lens,lens));
+    return (c*r+at*v+transverse*(.5*k*r*r/ih))/max(.6,1.-v*ih);
+}
 
 float kfg_luma(vec3 c)
 {

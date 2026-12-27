@@ -22,6 +22,7 @@ static void run(unsigned hz) {
         }
     }
     assert(!f.projects && !f.expired && f.locks==1);
+    assert(f.allowLead(pan(src,2),hz)==(hz>60));
     auto p=f.held(src,200,cap,hz,pan(src,2));
     assert(p.phase==P::Project);
     f.retime(p,0);
@@ -63,9 +64,9 @@ int main(){
         if(i>=2 && !(i%2))p.observe(at(i-2),at(i),18,0,12,0,false,false,-18,0);
         auto v=p.cameraLead(at(i),dt,true,2);
         if(i<4)assert(!v);
-        assert(v>=0 && v<=.44f);
+        assert(v>=0 && v<=.26f);
     }
-    assert(p.lead>.25f && p.leadSamples);
+    assert(p.lead>.17f && p.lead<=.26f && p.leadSamples);
     p.sample(at(20),{{0,0,0,0},0,0});
     assert(p.cameraLead(at(20),dt,true,2)==0);
     p.sample(at(21),{{-.8f,0,0,0},0,0});

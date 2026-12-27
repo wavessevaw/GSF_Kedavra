@@ -191,7 +191,11 @@ struct KfgForecast {
                !misses && prior.ready() && !prior.turn && !prior.quiet;
     }
     bool allowLead(const Pair &p,unsigned hz) const {
-        return motion.fixed==delay && delay && motion.steady>=2 && !motion.loss &&
+        // A late view offset depends on the availability of the prior
+        // fit on *both* presentations. At 60 Hz losing just one offset
+        // makes an objectionable long/short step. Keep the input brake
+        // and retiming, but never shift the camera endpoints on LCD.
+        return hz>60 && motion.fixed==delay && delay && motion.steady>=2 && !motion.loss &&
                motion.error<.025f && aperture(p,hz) && Motion::fit(p);
     }
     void reset() {

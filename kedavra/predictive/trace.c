@@ -59,6 +59,8 @@ int main(int argc, char **argv){
             int seed=analyze&&valid&&!st[0]?(int)a:-1;
             if(seed>=0)tune.camera_ratio=kfg_camera_ratio(dt*prev,dt*(tick-last));
             kfg_predict_analyze(&flow,WIDTH,HEIGHT,analyze?a:b,b,analyze,seed,&tune);
+            if(analyze && getenv("KFG_REPLAY_NO_ORACLE"))
+                flow.pass[flow.n-2].params.flags&=~KFG_FLAG_ORACLE;
             if(reassess()){
                 if(mode!='B'||!analyze||ph!=.5f)return 10;
                 --flow.n;
@@ -98,6 +100,13 @@ int main(int argc, char **argv){
             an=ms(&e,&flow);
             valid=analyze;
             if(analyze&&kfg_vk_download_rgba16f(&v,&e.stats[b],st))return 7;
+            if(analyze && getenv("KFG_REPLAY_ORACLE")){
+                double trust=0,gain=0;
+                for(int j=6;j<KFG_STATS_WIDTH;++j){
+                    trust+=st[4*j];gain+=st[4*j+1];
+                }
+                fprintf(stderr,"ORACLE %d %.6f %.6f\n",tick,trust/256.,gain/256.);
+            }
             prev=tick-last;last=tick;
         }
         fprintf(stderr,"T %d %u %c %d %.5f %.3f %.3f %.2f %.2f %.2f %.2f %.3f %.3f\n",tick,count-1,mode,delay,ph,an,warp,st[6],st[7],st[20],st[21],st[2],st[3]);
