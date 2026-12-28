@@ -156,14 +156,39 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
     // support on both sides and above/below the centre. Refit from current
     // data in all cases; never copy the previous transform into the result.
     bool seed=false;
-    if((u_flags&KFG_FLAG_TEMPORAL)!=0 && u_t>0.){
-        vec2 prev=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw*u_t;
-        vec2 coeff=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).xy*u_t;
+    float dt=u_t;
+    if((u_flags&KFG_FLAG_TEMPORAL)!=0 && dt>0.){
+        vec2 prev=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw*dt;
+        vec2 coeff=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).xy*dt;
         vec2 heading=prev/max(2.,length(prev));
         vec2 normal=perp(heading);
         // Looking down during an orbit rotates the image plane as well.
         // Test the whole last transform, including in-plane rotation.
-        vec2 priorAB=texelFetch(s_samplers[3],ivec2(3,0),0).xz*u_t;
+        vec2 priorAB=texelFetch(s_samplers[3],ivec2(3,0),0).xz*dt;
+        // The game can use a fractional source clock. Before the CPU
+        // has enough history, test both hypotheses on the new flow.
+        // Never let one texel select the camera time for its own ray.
+        if(abs(dt-1.)>.14 && dot(coeff,coeff)>4.){
+            vec2 linear=prev+priorAB.x*d+priorAB.y*perp(d)+(d+ih*v)*dot(d,coeff);
+            vec2 crossTerm=normal*dot(normal,d)*(.5*ih*dot(prev,coeff));
+            float ea=length(v-linear-crossTerm);
+            float eb=length(v-(linear+crossTerm/dt)/dt);
+            if(lid<4u)s_supported[lid]=0;
+            barrier();
+            // The high half counts the scaled model. Each quadrant
+            // has at most 64 lanes, so the two totals never overlap.
+            uint votes=(ea<max(2.5,.075*length(prev))?65536u:0u)
+                      +(eb<max(2.5,.075*length(prev)/dt)?1u:0u);
+            atomicAdd(s_supported[(cell.x>>3)+2*(cell.y>>3)],votes);
+            barrier();
+            uvec4 tally=uvec4(s_supported[0],s_supported[1],s_supported[2],s_supported[3]);
+            barrier();
+            uint total=tally.x+tally.y+tally.z+tally.w;
+            if((total&65535u)>=max(80u,32u+(total>>16u)) &&
+               all(greaterThanEqual(tally&uvec4(65535),uvec4(7)))){
+                prev/=dt;coeff/=dt;priorAB/=dt;dt=1.;
+            }
+        }
         vec2 residual=v-prev-priorAB.x*d-priorAB.y*perp(d)-(d+ih*v)*dot(d,coeff)-
             normal*dot(normal,d)*(.5*ih*dot(prev,coeff));
         // A regular grid can land on repeated motifs in an awning
@@ -175,9 +200,9 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
         vec2 ar=av-prev-priorAB.x*ad-priorAB.y*perp(ad)-(ad+ih*av)*dot(ad,coeff)-
             normal*dot(normal,ad)*(.5*ih*dot(prev,coeff));
         // A near object and a distant object in the same cell can
-        // have very different velocities. For a pitched orbit pick
-        // the most consistent witness. The cell casts just one vote.
-        if(abs(priorAB.y)>2. && min(length(ar),length(residual))>2.){
+        // have very different velocities. For a pitched orbit or a
+        // large pan pick the most consistent witness. One vote per cell.
+        if((abs(priorAB.y)>2. || length(prev)>30.) && min(length(ar),length(residual))>2.){
             for(int j=0;j<3;j++){
                 ivec2 off=j==0?ivec2(3,1):j==1?ivec2(1):ivec2(3);
                 ivec2 probe=min((cell*4+off)*size/64,size-1);
@@ -212,10 +237,10 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
         // A cold fit has no temporal witnesses. Once the global
         // direction is established, recheck poorly explained cells
         // at two more locations with the same inlier radius and quorum.
-        if(it==4 && (!seed || abs(ab.y)>2.) && length(lens)>6. && err>2.){
-            // A pitched orbit also tests the other diagonal of a
+        if(it==4 && (!seed || abs(ab.y)>2. || length(c)>30.) && length(lens)>6. && err>2.){
+            // A pitched orbit or large pan tests the other diagonal of a
             // cell. Still just one vote per cell in the final solve.
-            for(int i=0;i<(abs(ab.y)>2.?4:2);++i){
+            for(int i=0;i<(abs(ab.y)>2. || (seed && length(c)>30.)?4:2);++i){
                 ivec2 delta=i==0?ivec2(1,3):i==1?ivec2(3,1):i==2?ivec2(1):ivec2(3);
                 ivec2 alt=min(((cell*4+delta)*size)/64,size-1);
                 vec2 ad=(vec2(alt)+.5-.5*vec2(size))*(2./float(size.x));
@@ -323,8 +348,8 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
         // Attenuate sub-pixel fit noise only. Large innovations and new
         // pan directions cannot inherit the last velocity.
         if(seed && dot(lens,lens)>1.) {
-            vec2 prev=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw*u_t;
-            vec2 coeff=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).xy*u_t;
+            vec2 prev=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw*dt;
+            vec2 coeff=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).xy*dt;
             float drift=max(length(c-prev),length(c+lens-prev-coeff));
             float blend=.68*(1.-smoothstep(.25,1.05,drift));
             c=mix(c,prev,blend);
@@ -344,15 +369,15 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
             // displacement. Leaving the coarse derivative here creates
             // false one-frame braking on a perfectly steady turn.
             if(length(prior)>.75 && texelFetch(s_samplers[3],ivec2(0),0).x<.5) {
-                vec2 delta=old*u_t-c;
+                vec2 delta=old*dt-c;
                 if(length(delta)<.035*length(c))delta=vec2(0);
                 imageStore(dst,KFG_CURVE_TEXEL,vec4(delta,0,0));
             }
             // Work in velocity, not displacement. A 2 -> 4 tick change
             // on a steady pan must never generate a false acceleration.
-            if(u_t>0. && length(prior)>.75 && dot(c,old)>.98*length(c)*length(old) &&
+            if(dt>0. && length(prior)>.75 && dot(c,old)>.98*length(c)*length(old) &&
                texelFetch(s_samplers[3],ivec2(0),0).x<.5){
-                float gain=length(c)/max(1.,length(old)*u_t);
+                float gain=length(c)/max(1.,length(old)*dt);
                 if(gain<1.)
                     bend=max(-1.8,2.*(1.-1./max(gain,.2)))*smoothstep(.09,.22,1.-gain);
                 else if(gain>1.10)

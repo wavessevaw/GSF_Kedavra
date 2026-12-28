@@ -165,7 +165,7 @@ float patchLuma(int slot,vec2 at){
                      textureLod(s_samplers[slot],at+vec2(d.x,-d.y),0).rgb+
                      textureLod(s_samplers[slot],at+vec2(-d.x,d.y),0).rgb)*.25);
 }
-bool distribution(uint lid,float scale) {
+uint distribution(uint lid,float scale,int probes) {
     if(lid<4u)panEvidence[lid]=0;
     barrier();
     vec2 p=(vec2(lid%8u,lid/8u)+.5)*.125;
@@ -174,7 +174,7 @@ bool distribution(uint lid,float scale) {
     lens.w*=scale*scale;
     vec2 velocity=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw*scale;
     vec4 gradient=texelFetch(s_samplers[3],ivec2(3,0),0)*scale;
-    for(int i=0;i<(scale==1.?2:4);++i){
+    for(int i=0;i<probes;++i){
         vec2 shift=i==0?vec2(0.):i==1?vec2(.018,-.015):
                    i==2?vec2(-.023,.022):vec2(.023,.037);
         vec2 sampleAt=p+shift;
@@ -190,7 +190,7 @@ bool distribution(uint lid,float scale) {
     }
     barrier();
     uvec4 v=uvec4(panEvidence[0],panEvidence[1],panEvidence[2],panEvidence[3]);
-    return v.x+v.y+v.z+v.w>=25u && all(greaterThanEqual(v,uvec4(3)));
+    return all(greaterThanEqual(v,uvec4(3))) ? v.x+v.y+v.z+v.w : 0u;
 }
 void confirm(ivec2 block){
     // May run after an ordered submission which was not complete at
@@ -224,16 +224,18 @@ void confirm(ivec2 block){
             // residual on periodic textures. Verify its projected
             // neighbourhoods as well, requiring all four quadrants.
             // Every lane executes the same shared-memory barriers.
-            bool timed=false;
-            if(u_lambda>=.5 && u_lambda<=2.5 && u_lambda!=1.){
-                timed=distribution(lid,u_lambda);
+            bool compare=u_lambda>=.5 && u_lambda<=2.5 && u_lambda!=1.;
+            uint timed=0u;
+            if(compare){
+                timed=distribution(lid,u_lambda,4);
                 barrier();
             }
-            if(timed)gain=u_lambda;
-            else{
-                bool distributed=distribution(lid,1.);
-                supported=supported || distributed;
-            }
+            // Beating a stationary image does not establish which
+            // moving clock is right. When the elapsed-time model
+            // qualifies, give unit displacement the very same probes.
+            uint equalStep=distribution(lid,1.,timed>=25u?4:2);
+            if(timed>=25u && timed>equalStep)gain=u_lambda;
+            else supported=supported || equalStep>=25u;
         }
         if(lid==0u){
             // A negative second moment marks a verified turn, including

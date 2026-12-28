@@ -1116,7 +1116,14 @@ namespace kfg
                 // Threshold 8 pixels per slot along either axis at 2..5 slots.
                 const int speed=std::max(centre[0]&0x7fff,centre[1]&0x7fff);
                 static constexpr int threshold[]={0,0,0x4c00,0x4e00,0x5000,0x5100};
-                if(info.turn && speed<0x7c00){
+                // A missing perspective fit isn't evidence of a stationary
+                // camera. Keep the centre even for pure translations.
+                if(speed>=0x7c00 || magnitude>=0x7c00){
+                    info.turn=false;
+                    info.cut=true; // discard corrupt motion before -ffast-math
+                    return info;
+                }
+                {
                     auto decode=[](uint16_t h){
                         int e=(h>>10)&31, m=(h&1023)+(e?1024:0);
                         return std::ldexp(float(h&32768?-m:m),e?e-25:-24);
@@ -1201,8 +1208,8 @@ namespace kfg
         // as a missed deadline, including after a short on-time pair.
         const bool needTurn=KfgForecast::tracks(hz,cap);
         const auto prior=start?Motion(end,needTurn,fc.span):KfgForecast::Pair{};
-        fc.displayPressure(flipUneven.load(std::memory_order_relaxed));
-        const bool expose=fc.aperture(prior,hz);
+        if(slot>fc.last)fc.displayPressure(flipUneven.load(std::memory_order_relaxed));
+        const bool regularExposure=fc.aperture(prior,hz);
         const unsigned priorSpan=fc.span;
         if(!fc.cooldown)ObserveCamera(s.intent,end,prior);
         else s.intent.clear();
@@ -1210,9 +1217,14 @@ namespace kfg
         // with ordinary bridges. Missing timestamp support, pressure or
         // a missed flip disables this optional route. Its entire prefix
         // is charged by TimingDrain to the real presentation workload.
-        const bool budget=s.queryPool && !s.bQueryUnsupported && !s.analysisTimingFailed &&
-            s.pendingQueries.size()<k_uTimingSlots &&
-            fc.headroom(s.flAnalysisUsLast,s.predictedUsLast,s.ulGridPeriod);
+        const bool timed=s.queryPool && s.analysisPool && !s.bQueryUnsupported &&
+            !s.analysisTimingFailed && s.pendingQueries.size()<k_uTimingSlots &&
+            s.pendingAnalysis.size()<k_uAnalysisSlots;
+        const bool budget=timed && fc.headroom(s.flAnalysisUsLast,s.predictedUsLast,s.ulGridPeriod);
+        // Require timestamp headroom to substitute a warp for an endpoint.
+        // Once acquired, release on the existing pressure hysteresis.
+        const bool retime=needTurn && s.nTransfer==KFG_TRANSFER_SDR && timed &&
+            (budget || (fc.media.active && !fc.fieldPause));
         bool freshField=false;
         KfgForecast::Step step{Phase::Repeat};
         if(s.bNewSource){
@@ -1224,7 +1236,8 @@ namespace kfg
             // Never reuse a cut's vectors. Independently validate the
             // NEXT interval, which can be continuous after a flash.
             if(freshField)trust.cut=false;
-            step=fc.arrive(s.ulPendingID,slot,cap,hz,adjacent,trust);
+            step=fc.arrive(s.ulPendingID,slot,cap,hz,adjacent,trust,freshField);
+            step=fc.align(step,prior,true,retime && !freshField);
             s.ulLastCommitID=s.ulPendingID;
             RecordCopy(cmd,layer0.tex,cur.pColor.get());
             cur.ulLatchNs=s.ulLastSourceNs;
@@ -1242,6 +1255,7 @@ namespace kfg
             kfg_tuning tune=kfg_default_tuning();
             tune.transfer=s.nTransfer;
             tune.camera_ratio=seed>=0 ? kfg_camera_ratio(start->ulIntervalNs,end->ulIntervalNs) : 0.f;
+            if(fc.media.corrected && tune.camera_ratio>0)tune.camera_ratio=1.f;
             kfg_predict_analyze(&s.analysisPlan,s.uWidth,s.uHeight,fa,fb,step.analyze,seed,&tune);
             if(step.analyze && (fc.shutterPause || fc.cooldown || fc.slow || fc.slowWarp || fc.misses))
                 s.analysisPlan.pass[s.analysisPlan.n-2].params.flags&=~KFG_FLAG_ORACLE;
@@ -1252,11 +1266,13 @@ namespace kfg
             s.uAnalysisNext=0;
         }else{
             step=fc.held(s.ulPendingID,slot,cap,hz,prior);
+            step=fc.align(step,prior,false,retime);
         }
 
+        const bool expose=fc.displayAperture(prior,regularExposure);
         // The pad was sampled during this paint, after the last source latch.
         // Generated and real presentations share the same bounded camera time.
-        const bool cameraOnly=expose && fc.allowLead(prior,hz) &&
+        const bool cameraOnly=expose && !fc.media.corrected && fc.allowLead(prior,hz) &&
             s.nTransfer==KFG_TRANSFER_SDR && !freshField &&
             (step.generated() || step.phase==Phase::Carry ||
              (step.phase==Phase::Native && !s.bNewSource));
@@ -1283,6 +1299,9 @@ namespace kfg
                 s.uAnalysisNext=s.analysisPlan.n-1;
                 RecordPlan(cmd,s.analysisPlan,r,0,s.uAnalysisNext);
                 kfg_current_pair(&plan,s.uWidth,s.uHeight,b,c,(c+1)%k_uRing,s.nTransfer);
+                // Selection stays centred, pairWarp transports that
+                // field to the real bridge time, including non-midpoints.
+                plan.pass[plan.n-1].params.t=t;
                 ++s.reassessed;
             }else if(step.phase==Phase::Bridge)
                 kfg_bridge_output(&plan,s.uWidth,s.uHeight,b,c,t,step.ratio,s.nTransfer);
@@ -1293,13 +1312,13 @@ namespace kfg
                 plan.pass[0].params.lambda=step.ratio;
             }
             float shift=0;
-            if(!freshField && !fc.cooldown && !fc.slow && !fc.slowWarp && !fc.misses)
+            if(!freshField && (!fc.media.corrected || step.phase==Phase::Project) && !fc.cooldown && !fc.slow && !fc.slowWarp && !fc.misses)
                 shift=s.intent.correction(start->ulLatchNs,end->ulLatchNs,
                     KfgForecast::horizon(step),step.phase==Phase::Project,fc.delay==1 && fc.span==2);
             plan.pass[plan.n-1].params.cut_threshold=fc.retime(step,shift);
             plan.pass[plan.n-1].params.flags|=kfg_late_camera(lead,fc.span);
             if(expose && fc.span>=2)
-                plan.pass[plan.n-1].params.radius=KfgForecast::shutterTicks(fc.span,hz);
+                plan.pass[plan.n-1].params.radius=fc.displayTicks(fc.span,hz);
             if(fc.longPair(step,hz))
                 plan.pass[plan.n-1].params.flags|=KFG_FLAG_LONG_PAIR;
             RecordPlan(cmd,plan,r);
@@ -1337,7 +1356,7 @@ namespace kfg
             if(past && real){
                 kfg_plan filter;
                 kfg_expose_output(&filter,s.uWidth,s.uHeight,
-                    FrameIndex(s,past),FrameIndex(s,real),KfgForecast::shutterTicks(priorSpan,hz),s.nTransfer);
+                    FrameIndex(s,past),FrameIndex(s,real),fc.displayTicks(priorSpan,hz),s.nTransfer);
                 filter.pass[0].params.flags|=kfg_late_camera(lead,priorSpan);
                 RecordPlan(cmd,filter,r);
                 s.pLastShown=s.pOutput[s.uNextOutput].get();

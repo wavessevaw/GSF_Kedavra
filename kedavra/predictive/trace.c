@@ -3,6 +3,8 @@
 // stdin: ONLY real 800p frames. stdout: generated RGBA. stderr: schedule and costs.
 #define KFG_TRACE
 #include "replay.c"
+extern int apply_exposure(void);
+extern int fractional(void);
 extern int reassess(void);
 extern float late_at(int);
 extern int shutter_ticks(int);
@@ -51,6 +53,7 @@ int main(int argc, char **argv){
         kfg_plan p;
         double warp=0,an=0;
         float camera=axes ? late_at(tick):0.f;
+        if(fractional())expose=display && apply_exposure();
         if(!expose)camera=0;
         if(camera>0)fprintf(stderr,"LEAD %d %.6f\n",tick,camera);
         kfg_plan flow;
@@ -58,11 +61,12 @@ int main(int argc, char **argv){
             kfg_tuning tune=kfg_default_tuning();
             int seed=analyze&&valid&&!st[0]?(int)a:-1;
             if(seed>=0)tune.camera_ratio=kfg_camera_ratio(dt*prev,dt*(tick-last));
+            if(fractional() && tune.camera_ratio>0)tune.camera_ratio=1.f;
             kfg_predict_analyze(&flow,WIDTH,HEIGHT,analyze?a:b,b,analyze,seed,&tune);
             if(analyze && getenv("KFG_REPLAY_NO_ORACLE"))
                 flow.pass[flow.n-2].params.flags&=~KFG_FLAG_ORACLE;
             if(reassess()){
-                if(mode!='B'||!analyze||ph!=.5f)return 10;
+                if(mode!='B'||!analyze||!(ph>0 && ph<1))return 10;
                 --flow.n;
                 warp=ms(&e,&flow);
                 flow.pass[0]=flow.pass[flow.n];
@@ -71,7 +75,10 @@ int main(int argc, char **argv){
             }
         }
         if(mode=='B'||mode=='S'||mode=='P'){
-            if(reassess())kfg_current_pair(&p,WIDTH,HEIGHT,a,b,(b+1)%KFG_RING,KFG_TRANSFER_SDR);
+            if(reassess()){
+                kfg_current_pair(&p,WIDTH,HEIGHT,a,b,(b+1)%KFG_RING,KFG_TRANSFER_SDR);
+                p.pass[p.n-1].params.t=ph;
+            }
             else if(mode=='B')kfg_bridge_output(&p,WIDTH,HEIGHT,a,b,ph,ratio,KFG_TRANSFER_SDR);
             if(mode=='S')kfg_settle_output(&p,WIDTH,HEIGHT,a,b,ph,KFG_TRANSFER_SDR);
             if(mode=='P'){
@@ -109,6 +116,7 @@ int main(int argc, char **argv){
             }
             prev=tick-last;last=tick;
         }
+        if(fractional())fprintf(stderr,"FRACTION %d\n",tick);
         fprintf(stderr,"T %d %u %c %d %.5f %.3f %.3f %.2f %.2f %.2f %.2f %.3f %.3f\n",tick,count-1,mode,delay,ph,an,warp,st[6],st[7],st[20],st[21],st[2],st[3]);
     }
     if(axes)fclose(axes);

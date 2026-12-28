@@ -7,8 +7,13 @@ static unsigned panel(){
     const char *hz=std::getenv("KFG_REPLAY_HZ");
     return hz?unsigned(std::atoi(hz)):90u;
 }
+static KfgForecast clockModel;
+static bool exposed=false;
+extern "C" int apply_exposure(){return exposed;}
 extern "C" int shutter_ticks(int span){
-#ifdef KFG_PANEL_CLOCK
+#ifdef KFG_MEDIA_CLOCK
+    return clockModel.displayTicks(span,panel());
+#elif defined(KFG_PANEL_CLOCK)
     return KfgForecast::shutterTicks(span,panel());
 #else
     return span;
@@ -21,7 +26,6 @@ extern "C" int turn_clock(unsigned cap) {
     return panel()>=85 && cap*2>=panel();
 #endif
 }
-static KfgForecast clockModel;
 static KfgForecast::Step current{};
 static bool freshField=false;
 static bool leadEligible=false;
@@ -30,6 +34,13 @@ extern "C" float late_at(int slot) {
 #ifdef KFG_MOTION_LOCK
     auto period=1000000000ull/panel();
     return intent.cameraLead((slot+1000)*period,period,leadEligible,clockModel.delay);
+#else
+    return 0;
+#endif
+}
+extern "C" int fractional(){
+#ifdef KFG_MEDIA_CLOCK
+    return clockModel.media.corrected;
 #else
     return 0;
 #endif
@@ -62,9 +73,17 @@ extern "C" int step_at(int slot, unsigned cap, unsigned id, int arrival, int val
     pair.fast=clock.span>=2 && std::max(std::abs(pair.x),std::abs(pair.y))>=8.f*clock.span;
     const bool expose=clock.aperture(pair,panel());
 #endif
-    const auto s=arrival?clock.arrive(id,slot,cap,panel(),id>1,pair):clock.held(id,slot,cap,panel(),pair);
+#ifdef KFG_MEDIA_CLOCK
+    auto s=arrival?clock.arrive(id,slot,cap,panel(),id>1,pair,freshField):clock.held(id,slot,cap,panel(),pair);
+#else
+    auto s=arrival?clock.arrive(id,slot,cap,panel(),id>1,pair):clock.held(id,slot,cap,panel(),pair);
+#endif
 #ifdef KFG_MOTION_LOCK
-    leadEligible=expose && clock.allowLead(pair,panel()) && !freshField &&
+#if defined(KFG_MEDIA_CLOCK) && !defined(KFG_P4_CONTROL)
+    s=clock.align(s,pair,arrival,spare && spare[0]=='1' && !freshField && clock.tracks(panel(),cap));
+    exposed=clock.displayAperture(pair,expose);
+#endif
+    leadEligible=expose && !fractional() && clock.allowLead(pair,panel()) && !freshField &&
         (s.generated() || s.phase==KfgForecast::Phase::Carry ||
          (s.phase==KfgForecast::Phase::Native && !arrival));
 #endif
@@ -101,7 +120,7 @@ extern "C" float intent_at(int tick, int last, int interval, char mode,
     intent.sample(now,{{pad[0],pad[1],pad[2],pad[3]},pad[4],pad[5]});
     if(valid)
         intent.observe(a,b,stats[6],stats[7],stats[20],stats[21],stats[0]==1,stats[3]==0,stats[4],stats[5]);
-    if(freshField)return 0;
+    if(freshField || (fractional() && mode!='P'))return 0;
     if(mode=='B')return intent.correction(b,now,phase,false);
 #ifdef KFG_PANEL_CLOCK
     if(mode=='S'||mode=='P')return intent.correction(a,b,phase,mode=='P',

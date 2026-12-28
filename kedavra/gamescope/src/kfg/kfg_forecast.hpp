@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include "kfg_sched.h"
 
@@ -9,6 +10,7 @@
 // Anchors are display slots rather than paints. No CPU wait and no FIFO drain.
 #define KFG_PANEL_CLOCK 1
 #define KFG_MOTION_LOCK 1
+#define KFG_MEDIA_CLOCK 1
 struct KfgForecast {
     static constexpr bool panel(unsigned hz) {return hz==60 || hz==80 || hz>=85;}
     static constexpr bool tracks(unsigned hz,unsigned cap) {
@@ -44,6 +46,7 @@ struct KfgForecast {
         bool verified=false, canPrime=false, starting=false, predicted=false, awaiting=false;
         float vx=0,vy=0,error=0;
         uint64_t issued=0;
+        unsigned mediaSpan=0;
         static bool fit(const Pair &p){
             return p.ready() && p.turn && !p.cut && !p.quiet &&
                    p.x*p.x+p.y*p.y>=4 && p.lx*p.lx+p.ly*p.ly>=4;
@@ -57,7 +60,11 @@ struct KfgForecast {
         if(!m.awaiting || !p.ready() || p.seq==m.issued || !span)return;
         m.awaiting=false;
         if(p.cut)return;
-        float dx=p.x/span-m.vx,dy=p.y/span-m.vy;
+        // A source-clock prediction expected an equal *displacement*.
+        // Check the hypothesis actually used at issue time, never pick
+        // whichever of two clocks happens to score better afterwards.
+        unsigned ticks=m.mediaSpan?m.mediaSpan:span;
+        float dx=p.x/ticks-m.vx,dy=p.y/ticks-m.vy;
         float q=Motion::fit(p) ? (dx*dx+dy*dy)/std::max(1.f,m.vx*m.vx+m.vy*m.vy) : 1.f;
         m.verified=q<.01f;
         ++validated;
@@ -90,7 +97,11 @@ struct KfgForecast {
             ++locks;
         }
         m.canPrime=false;
-        if(m.fixed==1 && span>=3 && (m.loss || m.error>.04f || !justProjected)){
+        // Do not insert another delay tick because the old display
+        // clock lost a vote *before* a fractional turn was confirmed.
+        const bool sameTurn=media.active && justProjected && span==3 &&
+            !matrix.conflict && matrix.vote>.25f && Fractional::same(media.sample,p);
+        if(m.fixed==1 && span>=3 && !sameTurn && (m.loss || m.error>.04f || !justProjected)){
             m.fixed=2;++safetyTrips;
         }
         // Never consume an extra tick by speeding through a moving view.
@@ -106,11 +117,12 @@ struct KfgForecast {
     uint64_t id=0;
     int64_t anchor=0, last=-1;
     unsigned sustained=0,span=0,delay=0,misses=0,slow=0,slowWarp=0,cooldown=0;
-    bool due=false,lateSeen=false,primed=false;
+    bool due=false,lateSeen=false,primed=false,restarting=false;
     // Position already reached by the last camera projection and
     // residual at the next real arrival, in tenths of a display slot.
     // Store the partial step after a carry as well as a full projection.
     int reached=0, residual=0;
+    unsigned projectionSpan=0;
     unsigned split(unsigned position,int weight) const {
         return unsigned(30*int(position)+weight*residual);
     }
@@ -171,7 +183,8 @@ struct KfgForecast {
         const float h=horizon(s);
         if(h<=0)return 0;
         previousProjection=std::min(h,std::max(previousProjection,h*(1.f+change)));
-        if(projected==last)reached=int(previousProjection*float(span)*10.f+.5f);
+        if(media.corrected)media.position=1.f+previousProjection;
+        if(projected==last)reached=int(previousProjection*float(projectionSpan)*10.f+.5f);
         return previousProjection/h-1.f;
     }
     // A real pair longer than 1/30 s, or a held slot which proves
@@ -186,8 +199,15 @@ struct KfgForecast {
                pair.turn && pair.fast && !cooldown && !slow && !slowWarp && !misses;
     }
     bool currentPair(int64_t slot,unsigned cap,unsigned hz,const Pair &prior) const {
-        return tracks(hz,cap) && span==2 && slot-anchor==2 && !due &&
-               delay==1 && !cooldown && !shutterPause && !slow && !slowWarp &&
+        // The first pan after a stationary view has no trustworthy
+        // direction in the previous pair. Confirm from the current pair
+        // even after a longer hold if the compositor has spare time.
+        const auto gap=slot-anchor;
+        const bool regular=span==2 && gap==2 && delay==1;
+        const bool restart=span>=2 && span<=5 && gap>=3 && gap<=5 &&
+            (delay==1 || delay==2) && !prior.cut && prior.x*prior.x+prior.y*prior.y<4.f;
+        return tracks(hz,cap) && (regular || restart) && !due &&
+               !cooldown && !shutterPause && !slow && !slowWarp &&
                !misses && prior.ready() && !prior.turn && !prior.quiet;
     }
     bool allowLead(const Pair &p,unsigned hz) const {
@@ -195,16 +215,269 @@ struct KfgForecast {
         // fit on *both* presentations. At 60 Hz losing just one offset
         // makes an objectionable long/short step. Keep the input brake
         // and retiming, but never shift the camera endpoints on LCD.
-        return hz>60 && motion.fixed==delay && delay && motion.steady>=2 && !motion.loss &&
+        return !matrix.conflict && matrix.reliability>.8f && hz>60 && motion.fixed==delay && delay && motion.steady>=2 && !motion.loss &&
                motion.error<.025f && aperture(p,hz) && Motion::fit(p);
     }
+    // Match direction in image space, not gamepad space. Each cell retains
+    // decaying evidence for equal displacement per source vs per refresh.
+    // The grid cannot initiate motion or certify a stale/unfinished pair.
+    struct DirectionMatrix {
+        struct Cell {float vote=0, mass=0;uint32_t seen=0;};
+        Cell cells[46][8]{};
+        unsigned span=0, ring[12]{}, used=0, head=0, sum=0;
+        uint32_t serial=0;
+        // A first long pair may have a centre estimate before there is
+        // a reliable perspective term. It can supply cadence evidence
+        // only after independent, fully fitted pairs confirm the motion.
+        unsigned warm=0;
+        Pair initial{};
+        Pair prior{};
+        float fps=0, vote=0, reliability=1;
+        bool conflict=false;
+        static float square(float x,float y){return x*x+y*y;}
+        static float error(const Pair &a,const Pair &b,float ratio){
+            return square(b.x-ratio*a.x,b.y-ratio*a.y)/std::max(4.f,square(b.x,b.y));
+        }
+        // Result is bilinear even at the 7 -> 0 angular boundary. We
+        // never round a source rate to select a hard motion policy.
+        float blend(float rate,float sector,float sample,float weight){
+            rate=std::clamp(rate,1.f,45.f);
+            int i=std::min(44,int(rate)), j=int(sector);
+            float x=rate-i,y=sector-j;
+            float total=0,mass=0;
+            for(int a=0;a<2;a++)for(int b=0;b<2;b++){
+                float w=(a?x:1-x)*(b?y:1-y);
+                if(w<=0)continue;
+                auto &e=cells[i+a][(j+b)&7];
+                float decay=1.f/(1.f+.06f*float(serial-e.seen));
+                if(serial-e.seen>120)decay=0;
+                e.vote=e.vote*decay+sample*w*weight;
+                e.mass=e.mass*decay+w*weight;
+                e.seen=serial;
+                total+=w*e.vote;mass+=w*e.mass;
+            }
+            return total/(mass+.1f);
+        }
+        void observe(const Pair &p,unsigned dt,unsigned hz){
+            if(!p.ready() || !dt || dt>5 || prior.seq==p.seq)return;
+            if(p.cut){*this={};return;}
+            ++serial;
+            sum=sum-ring[head]+dt;
+            ring[head]=dt;head=(head+1)%12;
+            used=std::min(12u,used+1);
+            fps=float(used*hz)/sum;
+            conflict=false;reliability=1;vote=0;
+            if(serial==1 && dt==3 && !p.quiet && !p.turn &&
+               square(p.x,p.y)>=36.f){initial=p;warm=1;}
+            else if(warm){
+                float a=error(initial,p,1.f),b=error(initial,p,2.f/3.f);
+                if(warm<4 && dt==2 && Motion::fit(p) && a<.0144f && 4*a<b &&
+                   (warm==1 || error(prior,p,1.f)<.0036f))++warm;
+                else warm=0;
+            }
+            if(Motion::fit(p)){
+                float sector=std::atan2(p.y,p.x)*1.273239545f;
+                if(sector<0)sector+=8;
+                float sample=0,weight=0;
+                if(Motion::fit(prior) && span){
+                    float frame=error(prior,p,1.f);
+                    float clock=error(prior,p,float(dt)/span);
+                    float best=std::min(frame,clock);
+                    conflict=prior.x*p.x+prior.y*p.y<=0 || best>.09f;
+                    reliability=std::clamp(1.f-12.f*best,0.f,1.f);
+                    if(!conflict && dt!=span){
+                        sample=(clock-frame)/(clock+frame+.0001f);
+                        weight=reliability;
+                    }
+                }
+                vote=blend(fps,sector,sample,weight);
+            }else reliability=0;
+            span=dt;prior=p;
+        }
+    } matrix;
+    int displayTicks(unsigned slots,unsigned hz) const {
+        if(!media.corrected)return shutterTicks(slots,hz);
+        return int(.5f+(hz==60?1.5f:1.f)/media.stride);
+    }
+    bool displayAperture(const Pair &p,bool normal) const {
+        if(!media.corrected)return normal;
+        return (p.x*p.x+p.y*p.y)*media.stride*media.stride>=64.f;
+    }
+    // Games which advance the camera at a steady rate per REAL frame
+    // can latch at 2,3,2,... display ticks. Only these turns need a
+    // separate media clock. A simulation already timed to vblank has
+    // proportional displacement and must retain the ordinary schedule.
+    struct Fractional {
+        static constexpr unsigned width=32;
+        unsigned intervals[width]{}, n=0, proof=0, window=0, policy=0;
+        bool active=false, corrected=false;
+        Pair sample{};
+        float phase=0, stride=0, position=0;
+        int64_t tick=-1;
+
+        static bool same(const Pair &a,const Pair &b){
+            auto sq=[](float x,float y){return x*x+y*y;};
+            return Motion::fit(a) && Motion::fit(b) &&
+                sq(a.x-b.x,a.y-b.y)<.0036f*sq(b.x,b.y) &&
+                sq(a.lx-b.lx,a.ly-b.ly)<.0324f*sq(b.lx,b.ly);
+        }
+        // Every latch bounds its content time in a one-tick interval.
+        // Intersect the slopes of all such bounds, then centre the
+        // remaining uncertainty in the phase of the latest source.
+        bool fit(unsigned dt,float &at,float &step){
+            for(unsigned i=std::min(n,width-1);i>0;--i)intervals[i]=intervals[i-1];
+            intervals[0]=dt;n=std::min(width,n+1);
+            if(n<2)return false;
+            float lo=2,hi=5,age[width+1]{};
+            window=0;
+            for(unsigned i=1;i<=n;++i){
+                float previousLo=lo,previousHi=hi;
+                unsigned previousWindow=window;
+                window|=1u<<intervals[i-1];
+                age[i]=age[i-1]+intervals[i-1];
+                for(unsigned j=0;j<i;++j){
+                    lo=std::max(lo,(age[i]-age[j]-1)/(i-j));
+                    hi=std::min(hi,(age[i]-age[j]+1)/(i-j));
+                }
+                // On an FPS change retain the longest feasible suffix
+                // instead of waiting for the old 32 pairs to age out.
+                if(lo>=hi){
+                    n=i-1;lo=previousLo;hi=previousHi;window=previousWindow;
+                    // Retain a confirmed turn through a three-interval suffix.
+                    // Acquiring on a new regime still needs the longer proof.
+                    if(n<(active?3u:4u))return false;
+                    break;
+                }
+            }
+            if(lo>=hi || (window&(window-1))==0)return false;
+            const float period=.5f*(lo+hi);
+            // age[i] = i*period + e(now) - e(then), 0 <= e < 1.
+            float a=0,b=1;
+            for(unsigned i=1;i<=n;++i){
+                a=std::max(a,age[i]-i*period);
+                b=std::min(b,age[i]-i*period+1);
+            }
+            if(b<a)return false;
+            step=1.f/period;
+            // Keep the target inside the real pair through the normal
+            // endpoint. A later slot may still use the existing bounded
+            // projection, but the fit never requests an additional one.
+            at=1.f-(std::min(period,1.f+policy)-.5f*(a+b))*step;
+            return true;
+        }
+    } media;
+    // Keep motion estimation, pressure and the fallback clock running.
+    // Only redistribute existing or pending phases inside real endpoints.
+    Step align(Step s,const Pair &p,bool arrival,bool spare){
+        auto &m=media;
+        // held() leaves last untouched on a second compositor paint
+        // targeting the same vblank. It is not a missed display slot.
+        if(!arrival && s.phase==Phase::Repeat && m.tick==last)return s;
+        const int64_t age=last-anchor;
+        // Don't collapse a previously advanced interpolation position
+        // into a near-identical fallback midpoint. No extra dispatch.
+        auto release=[&]() {
+            if(m.corrected && m.policy==2 && age==1 && !arrival && p.ready() && !p.cut &&
+               !p.quiet && s.phase==Phase::Settle && m.tick+1==last){
+                s.num=unsigned((1.f+m.position)*512.f+.5f);s.den=1024;
+            }
+            m={};return s;
+        };
+        if(!spare || matrix.conflict || !delay || delay>2 || (m.policy && m.policy!=delay) || cooldown || slow || slowWarp || shutterPause ||
+           misses || !Motion::fit(p) || span<2 || span>5 ||
+           (m.tick>=0 && last!=m.tick+1))return release();
+        if(arrival){
+            if(!s.analyze || (s.phase!=Phase::Carry && s.phase!=Phase::Bridge)){
+                m={};return s;
+            }
+            if(!Fractional::same(m.sample,p) || p.seq==m.sample.seq)m={};
+            m.sample=p; m.policy=delay;
+            if(referenceSpan>=2 && referenceSpan<=5)m.proof|=1u<<referenceSpan;
+            float phase=0,stride=0;
+            // Equal-motion evidence can acquire the clock sooner.
+            // A stable source-paced turn can cross integer FPS bins
+            // without falling out of lock. Measured reversal always wins.
+            if(matrix.warm==4 && m.n>=1 && !m.active && delay==1 && span==2 &&
+               referenceSpan==2 && !motion.loss){
+                m.n=0;
+                for(unsigned dt:{3u,2u,2u,2u})m.fit(dt,phase,stride);
+                m.proof|=1u<<3;
+            }
+            bool valid=m.fit(span,phase,stride);
+            // The one long latch can slide out of the window after a
+            // long run of doubles. Ease back to the midpoint clock
+            // rather than paying all the accumulated phase in one tick.
+            if(m.active && !valid && delay==1 && span==2 && m.n==Fractional::width &&
+               m.window==(1u<<2) && m.position<.98f){
+                phase=stride=.5f;
+                valid=true;
+            }
+            m.active=valid && (m.proof&m.window)==m.window && !matrix.conflict && matrix.vote>-.25f &&
+                (m.active || m.n>=5 || matrix.vote>.25f);
+            if(m.active){
+                // Converge smoothly instead of jumping to the fitted time.
+                float natural=m.position+stride-1;
+                float slew=.025f+.018f*std::max(0.f,matrix.vote);
+                m.phase=std::clamp(std::clamp(phase,natural-slew,natural+slew),0.f,1.f-(delay-.98f)*stride);
+                // If a projection already spent part of this pair, reserve
+                // half the remaining distance for the next endpoint.
+                if(delay==1 && m.position>1.f)m.phase=std::min(m.phase,.5f*m.position);
+                m.stride=stride;
+            }
+        }else if(!Fractional::same(m.sample,p) || age<1 || age>4 ||
+                 (s.phase!=Phase::Native && s.phase!=Phase::Settle &&
+                  s.phase!=Phase::Project))return release();
+        m.corrected=false;
+        m.tick=last;
+        if(!m.active){
+            m.position=s.phase==Phase::Native?1.f:s.phase==Phase::Project?1.f+horizon(s):float(s.num)/s.den;
+            return s;
+        }
+        const float u=m.phase+float(age)*m.stride;
+        m.corrected=true;
+        if(s.phase==Phase::Project){
+            // Shorten the existing projection only. Never undo braking,
+            // extend a forecast, or change scheduled holds into predictions.
+            float h=std::min(horizon(s),std::max(.001f,u-1.f));
+            // A missed half-rate arrival leaves three moves to the
+            // next possible real endpoint. Divide the remaining distance
+            // across those moves without extending any forecast.
+            if(delay==1 && age==2 && span==2)
+                h=std::min(h,std::max(.001f,(2.f*m.position-1.f)/3.f));
+            if(motion.predicted)motion.mediaSpan=span;
+            s.ratio=h;
+            // Do not let a conservative camera clock leave an object
+            // projecting beyond it on the very same presentation.
+            if(h<float(s.num)/s.den){
+                s.num=std::max(1u,unsigned(h*1024.f));s.den=1024;
+            }
+            m.position=1.f+h;
+            return s;
+        }
+        if(u<=.012f && arrival){
+            m.position=0;
+            if(s.phase==Phase::Bridge)--bridges;
+            return {Phase::Carry,0,1,1.f,true};
+        }
+        if(u>=.988f && age==delay){
+            m.position=1;
+            if(s.phase==Phase::Settle)--settles;
+            return {Phase::Native};
+        }
+        if(s.phase==Phase::Carry)++bridges;
+        if(s.phase==Phase::Native)++settles;
+        unsigned num=std::clamp(unsigned(u*1024.f+.5f),1u,1023u);
+        m.position=float(num)/1024.f;
+        return {arrival?Phase::Bridge:Phase::Settle,num,1024,1.f,arrival};
+    }
     void reset() {
+        media={};matrix={};
         motion={};
         id=0; sustained=span=delay=misses=slow=slowWarp=cooldown=0;
         fieldPause=0;lastCurrent=false;
         reference={};referenceSpan=0;previousProjection=0;
-        projected=-1;reached=residual=0;slip=0;shutterPause=0;
-        anchor=0;last=-1;due=lateSeen=primed=false;
+        projected=-1;projectionSpan=0;reached=residual=0;slip=0;shutterPause=0;
+        anchor=0;last=-1;due=lateSeen=primed=restarting=false;
     }
     void pressure(unsigned &streak) {
         if(++streak>=3){
@@ -233,16 +506,22 @@ struct KfgForecast {
         return true;
     }
     Step arrive(uint64_t source,int64_t slot,unsigned cap,unsigned hz,bool adjacent,
-                const Pair &prior) {
+                const Pair &prior,bool freshField=false) {
+        matrix.observe(prior,span,hz);
         checkForecast(prior);
         unsigned before=span,previousDelay=delay;
         bool justProjected=slot>0 && projected==slot-1;
+        // Confirm must test the velocity actually used by the
+        // projector, including a restart after a stationary hold.
+        const unsigned forecastTicks=justProjected && projectionSpan?projectionSpan:before;
+        projectionSpan=0;
         projected=-1;
         previousProjection=0;
         referenceSpan=tracks(hz,cap) && before>=2 && prior.ready() && prior.turn &&
                       !prior.cut && !prior.quiet && !cooldown ? before : 0;
         reference=referenceSpan ? prior : Pair{};
         residual=0;
+        restarting=false;
         bool pending=due;
         span=(id && source>id && adjacent && slot>anchor && slot-anchor<=5)?
             unsigned(slot-anchor):0;
@@ -318,6 +597,14 @@ struct KfgForecast {
             if(tracks(hz,cap) && delay==2 && justProjected && span>=3)
                 residual=std::clamp(reached-10*int(span-3),-10,10);
             s.num=span-delay;s.den=span;
+            // Restart from rest: the old endpoint stayed on screen
+            // through the gap. A newly measured pair has delay+1 moves
+            // left, independent of how long the endpoint was held.
+            if(freshField && span>=3 && !justProjected && !prior.turn &&
+               !prior.cut && prior.x*prior.x+prior.y*prior.y<4.f){
+                restarting=true;
+                s.num=1;s.den=delay+1;
+            }
             if(tracks(hz,cap) && delay==1 && justProjected && span==4 && reached>=15){
                 // Share the remaining distance equally with the native endpoint.
                 s.num=10*span+reached;s.den=20*span;
@@ -325,8 +612,8 @@ struct KfgForecast {
             if(residual){s.num=split(s.num,2);s.den*=30;}
             // Confirm checks this candidate on the new real pair.
             // A 2 -> 5 gap needs a 2.5x trial even at constant speed.
-            s.ratio=pan && before==2 && span==5?2.5f:
-                std::clamp(float(span)/float(before),.5f,2.f);
+            s.ratio=pan && forecastTicks==2 && span==5?2.5f:
+                std::clamp(float(span)/float(forecastTicks),.5f,2.f);
             ++bridges;
         }
         lateSeen=false;
@@ -341,6 +628,7 @@ struct KfgForecast {
             if(motion.loss)--motion.loss;
             motion.error*=.875f;
         }
+        matrix.observe(pair,span,hz);
         checkForecast(pair);
         if(!primed && !due && age==1 && !span && !cooldown)motion.canPrime=true;
         if(motion.starting){
@@ -360,6 +648,7 @@ struct KfgForecast {
             if(age<delay && (ordered || usable(pair))){
                 if(ordered)++queued;
                 ++settles;
+                if(restarting)return {Phase::Settle,unsigned(age)+1,delay+1};
                 unsigned n=unsigned(span-delay+age);
                 if(residual)return {Phase::Settle,split(n,1),30*span};
                 return {Phase::Settle,n,span};
@@ -419,14 +708,24 @@ struct KfgForecast {
         else if(tracks(hz,cap) && nominal==2 && delay==2 && span==2 && pair.turn)
             horizon=elapsed==1?.35f:.50f;
         if(3*elapsed>2*ticks || !usable(pair))return repeat;
+        // A four-slot interval that started from rest was shown in
+        // three equal moves. Continue that visible velocity through
+        // at most two missing ticks. Never switch to the faster
+        // clock midway through a projection or under GPU pressure.
+        const bool resume=restarting && span==4 && delay==2 && elapsed<=2 &&
+            (elapsed==1 || (projected==slot-1 && projectionSpan==3)) &&
+            Motion::fit(pair) && !matrix.conflict && !shutterPause && !fieldPause &&
+            !slow && !slowWarp && !misses && !cooldown;
+        projectionSpan=resume?delay+1:span;
+        if(resume)horizon=float(elapsed)/projectionSpan;
         if(Motion::fit(pair)){
-            motion.predicted=true;
+            motion.predicted=true;motion.mediaSpan=0;
             motion.issued=pair.seq;
-            motion.vx=pair.x/span;motion.vy=pair.y/span;
+            motion.vx=pair.x/projectionSpan;motion.vy=pair.y/projectionSpan;
         }
         if(pair.turn && !slow && !slowWarp && (horizon<=.5f || extended || projected==slot-1)){
             projected=slot;
-            reached=int(horizon*float(span)*10.f+.5f);
+            reached=int(horizon*float(projectionSpan)*10.f+.5f);
         }
         ++projects;
         // Keep the conservative horizon for unmodelled motion. Only
