@@ -4,6 +4,7 @@
 #define KFG_TRACE
 #include "replay.c"
 extern int apply_exposure(void);
+extern float analysis_ratio(float);
 extern int fractional(void);
 extern int reassess(void);
 extern float late_at(int);
@@ -61,7 +62,7 @@ int main(int argc, char **argv){
             kfg_tuning tune=kfg_default_tuning();
             int seed=analyze&&valid&&!st[0]?(int)a:-1;
             if(seed>=0)tune.camera_ratio=kfg_camera_ratio(dt*prev,dt*(tick-last));
-            if(fractional() && tune.camera_ratio>0)tune.camera_ratio=1.f;
+            tune.camera_ratio=analysis_ratio(tune.camera_ratio);
             kfg_predict_analyze(&flow,WIDTH,HEIGHT,analyze?a:b,b,analyze,seed,&tune);
             if(analyze && getenv("KFG_REPLAY_NO_ORACLE"))
                 flow.pass[flow.n-2].params.flags&=~KFG_FLAG_ORACLE;

@@ -43,7 +43,13 @@ vec4 tap_sharp(int slot, vec2 pos, ivec2 size)
 #define PREDICT_METHOD 5
 #endif
 vec4 field(vec2 pix) {
-    return textureLod(s_samplers[2],(pix+0.5)/(4.*u_scale*vec2(textureSize(s_samplers[2],0))),0);
+    // Current-pair selection encodes forward motion at mid-phase.
+    // turn() uses inverse motion. Do not treat the occlusion weight
+    // of a current pair as confidence in a separate local layer.
+    vec4 v=textureLod(s_samplers[2],(pix+0.5)/(4.*u_scale*vec2(textureSize(s_samplers[2],0))),0);
+    if(warpVariant==7u || (warpVariant==0u && (u_flags&KFG_FLAG_PAIR)!=0))
+        v=vec4(-v.xy,0.,0.);
+    return v;
 }
 vec3 here(int slot,ivec2 p){return texelFetch(s_samplers[slot],p,0).rgb;}
 float diff(vec3 a,vec3 b){vec3 d=abs(a-b);return max(d.r,max(d.g,d.b));}
@@ -344,49 +350,11 @@ vec3 resonance(vec3 base,vec2 q,vec2 anchor,float err,float speed,vec2 h){
                              max(max(base,sample1),max(max(a,b),max(c,d))));
 }
 
-// Reconstruct from the actual source coordinates. Geometric support,
-// sight coverage and foreground ownership take precedence over phase.
-vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
+vec3 chooseLayer(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge,
+                vec2 span,vec2 d,float speed,bool slowLayer,vec2 h,vec3 x,vec3 y){
     ivec2 ip=ivec2(p);
     vec3 hold=bridge && u_t<=.5?a:b;
     float change=diff(a,b);
-    if(centre(p) && (aimCore(ip) || ink(ip)))return hold;
-    bool ok0=inside(q0) && !covered(q0);
-    bool ok1=inside(q1) && !covered(q1);
-    if(!ok0 && !ok1)return hold;
-    vec2 span=q0-q1;
-    float speed=length(span);
-    vec2 d=field(p).xy*u_scale;
-    vec2 h=shutter(span);
-    bool slowLayer=length(d)<max(2.,.40*speed);
-    if(!ok0 || !ok1){
-        if(change<.01*unit && slowLayer && pinned(p,unit))return hold;
-        return ok1?turnSample(1,q1,h):turnSample(0,q0,h);
-    }
-    // A close fence can move faster than the horizon. Interpolate
-    // the local surface only where nearby motion samples agree, its
-    // displacement is distinct and the two real patches match better.
-    if(speed>22. && !slowLayer && bridge){
-        vec2 local=bridgePhase() && u_level==0?p:q1;
-        vec4 mv=field(local);
-        vec2 offset=mv.xy*u_scale;
-        float disparity=length(offset-span);
-        if(mv.z>.37 && disparity>max(3.,.075*speed) && disparity<.65*speed){
-            vec2 side=vec2(-span.y,span.x)*(5./speed);
-            vec2 l=field(local+side).xy*u_scale, r=field(local-side).xy*u_scale;
-            if(min(length(offset-l),length(offset-r))<max(2.,.09*speed)){
-                vec2 va=p+u_t*offset,vb=va-offset;
-                if(inside(va) && inside(vb) && !covered(va) && !covered(vb)){
-                    float next=patchError(va,vb,unit);
-                    if(next+.095*unit<.55*patchError(q0,q1,unit)){
-                        q0=va;q1=vb;span=offset;
-                    }
-                }
-            }
-        }
-    }
-    vec3 x=turnSample(0,q0,h);
-    vec3 y=turnSample(1,q1,h);
     float err=diff(x,y);
     // On wide pans test the two sides beyond a single motion block.
     // Reuse the same five flow reads below. A repeated pixel is not a
@@ -535,10 +503,100 @@ vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
     w1*=u_t*max(.15,1.-1.65*k1);
     return mix(x,y,w1/(w0+w1));
 }
+
+// A subpixel sampling error on a repeating edge changes sign across
+// that edge. An occlusion usually has a persistent colour bias.
+// Bound both the signed mean and the mean absolute luma residual.
+// These taps only decide ownership. They never enter the output colour.
+float rayAgreement(vec2 q0,vec2 q1){
+    vec3 bias=vec3(0.);
+    float l1=0.;
+    for(int i=0;i<4;i++){
+        vec2 shift=vec2(i<2?-.8:.8,(i&1)==0?-.8:.8);
+        vec3 delta=kfg_tap(0,q0+shift,u_fullSize).rgb-kfg_tap(1,q1+shift,u_fullSize).rgb;
+        bias+=delta;
+        l1+=kfg_luma(abs(delta));
+    }
+    return max(.25*kfg_luma(abs(bias)),.14*l1);
+}
+
+// Reconstruct from the actual source coordinates. Geometric support,
+// sight coverage and foreground ownership take precedence over phase.
+vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
+    ivec2 ip=ivec2(p);
+    vec3 hold=bridge && u_t<=.5?a:b;
+    float change=diff(a,b);
+    if(centre(p) && (aimCore(ip) || ink(ip)))return hold;
+    bool ok0=inside(q0) && !covered(q0);
+    bool ok1=inside(q1) && !covered(q1);
+    if(!ok0 && !ok1)return hold;
+    vec2 span=q0-q1;
+    float speed=length(span);
+    vec2 d=field(p).xy*u_scale;
+    vec2 h=shutter(span);
+    bool slowLayer=length(d)<max(2.,.40*speed);
+    if(!ok0 || !ok1){
+        if(change<.01*unit && slowLayer && pinned(p,unit))return hold;
+        return ok1?turnSample(1,q1,h):turnSample(0,q0,h);
+    }
+    // A close fence can move faster than the horizon. Interpolate
+    // the local surface only where nearby motion samples agree, its
+    // displacement is distinct and the two real patches match better.
+    if(speed>22. && !slowLayer && bridge){
+        vec2 local=bridgePhase() && u_level==0?p:q1;
+        vec4 mv=field(local);
+        vec2 offset=mv.xy*u_scale;
+        float disparity=length(offset-span);
+        if(mv.z>.37 && disparity>max(3.,.075*speed) && disparity<.65*speed){
+            vec2 side=vec2(-span.y,span.x)*(5./speed);
+            vec2 l=field(local+side).xy*u_scale, r=field(local-side).xy*u_scale;
+            if(min(length(offset-l),length(offset-r))<max(2.,.09*speed)){
+                vec2 va=p+u_t*offset,vb=va-offset;
+                if(inside(va) && inside(vb) && !covered(va) && !covered(vb)){
+                    float next=patchError(va,vb,unit);
+                    if(next+.095*unit<.55*patchError(q0,q1,unit) &&
+                       ((u_flags&(KFG_FLAG_SCRGB|KFG_FLAG_PQ))!=0 || rayAgreement(q0,q1)>.065)){
+                        q0=va;q1=vb;span=offset;
+                    }
+                }
+            }
+        }
+    }
+    vec3 x=turnSample(0,q0,h);
+    vec3 y=turnSample(1,q1,h);
+    vec3 result=chooseLayer(p,q0,q1,a,b,unit,bridge,span,d,speed,slowLayer,h,x,y);
+    vec3 view=bridge?mix(x,y,u_t):y;
+    if((u_flags&(KFG_FLAG_SCRGB|KFG_FLAG_PQ))!=0 || centre(p) ||
+       speed<12. || diff(view,result)<.035)return result;
+    float merit=rayAgreement(q0,q1);
+    if(merit>=.078)return result;
+    if(change<.075 && stablePatch(ip,unit))return result;
+    return mix(view,result,smoothstep(.03,.078,merit));
+}
 #define KFG_ECLIPSE_WARP
 #include "kfg_warp.comp"
 void main() {
     if(warpVariant==7u || (warpVariant==0u && (u_flags&KFG_FLAG_PAIR)!=0)){
+        // The first recovered interval has a CURRENT fit, not a prior.
+        // Stay on the same pinhole path as subsequent slots if confirmed.
+        // Retain pairWarp for cuts, HDR, zoom, roll and uncertain fits.
+        ivec2 atPixel=ivec2(gl_GlobalInvocationID.xy);
+        if(any(greaterThanEqual(atPixel,u_dstSize)))return;
+        vec4 state=texelFetch(s_samplers[3],ivec2(0),0);
+        vec2 rotation=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).xy;
+        vec2 plane=texelFetch(s_samplers[3],ivec2(3,0),0).xz;
+        if(state.x<.5 && state.w>0. && length(rotation)>2. && length(plane)<2. &&
+            (u_flags&(KFG_FLAG_SCRGB|KFG_FLAG_PQ))==0){
+            vec2 displacement=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
+            float norm=2./float(u_srcSize.x);
+            vec2 pixel=vec2(atPixel);
+            vec2 pt=((pixel+.5)/u_scale-.5*vec2(u_srcSize))*norm;
+            vec2 from=pixel+ray(pt,displacement,rotation,plane,u_t,norm)*u_scale;
+            vec2 to=pixel+ray(pt,displacement,rotation,plane,u_t-1.,norm)*u_scale;
+            vec3 c=turn(pixel,from,to,here(0,atPixel),here(1,atPixel),1.,true);
+            imageStore(dst,atPixel,vec4(c,1));
+            return;
+        }
         pairWarp();return;
     }
     // Bridge and Settle share the long-pair path; at regular cadence

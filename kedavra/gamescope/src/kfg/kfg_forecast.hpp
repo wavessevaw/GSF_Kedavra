@@ -35,6 +35,12 @@ struct KfgForecast {
         unsigned num=0,den=1;
         float ratio=1.f;
         bool analyze=false;
+        bool resumed=false;
+        float analysisRatio(float observed,bool fractional) const {
+            if (observed<=0) return observed;
+            if (fractional) return 1.f;
+            return resumed && phase==Phase::Bridge ? ratio : observed;
+        }
         bool generated() const {
             return phase==Phase::Bridge || phase==Phase::Settle || phase==Phase::Project;
         }
@@ -612,6 +618,10 @@ struct KfgForecast {
             if(residual){s.num=split(s.num,2);s.den*=30;}
             // Confirm checks this candidate on the new real pair.
             // A 2 -> 5 gap needs a 2.5x trial even at constant speed.
+            // Restart from a stationary hold. Analysis and presentation
+            // must use the same three moving ticks. Counting the held
+            // fourth as motion adds false acceleration in Settle.
+            s.resumed=before==4 && forecastTicks==3;
             s.ratio=pan && forecastTicks==2 && span==5?2.5f:
                 std::clamp(float(span)/float(forecastTicks),.5f,2.f);
             ++bridges;

@@ -45,6 +45,13 @@ extern "C" int fractional(){
     return 0;
 #endif
 }
+extern "C" float analysis_ratio(float observed){
+#ifdef KFG_MEDIA_CLOCK
+    return current.analysisRatio(observed,fractional());
+#else
+    return observed;
+#endif
+}
 extern "C" int reassess(){return freshField;}
 extern "C" float set_timing(float adjustment){
 #ifdef KFG_PANEL_CLOCK

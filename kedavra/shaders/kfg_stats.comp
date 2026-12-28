@@ -141,6 +141,86 @@ void camera(uint lid, ivec2 size, bool backward, out vec2 c, out vec4 m)
 // to one sample per cell. Reuse histogram LDS and a single work group.
 // Vote only when one transform actually explains most of the viewport.
 vec2 perp(vec2 d){return vec2(-d.y,d.x);}
+// The block solve can leave a fraction of a texel of pan error, which
+// alternately doubles and sharpens high-frequency texture. Refine centre
+// displacement and the lens coefficient along its fitted axis against
+// the two real SDR colours already bound for Oracle. No extra pass.
+// J = [gx, gy, (g dot at)(at dot axis)] is the small-angle derivative.
+// Solve damped, robust normal equations in reused histogram LDS, bound
+// both updates and verify the actual ray on disjoint probe sequences.
+// The early exits and loop counts must be uniform over all 256 lanes.
+float readPrior(vec2 p,ivec2 dims){
+    return kfg_luma(kfg_tap(4,p,dims).rgb);
+}
+void lockTexture(uint lid,ivec2 cell, inout vec2 c,inout vec2 lens){
+    if((u_flags&KFG_FLAG_ORACLE)==0 || length(lens)<2. || length(c)<6.)return;
+    ivec2 dims=textureSize(s_samplers[5],0);
+    vec2 scale=vec2(dims)/vec2(u_fullSize);
+    float ih=2./float(u_fullSize.x);
+    vec2 axis=normalize(lens);
+    vec2 c0=c,lens0=lens;
+    for(int it=0;it<2;it++){
+        vec3 aa=vec3(0),ab=vec3(0),bb=vec3(0);
+        for(int i=0;i<4;i++){
+            vec2 pos=vec2(cell)+fract(vec2(.381966,.735)*float(i+1)+.031*float(lid));
+            vec2 p=floor(pos*vec2(dims)/16.);
+            vec2 at=((p+.5)/scale-.5*vec2(u_fullSize))*ih;
+            vec2 q=p+scale*ray(at,c,lens,vec2(0),1.,ih);
+            if(any(lessThan(q,vec2(2))) || any(greaterThan(q,vec2(dims-3))))continue;
+            float e=kfg_luma(texelFetch(s_samplers[5],ivec2(p),0).rgb)-readPrior(q,dims);
+            vec2 g=vec2(readPrior(q+vec2(.75,0),dims)-readPrior(q-vec2(.75,0),dims),
+                        readPrior(q+vec2(0,.75),dims)-readPrior(q-vec2(0,.75),dims))*scale/1.5;
+            vec3 j=vec3(g,dot(g,at)*dot(at,axis));
+            float w=1./(.0025+e*e+dot(g,g));
+            aa+=w*j*j;
+            ab+=w*j*j.yzx;
+            bb+=w*j*e;
+        }
+        s_acc[lid]=bb;
+        for(uint k=0u;k<3u;++k){
+            s_hist[k*256u+lid]=floatBitsToUint(aa[k]);
+            s_hist[(3u+k)*256u+lid]=floatBitsToUint(ab[k]);
+        }
+        barrier();
+        for(uint s=128u;s>0u;s>>=1){
+            if(lid<s){
+                s_acc[lid]+=s_acc[lid+s];
+                for(uint k=0u;k<6u;++k){
+                    uint j=k*256u+lid;
+                    s_hist[j]=floatBitsToUint(uintBitsToFloat(s_hist[j])+uintBitsToFloat(s_hist[j+s]));
+                }
+            }
+            barrier();
+        }
+        for(uint k=0u;k<3u;++k){
+            aa[k]=uintBitsToFloat(s_hist[k*256u]);
+            ab[k]=uintBitsToFloat(s_hist[(3u+k)*256u]);
+        }
+        mat3 lhs=mat3(aa.x,ab.x,ab.z, ab.x,aa.y,ab.y, ab.z,ab.y,aa.z);
+        vec3 step3=inverse(lhs+mat3(.8))*s_acc[0];
+        barrier();
+        c+=clamp(step3.xy,vec2(-.45),vec2(.45));
+        lens+=axis*clamp(step3.z,-.95,.95);
+    }
+    vec2 score=vec2(0);
+    for(int i=0;i<3;i++){
+        vec2 p=floor((vec2(cell)+fract(vec2(.275,.657)*float(i+1)+.013*float(lid)))*vec2(dims)/16.);
+        vec2 at=((p+.5)/scale-.5*vec2(u_fullSize))*ih;
+        vec2 q0=p+scale*ray(at,c0,lens0,vec2(0),1.,ih);
+        vec2 q1=p+scale*ray(at,c,lens,vec2(0),1.,ih);
+        if(any(lessThan(min(q0,q1),vec2(1))) || any(greaterThan(max(q0,q1),vec2(dims-2))))continue;
+        float actual=kfg_luma(texelFetch(s_samplers[5],ivec2(p),0).rgb);
+        score+=min(vec2(.075),abs(actual-vec2(readPrior(q0,dims),readPrior(q1,dims))));
+    }
+    s_acc[lid]=vec3(score,0);
+    barrier();
+    for(uint s=128u;s>0u;s>>=1){
+        if(lid<s)s_acc[lid]+=s_acc[lid+s];
+        barrier();
+    }
+    if(s_acc[0].y>=.994*s_acc[0].x){c=c0;lens=lens0;}
+    barrier();
+}
 void refineCamera(uint lid,ivec2 cell,ivec2 size) {
     ivec2 q=min((cell*2+1)*size/32,size-1);
     vec2 d=((vec2(q)+.5)-.5*vec2(size))*(2./float(size.x));
@@ -344,6 +424,8 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
             barrier();
         }
     }
+    // Only the pure rotation path in ray() uses this derivative.
+    if(length(ab)<2.)lockTexture(lid,cell,c,lens);
     if(lid==0u){
         // Attenuate sub-pixel fit noise only. Large innovations and new
         // pan directions cannot inherit the last velocity.

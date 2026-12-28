@@ -1255,7 +1255,7 @@ namespace kfg
             kfg_tuning tune=kfg_default_tuning();
             tune.transfer=s.nTransfer;
             tune.camera_ratio=seed>=0 ? kfg_camera_ratio(start->ulIntervalNs,end->ulIntervalNs) : 0.f;
-            if(fc.media.corrected && tune.camera_ratio>0)tune.camera_ratio=1.f;
+            tune.camera_ratio=step.analysisRatio(tune.camera_ratio,fc.media.corrected);
             kfg_predict_analyze(&s.analysisPlan,s.uWidth,s.uHeight,fa,fb,step.analyze,seed,&tune);
             if(step.analyze && (fc.shutterPause || fc.cooldown || fc.slow || fc.slowWarp || fc.misses))
                 s.analysisPlan.pass[s.analysisPlan.n-2].params.flags&=~KFG_FLAG_ORACLE;

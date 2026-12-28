@@ -170,6 +170,10 @@ static void resumeGuard(){
     }
     auto bridge=f.arrive(3,9,45,90,true,moving);
     assert(bridge.phase==P::Bridge && std::abs(bridge.ratio-5.f/3)<1.e-5);
+    assert(bridge.resumed && bridge.analysisRatio(1.25f,false)==bridge.ratio);
+    assert(bridge.analysisRatio(1.25f,true)==1.f && bridge.analysisRatio(0.f,false)==0.f);
+    auto next=f.arrive(4,13,45,90,true,moving);
+    assert(!next.resumed && next.analysisRatio(.8f,false)==.8f);
     assert(!f.restarting && !f.projectionSpan);
 }
 
