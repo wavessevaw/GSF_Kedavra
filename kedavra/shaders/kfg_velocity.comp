@@ -81,6 +81,20 @@ vec4 corrected(ivec2 block){
             if(i==0 && dot(lens.xy,lens.xy)>1.)e=max(.0,cost*.76-.003);
         }
     }
+    // A narrow object can share a motion cell with moving scenery.
+    // If neither the camera nor the anchor explains this interval, try
+    // a slow neighbour. Score the actual pair at the target, never copy
+    // a neighbour's colour. Keep the existing winner on marginal gains.
+    if(e>.018 && dot(lens.xy,lens.xy)>4. && dot(cam,cam)>100.){
+        for(int k=0;k<4;k++){
+            ivec2 off=k==0?ivec2(1,0):k==1?ivec2(-1,0):k==2?ivec2(0,1):ivec2(0,-1);
+            vec2 alt=texelFetch(s_samplers[2],clamp(block+off,ivec2(0),u_dstSize-1),0).xy;
+            if(dot(alt,alt)>.25*dot(cam,cam) || dot(alt,alt)<.09 || alt==best)continue;
+            float cost=bridgeCost(p,alt);
+            if(cost+.005<e*.77){e=cost;best=alt;}
+            if(e<.006)break;
+        }
+    }
     float confidence=1.-smoothstep(.6,1.55,e/max(.016,zero));
     return vec4(best,confidence,e);
 }

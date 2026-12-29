@@ -9,6 +9,66 @@ using P=F::Phase;
 static F::Pair pan(unsigned n, unsigned span) {
     return {true,n,n,true,false,false,true,true,9.f*span,0,6.f*span,0};
 }
+static void fractional(unsigned hz) {
+    // 24/60, 32/80 and 36/90. Equal camera displacement per source
+    // arrives on alternating 2- and 3-tick intervals.
+    F warm;
+    unsigned src=0;
+    const unsigned cap=hz/2;
+    for(unsigned t=0;t<80;t++){
+        auto p=src>=2?pan(src,3):F::Pair{};
+        bool arrival=t==src*5/2;
+        auto raw=arrival?warm.arrive(++src,t,cap,hz,t!=0,p):warm.held(src,t,cap,hz,p);
+        auto out=warm.align(raw,p,arrival,true);
+        if(out.phase==P::Project)warm.retime(out,0);
+    }
+    assert(warm.media.active && warm.motion.fixed==2 && !warm.due);
+    auto prior=pan(src,3);
+    // A one-poll delay at the long interval may retain the timing,
+    // but must not authenticate an unfinished pair or project it.
+    {
+        F f=warm;
+        auto p=prior;
+        --p.completed;
+        auto raw=f.arrive(src+1,80,cap,hz,true,p);
+        auto out=f.align(raw,p,true,true);
+        assert(f.delay==2 && f.motion.fixed==2 && f.motion.coast==1);
+        assert(out.phase==P::Bridge && out.num==1 && out.den==3);
+        assert(!f.media.active && !f.motion.verified && !f.allowLead(p,hz));
+        auto next=pan(src+1,3);
+        assert(f.held(src+1,81,cap,hz,next).phase==P::Settle);
+        assert(f.held(src+1,82,cap,hz,next).phase==P::Native);
+        --next.completed;
+        f.arrive(src+2,83,cap,hz,true,next);
+        assert(!f.motion.fixed); // no second long coast without a fresh lock
+    }
+    for(bool arrivalNoise:{false,true}){
+        F f=warm;
+        auto p=prior;
+        if(arrivalNoise)p.x*=1.08f;
+        auto raw=f.arrive(src+1,80,cap,hz,true,p);
+        auto bridge=f.align(raw,p,true,true);
+        assert(bridge.phase==P::Bridge && f.media.corrected);
+        auto next=pan(src+1,3);
+        next.x*=1.08f;
+        auto held=f.held(src+1,81,cap,hz,next);
+        auto settle=f.align(held,next,false,true);
+        assert(settle.phase==P::Settle && f.media.corrected);
+        assert(settle.num*bridge.den>bridge.num*settle.den);
+    }
+    for(unsigned i=0;i<6;i++){
+        F f=warm;
+        auto p=prior;
+        if(i==0)p.cut=true;
+        if(i==1){p.x*=-1;p.lx*=-1;}
+        if(i==2)p.x*=1.17f;
+        if(i==3)f.slowWarp=1;
+        if(i==4){p.x*=1.08f;f.media.active=false;}
+        auto raw=f.arrive(src+1,80,cap,hz,true,p);
+        f.align(raw,p,true,i!=5);
+        assert(!f.media.active && !f.media.corrected);
+    }
+}
 static void run(unsigned hz) {
     F f;
     const unsigned cap=hz/2;
@@ -55,7 +115,7 @@ static void run(unsigned hz) {
     }
 }
 int main(){
-    for(unsigned hz:{60u,80u,90u})run(hz);
+    for(unsigned hz:{60u,80u,90u}){run(hz);fractional(hz);}
     KfgIntent p;
     constexpr uint64_t dt=11111111;
     auto at=[](unsigned t){return (1000+t)*dt;};

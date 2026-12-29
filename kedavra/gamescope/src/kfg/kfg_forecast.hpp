@@ -88,7 +88,16 @@ struct KfgForecast {
         if(!supported){
             // Carry through a short loss of the fit. Retire an extra tick on
             // quiet/unsupported motion, never on a camera projection.
-            if((m.fixed==2 || (previousDelay==2 && m.loss)) && !p.quiet && m.coast<3 && pending && span==2){
+            // One inconclusive fit at a 3-slot arrival must not collapse
+            // an established 2-tick delay to 1. Doing so spends a second
+            // tick on this bridge, then stalls when lock is reacquired.
+            // Retain timing only. Readiness, cut and pressure checks on
+            // the actual bridge/settle are unchanged.
+            const bool coastLong=m.fixed==2 && previousDelay==2 && span==3 &&
+                !pending && !m.coast && media.active && !justProjected &&
+                p.valid && p.mapped && !slow && !slowWarp && !misses && !shutterPause;
+            if((m.fixed==2 || (previousDelay==2 && m.loss)) && !p.quiet && m.coast<3 &&
+               ((pending && span==2) || coastLong)){
                 ++m.coast;m.fixed=delay=2;
             }else m.fixed=0;
             m.canPrime=false;m.steady=0;m.verified=false;
@@ -321,10 +330,10 @@ struct KfgForecast {
         float phase=0, stride=0, position=0;
         int64_t tick=-1;
 
-        static bool same(const Pair &a,const Pair &b){
+        static bool same(const Pair &a,const Pair &b, bool locked=false){
             auto sq=[](float x,float y){return x*x+y*y;};
             return Motion::fit(a) && Motion::fit(b) &&
-                sq(a.x-b.x,a.y-b.y)<.0036f*sq(b.x,b.y) &&
+                sq(a.x-b.x,a.y-b.y)<(locked?.0144f:.0036f)*sq(b.x,b.y) &&
                 sq(a.lx-b.lx,a.ly-b.ly)<.0324f*sq(b.lx,b.ly);
         }
         // Every latch bounds its content time in a one-tick interval.
@@ -392,11 +401,17 @@ struct KfgForecast {
         if(!spare || matrix.conflict || !delay || delay>2 || (m.policy && m.policy!=delay) || cooldown || slow || slowWarp || shutterPause ||
            misses || !Motion::fit(p) || span<2 || span>5 ||
            (m.tick>=0 && last!=m.tick+1))return release();
+        // Hysteresis only while a fractional source clock is already
+        // established. A small velocity-fit fluctuation must not reset
+        // the phase history. Never use it to start projection or to
+        // override a conflict, pressure, cut, or missing measurement.
+        const bool locked=m.active && matrix.vote>.5f && matrix.reliability>.8f &&
+            delay==2 && span<=3 && m.stride>=1.f/3.f;
         if(arrival){
             if(!s.analyze || (s.phase!=Phase::Carry && s.phase!=Phase::Bridge)){
                 m={};return s;
             }
-            if(!Fractional::same(m.sample,p) || p.seq==m.sample.seq)m={};
+            if(!Fractional::same(m.sample,p,locked) || p.seq==m.sample.seq)m={};
             m.sample=p; m.policy=delay;
             if(referenceSpan>=2 && referenceSpan<=5)m.proof|=1u<<referenceSpan;
             float phase=0,stride=0;
@@ -430,7 +445,7 @@ struct KfgForecast {
                 if(delay==1 && m.position>1.f)m.phase=std::min(m.phase,.5f*m.position);
                 m.stride=stride;
             }
-        }else if(!Fractional::same(m.sample,p) || age<1 || age>4 ||
+        }else if(!Fractional::same(m.sample,p,locked) || age<1 || age>4 ||
                  (s.phase!=Phase::Native && s.phase!=Phase::Settle &&
                   s.phase!=Phase::Project))return release();
         m.corrected=false;

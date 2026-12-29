@@ -5,12 +5,14 @@ int main() {
     assert(KfgHudNeedsUpload(true,false,false));
     assert(KfgHudNeedsUpload(false,true,false));
     assert(KfgHudNeedsUpload(false,false,true));
-    assert(!KfgPrefilterHistoryChanged(false,false,true,true)); // Focus on
-    assert(!KfgPrefilterHistoryChanged(true,true,false,false)); // Focus off
-    assert(!KfgPrefilterHistoryChanged(true,true,true,true));   // Focus level
-    assert(KfgPrefilterHistoryChanged(true,false,true,false)); // prefilter changed
-    assert(KfgPrefilterHistoryChanged(true,false,false,false));
-    assert(KfgPrefilterHistoryChanged(false,false,true,false));
-    assert(KfgPrefilterHistoryChanged(true,false,true,true));
-    assert(KfgPrefilterHistoryChanged(true,true,true,false));
+    // Eclipse has no spatial prefilter. A keepalive with an identical HUD
+    // must not erase a pending upload before the command buffer records it.
+    bool pending = KfgHudNeedsUpload(false,true,true);
+    assert(pending);
+    pending = KfgHudNeedsUpload(pending,false,true);
+    assert(pending);
+    pending = KfgHudNeedsUpload(pending,false,false);
+    assert(pending);
+    pending = false; // upload recorded
+    assert(!KfgHudNeedsUpload(pending,false,false));
 }

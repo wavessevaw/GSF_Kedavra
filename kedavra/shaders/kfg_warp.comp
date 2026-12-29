@@ -360,6 +360,18 @@ void main()
 		vec3 sb = w_b > 0.0 ? kfg_tap(1, pb - o, size).rgb + kfg_tap(1, pb + o, size).rgb : vec3(0.0);
 		c = (2.0 * c + 0.5 * mix(sa, sb, w_b)) * (1.0 / 3.0);
 	}
+#ifdef KFG_ECLIPSE_WARP
+    // A cold pair has no previous lens. Enforce the same visibility rule
+    // on this path as on a fitted turn, without touching other editions.
+    if(still_near && spread2>=4. && dot(pa-pb,pa-pb)>16. && (u_flags&(KFG_FLAG_SCRGB|KFG_FLAG_PQ))==0){
+        vec3 a=here(0,p),b=here(1,p);
+        if(diff(a,b)<.012 && diff(c,b)>.035 && onContour(p,a,b))c=mix(a,b,u_t);
+        else if(ina && inb && min(diff(c,a),diff(c,b))>.12){
+            bool blockA=obstructed(pa),blockB=obstructed(pb);
+            if(blockA!=blockB)c=blockA?kfg_tap(1,pb,size).rgb:kfg_tap(0,pa,size).rgb;
+        }
+    }
+#endif
 	if (marker) {
 		// Optical-verification marker: brightness encodes the phase (camera tests only).
 		c = vec3(u_t);

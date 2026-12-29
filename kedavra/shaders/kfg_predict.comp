@@ -520,6 +520,68 @@ float rayAgreement(vec2 q0,vec2 q1){
     return max(.25*kfg_luma(abs(bias)),.14*l1);
 }
 
+// A silhouette may fill only one half of a flow block. Check the two
+// REAL images for one-sided support, not just for an identical centre.
+// Require at least two stable neighbours on the same surface.
+bool onContour(ivec2 p,vec3 a,vec3 b){
+    int support=0;
+    for(int k=0;k<4;k++){
+        ivec2 off=k==0?ivec2(2,0):k==1?ivec2(-2,0):k==2?ivec2(0,2):ivec2(0,-2);
+        ivec2 q=safe(p+off);
+        vec3 x=here(0,q),y=here(1,q);
+        if(diff(x,y)<.038 && max(diff(a,x),diff(b,y))<.080)++support;
+    }
+    return support>=2;
+}
+// A local layer is allowed through the ordinary displacement solver
+// even while the background has a fitted lens. Test the surrounding
+// motion, not the position on the display. A player model, the hands
+// and animated equipment can move relative to one another.
+bool independent(vec2 p,vec2 lens,bool between){
+    if((u_flags&(KFG_FLAG_SCRGB|KFG_FLAG_PQ))!=0 || dot(lens,lens)<4.)return false;
+    vec2 pan=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
+    float speed2=dot(pan*u_scale,pan*u_scale);
+    if(speed2<100.)return false;
+    float limit=clamp(.25*speed2,9.,1024.);
+    // Test motion on both sides of a boundary BEFORE filtering vectors.
+    // Mixing a 2 px hand with a 60 px pan invents a non-existent surface.
+    ivec2 extent=textureSize(s_samplers[2],0);
+    ivec2 g=ivec2(floor((p+.5)/(4.*u_scale)));
+    vec2 d=texelFetch(s_samplers[2],clamp(g,ivec2(0),extent-1),0).xy*u_scale;
+    int nearCount=0;
+    for(int k=0;k<4;k++){
+        ivec2 delta=k==0?ivec2(1,0):k==1?ivec2(-1,0):k==2?ivec2(0,1):ivec2(0,-1);
+        vec2 v=texelFetch(s_samplers[2],clamp(g+delta,ivec2(0),extent-1),0).xy*u_scale;
+        nearCount+=int(dot(v,v)<limit);
+    }
+    // A single lost motion block in a patterned background is not a
+    // foreground mask. Test a wider footprint on the real pair too.
+    bool own=dot(d,d)<limit;
+    if(!own && nearCount<2)return false;
+    // At displacements beyond eight analysis cells the inverse ray can
+    // jump across a whole sight or arm. Expand by one motion cell in
+    // regions with slow witnesses. Let the local solver validate the
+    // actual sample. The threshold is geometric, not tied to refresh.
+    if(dot(pan,pan)>32.*32.)return true;
+    ivec2 ip=ivec2(p);
+    vec3 a=here(0,ip),b=here(1,ip);
+    if(diff(a,b)<.038 && onContour(ip,a,b))return true;
+    if(!own || nearCount<2)return false;
+    // At a discontinuity, the raw endpoints can differ. The selected
+    // displacement still has to explain this surface, or be surrounded
+    // by a coherent cluster of small displacements.
+    if(nearCount==4 && dot(d,d)>1.)return true;
+    vec2 from=p+(between?u_t:1.)*d,to=from-d;
+    return inside(from) && inside(to) && patchError(from,to,1.)<.12;
+}
+// Reject a transported copy of a near surface. Test at the source, not
+// the hole it would fill. Never project a known occluder across the gap.
+bool obstructed(vec2 q){
+    ivec2 ip=safe(ivec2(round(q)));
+    vec3 a=here(0,ip),b=here(1,ip);
+    return diff(a,b)<.034 && length(field(q).xy*u_scale)<5.;
+}
+
 // Reconstruct from the actual source coordinates. Geometric support,
 // sight coverage and foreground ownership take precedence over phase.
 vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
@@ -535,6 +597,14 @@ vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
     vec2 d=field(p).xy*u_scale;
     vec2 h=shutter(span);
     bool slowLayer=length(d)<max(2.,.40*speed);
+    bool layers=speed>7. && (u_flags&(KFG_FLAG_SCRGB|KFG_FLAG_PQ))==0;
+    // A long ray may completely overfly a narrow silhouette. A matching
+    // pair of scenery samples then says nothing about the destination.
+    // On wide turns give supported, nearly identical real colours priority
+    // even if the flow block itself has already been claimed by scenery.
+    bool overflight=speed>32. && (slowLayer?change<.059:change<.012);
+    if(layers && (overflight || (change<.012 && slowLayer)) && onContour(ip,a,b))
+        return bridge?mix(a,b,u_t):b;
     if(!ok0 || !ok1){
         if(change<.01*unit && slowLayer && pinned(p,unit))return hold;
         return ok1?turnSample(1,q1,h):turnSample(0,q0,h);
@@ -564,6 +634,10 @@ vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
     }
     vec3 x=turnSample(0,q0,h);
     vec3 y=turnSample(1,q1,h);
+    if(layers && !slowLayer && diff(x,y)>.09){
+        bool blockA=obstructed(q0),blockB=obstructed(q1);
+        if(blockA!=blockB)return blockA?y:x;
+    }
     vec3 result=chooseLayer(p,q0,q1,a,b,unit,bridge,span,d,speed,slowLayer,h,x,y);
     vec3 view=bridge?mix(x,y,u_t):y;
     if((u_flags&(KFG_FLAG_SCRGB|KFG_FLAG_PQ))!=0 || centre(p) ||
@@ -586,7 +660,7 @@ void main() {
         vec2 rotation=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).xy;
         vec2 plane=texelFetch(s_samplers[3],ivec2(3,0),0).xz;
         if(state.x<.5 && state.w>0. && length(rotation)>2. && length(plane)<2. &&
-            (u_flags&(KFG_FLAG_SCRGB|KFG_FLAG_PQ))==0){
+            (u_flags&(KFG_FLAG_SCRGB|KFG_FLAG_PQ))==0 && !independent(vec2(atPixel),rotation,true)){
             vec2 displacement=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
             float norm=2./float(u_srcSize.x);
             vec2 pixel=vec2(atPixel);
@@ -629,8 +703,10 @@ void main() {
     vec2 tilt=texelFetch(s_samplers[3],ivec2(3,0),0).xz;
     // Only lift the roll restriction for a measured turn. Strong zoom
     // and independent rotations still need the local solver.
-    if(trackedTurn && abs(tilt.x)<max(2.,abs(tilt.y)) &&
-       length(tilt)<max(2.,.65*length(lens.xy))) {
+    bool fitted=trackedTurn && abs(tilt.x)<max(2.,abs(tilt.y)) &&
+                length(tilt)<max(2.,.65*length(lens.xy));
+    bool localLayer=fitted && independent(p,lens.xy,bridge);
+    if(fitted && !localLayer) {
         vec2 c=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
         float ih=2./float(u_srcSize.x);
         vec2 at=((p+.5)/u_scale-.5*vec2(u_srcSize))*ih;
@@ -784,6 +860,12 @@ void main() {
     vec2 q0=q1+d;
     vec2 hi=vec2(u_fullSize-1);
     bool outside=!inside(q1);
+    if(dot(d,d)>(localLayer?6.25:16.) && (localLayer || separated(v)) && (u_flags&(KFG_FLAG_SCRGB|KFG_FLAG_PQ))==0){
+        vec3 prev=bridge?anchor:here(0,ip);
+        if(diff(prev,b)<(localLayer?.05:.009) && onContour(ip,prev,b)){
+            imageStore(dst,ip,vec4(bridge?mix(prev,b,u_t):b,1));return;
+        }
+    }
     if(slow && !bridge && dot(d,d)>4.) {
         if(outside){imageStore(dst,ip,vec4(b,1));return;}
         vec4 back=field(q1);
@@ -820,7 +902,9 @@ void main() {
             vec3 c0=here(0,at),c1=here(1,at);
             float first=diff(c0,c1);
             float second=min(diff(other,anchor),diff(other,b));
-            if(first<.007 && diff(c0,rgb)<.38) {
+            bool fixedSource=first<.007 || (localLayer && first<.04 &&
+                (u_flags&(KFG_FLAG_SCRGB|KFG_FLAG_PQ))==0 && onContour(at,c0,c1));
+            if(fixedSource && diff(c0,rgb)<.38) {
                 ivec2 bt=safe(ivec2(round(preferPast?q1:q0)));
                 bool both=diff(here(0,bt),here(1,bt))<.007;
                 rgb=both && second>.095 ? (preferPast?anchor:b) : other;
@@ -843,6 +927,19 @@ void main() {
         }
     }
     vec3 a=bridge?anchor:here(0,ip);
+    // A divergent block touching a near layer may still carry scenery
+    // through the stock or a sleeve. Reject a third, unrelated colour
+    // only where neither real endpoint supports it. A moving detail
+    // remains free to cross the pixel when both warped samples agree.
+    if(localLayer && diff(rgb,b)>.065 && diff(rgb,a)>.065){
+        vec3 ref=bridge && u_t<=.5?a:b;
+        if(!validA || !validB ||
+           diff(kfg_tap(0,q0,u_fullSize).rgb,kfg_tap(1,q1,u_fullSize).rgb)>.09){
+            float support=diff(a,b);
+            float weight=smoothstep(.04,.14,min(diff(rgb,b),diff(rgb,a))-.25*support);
+            rgb=mix(rgb,ref,weight);
+        }
+    }
     // Reject both incoming background on a stationary foreground and
     // outgoing copies of a foreground carried away by the same camera.
     // Run after the ray correction so evidence uses the final addresses.
