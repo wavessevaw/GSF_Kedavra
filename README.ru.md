@@ -1,3 +1,5 @@
+> **GFG Eclipse 2.0.0 · Sonic** — В этой ветке находится движок Gamescope для [GFG Eclipse](https://github.com/wavessevaw/GFG-Extreme/releases). В [руководстве по Sonic](kedavra/gamescope/SONIC.md#sonic-ru) описана работа при 60, 80 и 90 Гц. Ссылка для скачивания и элементы управления ниже относятся к отдельному плагину GSF Kedavra.
+
 <div align="center">
 
 [English](README.md) · **Русский**

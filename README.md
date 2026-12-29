@@ -1,3 +1,5 @@
+> **GFG Eclipse 2.0.0 · Sonic** — This branch supplies the Gamescope runtime for [GFG Eclipse](https://github.com/wavessevaw/GFG-Extreme/releases). See the [Sonic engine guide](kedavra/gamescope/SONIC.md) for the 60, 80 and 90 Hz presentation paths and build instructions. The download and controls below belong to standalone GSF Kedavra.
+
 <div align="center">
 
 **English** · [Русский](README.ru.md)

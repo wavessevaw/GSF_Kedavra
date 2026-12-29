@@ -1,3 +1,5 @@
+> **GFG Eclipse 2.0.0 · Sonic** — Follow the [Gamescope guide for this branch](gamescope/SONIC.md) to build the runtime. The standalone plugin documentation follows.
+
 # KEDAVRA (GSF 1.2.0 Kedavra)
 
 Independent x2/x3 frame generation for Steam Deck OLED in Gaming Mode, generated and

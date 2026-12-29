@@ -1,3 +1,5 @@
+> **GFG Eclipse 2.0.0 · Sonic** — [Presentation modes, build settings and checks](SONIC.md) for the Eclipse runtime. The standalone integration notes below describe an earlier feature set.
+
 # KEDAVRA in Gamescope
 
 Frame generation and presentation inside the compositor (see
