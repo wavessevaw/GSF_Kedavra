@@ -41,10 +41,14 @@ int main(){
     f.span=f.delay=2;
     s[3]=0x3c00;
     auto still=Motion(&end,true,2);
-    assert(still.ready() && f.currentPair(3,30,60,still));
+    assert(still.ready());
+    // The restart shortcut is part of the hybrid scheduler only. A 60 Hz
+    // display always builds the real A/B field on the dedicated path.
+    assert(f.currentPair(3,45,90,still) && f.currentPair(3,40,80,still));
+    assert(!f.currentPair(3,30,60,still));
     s[6]=0xcd00; // -20 px of translation, with no lens term
     auto pan=Motion(&end,true,2);
-    assert(!pan.turn && pan.x==-20.f && !f.currentPair(3,30,60,pan));
+    assert(!pan.turn && pan.x==-20.f && !f.currentPair(3,45,90,pan) && !f.currentPair(3,40,80,pan));
     s[20]=0xca00;
     pan=Motion(&end,true,2);
     assert(pan.turn && pan.fast && pan.lx==-12.f);
@@ -53,7 +57,7 @@ int main(){
         auto saved=v;
         v=idx&1?0x7c00:0xfe00;
         auto corrupt=Motion(&end,true,2);
-        assert(corrupt.cut && !corrupt.turn && !f.currentPair(3,30,60,corrupt));
+        assert(corrupt.cut && !corrupt.turn && !f.currentPair(3,45,90,corrupt) && !f.currentPair(3,40,80,corrupt));
         v=saved;
     }
     end.analysisSeq=3;
