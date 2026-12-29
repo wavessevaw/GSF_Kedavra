@@ -49,7 +49,7 @@ int main(int argc, char **argv){
         }
         adjustment=set_timing(adjustment);
         if(axes)fprintf(stderr,"ADJUST %d %c %.9g\n",tick,mode,adjustment);
-        int expose=display && valid && prev>=2 && prev<=5 && turn && !st[0] && st[3]>0 &&
+        int expose=hz!=60 && display && valid && prev>=2 && prev<=5 && turn && !st[0] && st[3]>0 &&
             fmaxf(fabsf(st[6]),fabsf(st[7]))>=8.f*prev;
         kfg_plan p;
         double warp=0,an=0;
@@ -63,8 +63,14 @@ int main(int argc, char **argv){
             int seed=analyze&&valid&&!st[0]?(int)a:-1;
             if(seed>=0)tune.camera_ratio=kfg_camera_ratio(dt*prev,dt*(tick-last));
             tune.camera_ratio=analysis_ratio(tune.camera_ratio);
-            kfg_predict_analyze(&flow,WIDTH,HEIGHT,analyze?a:b,b,analyze,seed,&tune);
-            if(analyze && getenv("KFG_REPLAY_NO_ORACLE"))
+            if(hz==60){
+                kfg_interpolate_analyze(&flow,WIDTH,HEIGHT,analyze?a:b,b,(b+1)%KFG_RING,analyze,seed,&tune);
+                if(mode=='B'){
+                    warp=ms(&e,&flow);
+                    flow.n=0;
+                }
+            }else kfg_predict_analyze(&flow,WIDTH,HEIGHT,analyze?a:b,b,analyze,seed,&tune);
+            if(hz!=60 && analyze && getenv("KFG_REPLAY_NO_ORACLE"))
                 flow.pass[flow.n-2].params.flags&=~KFG_FLAG_ORACLE;
             if(reassess()){
                 if(mode!='B'||!analyze||!(ph>0 && ph<1))return 10;
@@ -76,12 +82,16 @@ int main(int argc, char **argv){
             }
         }
         if(mode=='B'||mode=='S'||mode=='P'){
-            if(reassess()){
+            if(hz==60){
+                if(mode=='P'||expose||camera||adjustment||!(ph>0 && ph<1))return 11;
+                kfg_interpolate_generate(&p,WIDTH,HEIGHT,a,b,ph,KFG_TRANSFER_SDR);
+                if(p.n!=1 || kfg_warp_variant(&p.pass[0].params)!=7u)return 12;
+            }else if(reassess()){
                 kfg_current_pair(&p,WIDTH,HEIGHT,a,b,(b+1)%KFG_RING,KFG_TRANSFER_SDR);
                 p.pass[p.n-1].params.t=ph;
             }
             else if(mode=='B')kfg_bridge_output(&p,WIDTH,HEIGHT,a,b,ph,ratio,KFG_TRANSFER_SDR);
-            if(mode=='S')kfg_settle_output(&p,WIDTH,HEIGHT,a,b,ph,KFG_TRANSFER_SDR);
+            else if(mode=='S')kfg_settle_output(&p,WIDTH,HEIGHT,a,b,ph,KFG_TRANSFER_SDR);
             if(mode=='P'){
                 kfg_predict_output(&p,WIDTH,HEIGHT,a,b,ph,KFG_TRANSFER_SDR);
                 p.pass[0].params.lambda=ratio;
@@ -105,10 +115,10 @@ int main(int argc, char **argv){
             emit();
         }
         if(arrival){
-            an=ms(&e,&flow);
+            if(flow.n)an=ms(&e,&flow);
             valid=analyze;
             if(analyze&&kfg_vk_download_rgba16f(&v,&e.stats[b],st))return 7;
-            if(analyze && getenv("KFG_REPLAY_ORACLE")){
+            if(hz!=60 && analyze && getenv("KFG_REPLAY_ORACLE")){
                 double trust=0,gain=0;
                 for(int j=6;j<KFG_STATS_WIDTH;++j){
                     trust+=st[4*j];gain+=st[4*j+1];

@@ -36,6 +36,11 @@ static Score check(unsigned hz,unsigned rate,int octant,bool panel,bool spare,in
                    f.media.position==prior.position && f.media.tick==prior.tick);
         }
         if(panel || !spare || hz%rate==0)assert(!f.media.corrected);
+        if(hz==60){
+            assert(!f.media.active && !f.media.corrected && s.phase!=P::Project);
+            assert(s.phase==raw.phase && s.num==raw.num && s.den==raw.den);
+            if(t>3 && panel)assert(s.phase!=P::Repeat);
+        }
         if(arrive){
             next=(src*hz+offset)/rate;
             float span=panel?float(t-gap):float(base);
@@ -64,7 +69,7 @@ static Score check(unsigned hz,unsigned rate,int octant,bool panel,bool spare,in
 static void guards(unsigned hz,int dir){
     F f;
     float x=20.f*std::cos(dir*.7853981634f),y=20.f*std::sin(dir*.7853981634f);
-    {
+    if(hz!=60){
         F stopped;
         stopped.span=2;stopped.delay=2;
         F::Pair a{true,1,1,true,false,false};
@@ -117,21 +122,23 @@ static void guards(unsigned hz,int dir){
     assert(intent.correction(1016*dt,1018*dt,.5,true,true)<=0);
 }
 // Startup: one late source with only a coarse centre estimate, then
-// repeat 2-tick arrivals. Test expiration as well as a genuine 29 Hz
-// source. The panel-timed twin must never use the source clock.
-static void acquisition(bool panel,bool nearCap){
+// repeat 2-tick arrivals. Test expiration and a source 1 FPS below cap
+// on the two panels that use fractional timing. The panel-timed twin
+// must never use the source clock.
+static void acquisition(unsigned hz,bool panel,bool nearCap){
+    unsigned cap=hz/2,rate=cap-1;
     F f; F::Pair p{};
     unsigned src=0,next=0;
     double last=0;
     bool corrected=false;
     for(unsigned t=0;t<=100;++t){
         bool arrive=t==next;
-        auto raw=arrive?f.arrive(++src,t,30,60,t!=0,p):f.held(src,t,30,60,p);
+        auto raw=arrive?f.arrive(++src,t,cap,hz,t!=0,p):f.held(src,t,cap,hz,p);
         auto s=f.align(raw,p,arrive,true);
         if(panel)assert(!f.media.corrected);
         if(f.media.corrected)corrected=true;
         if(arrive){
-            next=nearCap?(src*60+28)/29:src*2+1;
+            next=nearCap?(src*hz+rate-1)/rate:src*2+1;
             const float dx=panel?14.5f*f.span:(src==2?32.f:29.f);
             p={src>1,src,src,true,false,false,src>2,true,dx,0,src>2?16.f:0.f,0};
         }
@@ -142,7 +149,7 @@ static void acquisition(bool panel,bool nearCap){
             f.retime(s,0);
         }
         if(s.phase==P::Repeat)x=last;
-        if(!panel && t>10)assert(std::abs((x-last)*(nearCap?60./29:2.)-1.)<.20);
+        if(!panel && t>10)assert(std::abs((x-last)*(nearCap?double(hz)/rate:2.)-1.)<.20);
         last=x;
     }
     assert(corrected!=panel);
@@ -179,7 +186,8 @@ static void resumeGuard(){
 
 int main(){
     resumeGuard();
-    for(bool panel:{false,true})for(bool nearCap:{false,true})acquisition(panel,nearCap);
+    for(unsigned hz:{80u,90u})for(bool panel:{false,true})for(bool nearCap:{false,true})
+        acquisition(hz,panel,nearCap);
     puts("hz,fps,octant,offset,control_rms,aligned_rms,aligned_peak,corrected,slots");
     for(unsigned hz:{60u,80u,90u})for(int d=0;d<8;++d){
         guards(hz,d);
@@ -187,7 +195,11 @@ int main(){
         for(unsigned offset:{0u,rate/2,rate-1}){
             auto a=check(hz,rate,d,false,false,offset);
             auto b=check(hz,rate,d,false,true,offset);
-            check(hz,rate,d,true,true,offset);
+            auto display=check(hz,rate,d,true,true,offset);
+            if(hz==60){
+                assert(!b.corrected && a.rms()==b.rms());
+                assert(display.peak<1.e-6);
+            }
             assert(b.rms()<=a.rms()+1.e-6);
             printf("%u,%u,%d,%u,%.6f,%.6f,%.6f,%d,%d\n",hz,rate,d,offset,
                 a.rms(),b.rms(),b.peak,b.corrected,b.frames);

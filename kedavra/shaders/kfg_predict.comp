@@ -571,6 +571,10 @@ bool independent(vec2 p,vec2 lens,bool between){
     // displacement still has to explain this surface, or be surrounded
     // by a coherent cluster of small displacements.
     if(nearCount==4 && dot(d,d)>1.)return true;
+    // The visibility test above fetched the unfiltered texel directly.
+    // The dedicated pair field stores A -> B. This patch check walks the
+    // inverse direction, just as field() does for the filtered sample.
+    if((u_flags&KFG_FLAG_PAIR)!=0 && (u_flags&KFG_FLAG_VARIABLE_INTERVAL)!=0)d=-d;
     vec2 from=p+(between?u_t:1.)*d,to=from-d;
     return inside(from) && inside(to) && patchError(from,to,1.)<.12;
 }

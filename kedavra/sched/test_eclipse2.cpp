@@ -10,7 +10,7 @@ static F::Pair pan(unsigned n, unsigned span) {
     return {true,n,n,true,false,false,true,true,9.f*span,0,6.f*span,0};
 }
 static void fractional(unsigned hz) {
-    // 24/60, 32/80 and 36/90. Equal camera displacement per source
+    // 32/80 and 36/90. Equal camera displacement per source
     // arrives on alternating 2- and 3-tick intervals.
     F warm;
     unsigned src=0;
@@ -115,7 +115,8 @@ static void run(unsigned hz) {
     }
 }
 int main(){
-    for(unsigned hz:{60u,80u,90u}){run(hz);fractional(hz);}
+    // 60 Hz runs the endpoint-only interpolation clock in test_interpolation60.
+    for(unsigned hz:{80u,90u}){run(hz);fractional(hz);}
     KfgIntent p;
     constexpr uint64_t dt=11111111;
     auto at=[](unsigned t){return (1000+t)*dt;};

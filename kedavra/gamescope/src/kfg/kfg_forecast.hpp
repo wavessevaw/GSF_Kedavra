@@ -12,9 +12,10 @@
 #define KFG_MOTION_LOCK 1
 #define KFG_MEDIA_CLOCK 1
 struct KfgForecast {
+    static constexpr bool interpolateOnly(unsigned hz) {return hz==60;}
     static constexpr bool panel(unsigned hz) {return hz==60 || hz==80 || hz>=85;}
     static constexpr bool tracks(unsigned hz,unsigned cap) {
-        return panel(hz) && cap*2==hz;
+        return !interpolateOnly(hz) && panel(hz) && cap*2==hz;
     }
     // Express the typical shutter in 90 Hz periods so equal angular
     // velocities don't soften LCD frames more just for lasting longer.
@@ -133,6 +134,7 @@ struct KfgForecast {
     int64_t anchor=0, last=-1;
     unsigned sustained=0,span=0,delay=0,misses=0,slow=0,slowWarp=0,cooldown=0;
     bool due=false,lateSeen=false,primed=false,restarting=false;
+    bool pairOnly=false, firstThird=false;
     // Position already reached by the last camera projection and
     // residual at the next real arrival, in tenths of a display slot.
     // Store the partial step after a carry as well as a full projection.
@@ -210,7 +212,7 @@ struct KfgForecast {
                last>=anchor && 30*(last-anchor+1)>hz));
     }
     bool aperture(const Pair &pair,unsigned hz) const {
-        return !shutterPause && panel(hz) && span>=2 && pair.ready() && !pair.cut && !pair.quiet &&
+        return !interpolateOnly(hz) && !shutterPause && panel(hz) && span>=2 && pair.ready() && !pair.cut && !pair.quiet &&
                pair.turn && pair.fast && !cooldown && !slow && !slowWarp && !misses;
     }
     bool currentPair(int64_t slot,unsigned cap,unsigned hz,const Pair &prior) const {
@@ -384,6 +386,7 @@ struct KfgForecast {
     // Keep motion estimation, pressure and the fallback clock running.
     // Only redistribute existing or pending phases inside real endpoints.
     Step align(Step s,const Pair &p,bool arrival,bool spare){
+        if(pairOnly)return s;
         auto &m=media;
         // held() leaves last untouched on a second compositor paint
         // targeting the same vblank. It is not a missed display slot.
@@ -493,6 +496,7 @@ struct KfgForecast {
     }
     void reset() {
         media={};matrix={};
+        pairOnly=firstThird=false;
         motion={};
         id=0; sustained=span=delay=misses=slow=slowWarp=cooldown=0;
         fieldPause=0;lastCurrent=false;
@@ -526,8 +530,57 @@ struct KfgForecast {
         if(pair.quiet){++quiet;return false;}
         return true;
     }
+    // 60 Hz: play the real timeline two vblanks behind the latch. A two-slot
+    // pair A,B retires A on B's arrival, then shows the midpoint. For a
+    // three-slot pair A was already shown: issue 1/3 now and 2/3 next.
+    // The following tick always belongs to B, even on a new arrival.
+    // Longer gaps hold at a real endpoint. No time beyond B is synthesized.
+    Step arrive60(uint64_t source,int64_t slot,bool adjacent) {
+        const bool owed=due;
+        span=(id && source>id && adjacent && slot>anchor && slot-anchor<=5)
+            ?unsigned(slot-anchor):0u;
+        id=source;
+        last=anchor=slot;
+        firstThird=due=lateSeen=false;
+        delay=0;
+        if(cooldown){
+            --cooldown; ++skipped;
+        }else if(span>=2){
+            delay=2;
+            due=true;
+            if(owed)return {Phase::Carry,0,1,1.f,true};
+            if(span==2)return {Phase::Repeat,0,1,1.f,true};
+            // Both inputs are available. Cut detection, bidirectional
+            // selection and this first warp are ordered on the GPU.
+            firstThird=true;
+            ++bridges;
+            return {Phase::Bridge,1,3,1.f,true};
+        }
+        // An early commit, discontinuity or pressure cancels the backlog.
+        if(owed)++expired;
+        return {Phase::Native};
+    }
+    Step held60(const Pair &pair,int64_t age) {
+        if(!due)return {Phase::Repeat};
+        if(age==1 && !cooldown){
+            // A submitted pair can be consumed in queue order. Never read
+            // incomplete statistics on the host. Pair warp tests cuts too.
+            const bool ordered=pair.valid && pair.mapped && pair.seq>pair.completed &&
+                               !slow && !slowWarp && !misses;
+            if(ordered || usable(pair)){
+                if(ordered)++queued;
+                ++settles;
+                return firstThird?Step{Phase::Settle,2,3}:Step{Phase::Settle,1,2};
+            }
+            return {Phase::Repeat};
+        }
+        due=false;
+        return {Phase::Native};
+    }
     Step arrive(uint64_t source,int64_t slot,unsigned cap,unsigned hz,bool adjacent,
                 const Pair &prior,bool freshField=false) {
+        if(pairOnly!=interpolateOnly(hz)){reset();pairOnly=interpolateOnly(hz);}
+        if(pairOnly)return arrive60(source,slot,adjacent);
         matrix.observe(prior,span,hz);
         checkForecast(prior);
         unsigned before=span,previousDelay=delay;
@@ -646,9 +699,11 @@ struct KfgForecast {
     }
     Step held(uint64_t current,int64_t slot,unsigned cap,unsigned hz,const Pair &pair){
         Step repeat{Phase::Repeat};
+        if(pairOnly!=interpolateOnly(hz)){reset();pairOnly=interpolateOnly(hz);return repeat;}
         if(!id || id!=current || slot<=last || slot<=anchor)return repeat;
         last=slot;
         int64_t age=slot-anchor;
+        if(pairOnly)return held60(pair,age);
         if(age==1 && !motion.awaiting && follows(pair)){
             if(motion.loss)--motion.loss;
             motion.error*=.875f;

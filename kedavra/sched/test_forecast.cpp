@@ -78,12 +78,22 @@ int main(){
         for(unsigned t=0;t<hz*60;++t){
             auto s=t%2?x.held(fresh,t,cap,hz,good):
                        x.arrive(++fresh,t,cap,hz,t!=0,t>=4?good:F::Pair{});
-            if(s.phase==P::Bridge){assert(s.num*2==s.den);++generated;}
+            if(s.generated()){assert(s.num*2==s.den);++generated;}
             repeat+=s.phase==P::Repeat;
-            if(t>=4)assert(s.phase==(t%2?P::Native:P::Bridge));
+            if(t>=4){
+                if(hz==60)assert(s.phase==(t%2?P::Settle:P::Carry));
+                else assert(s.phase==(t%2?P::Native:P::Bridge));
+            }
         }
-        assert(repeat==2 && generated==fresh-2 && x.projects==0 && !x.expired);
-        printf("%u Hz x2 sources=%u bridges=%u startup_holds=%u\n",hz,fresh,generated,repeat);
+        assert(repeat==2 && generated==fresh-(hz==60?1:2) && !x.projects && !x.expired);
+        printf("%u Hz x2 sources=%u interpolations=%u startup_holds=%u\n",hz,fresh,generated,repeat);
+        if(hz==60){
+            assert(!x.currentPair(hz*60,cap,hz,good));
+            assert(x.held(fresh,hz*60,cap,hz,good).phase==P::Native);
+            for(unsigned tick=1;tick<=6;++tick)
+                assert(x.held(fresh,hz*60+tick,cap,hz,good).phase==P::Repeat);
+            continue;
+        }
         assert(x.currentPair(hz*60,cap,hz,good));
         x.displayPressure(1);
         assert(!x.currentPair(hz*60,cap,hz,good));
@@ -306,7 +316,7 @@ int main(){
             if(i>5)assert(pos>previous && pos<=previous+1.25);
             previous=pos;
         }
-        assert(x.aperture(fit,90) && x.aperture(fit,60) && !x.aperture(fit,50));
+        assert(x.aperture(fit,90) && !x.aperture(fit,60) && !x.aperture(fit,50));
         auto invalid=fit;
         invalid.completed=0;
         assert(!x.aperture(invalid,90));

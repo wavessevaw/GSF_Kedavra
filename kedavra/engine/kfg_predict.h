@@ -134,25 +134,55 @@ static inline void kfg_expose_output(kfg_plan *p,uint32_t w,uint32_t h,
     p->pass[0].params.radius=slots;
 }
 
-// Use the NEW pair's bidirectional field on a difficult half-refresh
-// arrival. Run the existing pyramid and flow only once. Velocity still
-// follows presentation so the next slot can always extrapolate.
-// Reuse B and one retired velocity texture on the same ordered queue.
-// Never alias the previous pair A or the colour/pyramid/stats images.
-static inline void kfg_current_pair(kfg_plan *p,uint32_t w,uint32_t h,
-                                    uint32_t a,uint32_t b,uint32_t spare,int transfer) {
+// Append one bidirectional selection and its two repair passes.
+// Ping-pong B and the retired ring slot. Never overwrite A or use the
+// unallocated global SELECT scratch in the Gamescope integration.
+static inline void kfg_append_pair_selection(kfg_plan *p,uint32_t w,uint32_t h,
+                                            uint32_t a,uint32_t b,uint32_t spare) {
     uint32_t sz[2];
     kfg_analysis_size(w,h,sz);
-    p->n=0;
+    const uint32_t first=p->n;
     kfg_plan_selection(p,sz[0],sz[1],a,b,b,.5f,KFG_FLAG_PAIR,
                        kfg_ref(KFG_ROLE_PAIR_SELECT,b,0));
-    for(uint32_t i=0;i<p->n;++i){
+    for(uint32_t i=first;i<p->n;++i){
         kfg_pass *x=&p->pass[i];
         if(x->dst.role==KFG_ROLE_SELECT)
             x->dst=kfg_ref(KFG_ROLE_PAIR_SELECT,x->dst.ring?spare:b,0);
         if(x->slots[2].role==KFG_ROLE_SELECT)
             x->slots[2]=kfg_ref(KFG_ROLE_PAIR_SELECT,x->slots[2].ring?spare:b,0);
     }
+}
+
+// At 60 Hz one measured A/B field lives until B retires. There is no
+// velocity dispatch, extrapolation or replacement between the thirds.
+static inline void kfg_interpolate_analyze(kfg_plan *p,uint32_t w,uint32_t h,
+                                           uint32_t a,uint32_t b,uint32_t spare,
+                                           int paired,int seed,const kfg_tuning *tune) {
+    kfg_plan_flow(p,w,h,a,b,b,paired,seed,tune);
+    if(!paired)return;
+    const uint32_t first=p->n;
+    kfg_append_pair_selection(p,w,h,a,b,spare);
+    // Compare the halves of the matching window separately so one
+    // occluded side cannot veto a hand or sight on the other side.
+    if(tune->transfer==KFG_TRANSFER_SDR)
+        for(uint32_t i=first;i<p->n;++i)p->pass[i].params.flags|=KFG_FLAG_VARIABLE_INTERVAL;
+}
+
+// Resolve disputed edges against the forward and backward flows of THIS
+// pair. Give the warp read-only access to the matching level-2 flow.
+// HDR retains the existing colour and visibility path.
+static inline void kfg_interpolate_generate(kfg_plan *p,uint32_t w,uint32_t h,
+                                            uint32_t a,uint32_t b,float phase,int transfer) {
+    int flags=kfg_transfer_flags(transfer);
+    if(transfer==KFG_TRANSFER_SDR)flags|=KFG_FLAG_VARIABLE_INTERVAL;
+    kfg_plan_generate(p,w,h,a,b,b,phase,flags);
+}
+
+// Hybrid path for higher refresh rates. Velocity follows presentation.
+static inline void kfg_current_pair(kfg_plan *p,uint32_t w,uint32_t h,
+                                    uint32_t a,uint32_t b,uint32_t spare,int transfer) {
+    p->n=0;
+    kfg_append_pair_selection(p,w,h,a,b,spare);
     kfg_plan warp;
     kfg_plan_generate(&warp,w,h,a,b,b,.5f,kfg_transfer_flags(transfer));
     p->pass[p->n++]=warp.pass[warp.n-1];

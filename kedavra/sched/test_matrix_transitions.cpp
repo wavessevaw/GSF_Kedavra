@@ -57,6 +57,10 @@ static Result run(unsigned hz,bool panel,bool spare,double offset){
                         :f.held(source,t,hz/2,hz,p);
         auto step=f.align(raw,p,arrival,spare);
         assert(raw.analyze==step.analyze);
+        if(hz==60){
+            assert(!f.media.active && !f.media.corrected && step.phase!=Phase::Project);
+            assert(!f.allowLead(p,hz));
+        }
         if(panel || !spare || !F::Motion::fit(p) || f.matrix.conflict)
             assert(!f.media.corrected);
         if(f.matrix.conflict || p.quiet){
@@ -111,7 +115,7 @@ static Result run(unsigned hz,bool panel,bool spare,double offset){
             if(t>10*hz+12 && t<11*hz)assert((shown-last).square()<1.e-10);
         }
     }
-    assert(result.conflicts && result.quiet);
+    assert((hz==60 || result.conflicts) && result.quiet);
     return result;
 }
 
@@ -146,13 +150,13 @@ int main(){
             // A rate sweep can show isolated spikes at a transition.
             // Report peaks separately. Require no intervention on a
             // panel-timed camera and less total error on a free clock.
-            if(panel)assert(a.sum==b.sum && a.peak==b.peak);
+            if(panel || hz==60)assert(a.sum==b.sum && a.peak==b.peak);
             else assert(b.sum<a.sum);
             active+=b.corrected;
             printf("%u,%s,%.2f,%.6f,%.6f,%.6f,%.6f,%u,%u,%u\n",hz,
                 panel?"panel":"independent",offset,a.rms(),b.rms(),a.peak,b.peak,
                 b.corrected,b.conflicts,b.quiet);
         }
-        assert(active);
+        assert((active>0)==(hz!=60));
     }
 }

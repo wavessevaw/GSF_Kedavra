@@ -1001,7 +1001,10 @@ namespace kfg
 		}
 
 		// Vblank index of this paint.
-		const uint64_t ulPeriod = ulRefreshCycleNs ? ulRefreshCycleNs : 11'111'111ull;
+		// A missing period sample must not switch a 59.94/60 Hz panel
+        // to the hybrid clock. Wait for the first measured period.
+        const uint64_t ulPeriod = ulRefreshCycleNs ? ulRefreshCycleNs : s.ulGridPeriod;
+        if(!ulPeriod)return;
 		if ( !s.ulGridPeriod || ulPeriod != s.ulGridPeriod )
 		{
 			s.ulGridOrigin = ulTargetVBlankNs;
@@ -1070,7 +1073,7 @@ namespace kfg
             if (s.forecast.id) ResetHistory(s,"empty source");
             return;
         }
-        if(padEnabled)s.pad.sample(s.intent,ulNow);
+        if(padEnabled && !KfgForecast::interpolateOnly(RefreshHz()))s.pad.sample(s.intent,ulNow);
         s.bNewSource = ulBaseCommitID != s.ulLastCommitID;
         if (s.bNewSource && s.bAutoInit)
             kfg_auto_on_latch(&s.autoc, nVBlank);
@@ -1206,12 +1209,13 @@ namespace kfg
         auto *start=end?FindFrame(s,end->ulPrevID):nullptr;
         // Arrival and exposure need the same completed turn evidence
         // as a missed deadline, including after a short on-time pair.
+        const bool pairOnly=KfgForecast::interpolateOnly(hz);
         const bool needTurn=KfgForecast::tracks(hz,cap);
         const auto prior=start?Motion(end,needTurn,fc.span):KfgForecast::Pair{};
         if(slot>fc.last)fc.displayPressure(flipUneven.load(std::memory_order_relaxed));
         const bool regularExposure=fc.aperture(prior,hz);
         const unsigned priorSpan=fc.span;
-        if(!fc.cooldown)ObserveCamera(s.intent,end,prior);
+        if(!pairOnly && !fc.cooldown)ObserveCamera(s.intent,end,prior);
         else s.intent.clear();
         // The extra selection must fit *before* presentation. Start
         // with ordinary bridges. Missing timestamp support, pressure or
@@ -1256,9 +1260,15 @@ namespace kfg
             tune.transfer=s.nTransfer;
             tune.camera_ratio=seed>=0 ? kfg_camera_ratio(start->ulIntervalNs,end->ulIntervalNs) : 0.f;
             tune.camera_ratio=step.analysisRatio(tune.camera_ratio,fc.media.corrected);
-            kfg_predict_analyze(&s.analysisPlan,s.uWidth,s.uHeight,fa,fb,step.analyze,seed,&tune);
-            if(step.analyze && (fc.shutterPause || fc.cooldown || fc.slow || fc.slowWarp || fc.misses))
-                s.analysisPlan.pass[s.analysisPlan.n-2].params.flags&=~KFG_FLAG_ORACLE;
+            if(pairOnly){
+                static_assert(k_uRing==3);
+                kfg_interpolate_analyze(&s.analysisPlan,s.uWidth,s.uHeight,fa,fb,
+                                         (fb+1)%k_uRing,step.analyze,seed,&tune);
+            }else{
+                kfg_predict_analyze(&s.analysisPlan,s.uWidth,s.uHeight,fa,fb,step.analyze,seed,&tune);
+                if(step.analyze && (fc.shutterPause || fc.cooldown || fc.slow || fc.slowWarp || fc.misses))
+                    s.analysisPlan.pass[s.analysisPlan.n-2].params.flags&=~KFG_FLAG_ORACLE;
+            }
             s.bAnalysisQueued=true;
             s.analysisFrameID=end->ulID;
             ++s.analysisSerial;
@@ -1269,7 +1279,7 @@ namespace kfg
             step=fc.align(step,prior,false,retime);
         }
 
-        const bool expose=fc.displayAperture(prior,regularExposure);
+        const bool expose=!pairOnly && fc.displayAperture(prior,regularExposure);
         // The pad was sampled during this paint, after the last source latch.
         // Generated and real presentations share the same bounded camera time.
         const bool cameraOnly=expose && !fc.media.corrected && fc.allowLead(prior,hz) &&
@@ -1292,7 +1302,17 @@ namespace kfg
             const float t=float(step.num)/step.den;
             const uint32_t b=FrameIndex(s,start), c=FrameIndex(s,end);
             kfg_plan plan;
-            if(freshField && step.phase==Phase::Bridge){
+            if(pairOnly){
+                // On half-rate arrivals analysis normally runs after the
+                // real flip. A late pair needs its first third immediately.
+                // SubmitAnalysis still publishes the completion fence and
+                // host barrier, but must not overwrite this selection.
+                if(step.phase==Phase::Bridge){
+                    s.uAnalysisNext=s.analysisPlan.n;
+                    RecordPlan(cmd,s.analysisPlan,r);
+                }
+                kfg_interpolate_generate(&plan,s.uWidth,s.uHeight,b,c,t,s.nTransfer);
+            }else if(freshField && step.phase==Phase::Bridge){
                 static_assert(k_uRing==3);
                 // Run the pyramid and flow once. Keep the final velocity
                 // dispatch in the original ordered post-composite job.
@@ -1312,7 +1332,7 @@ namespace kfg
                 plan.pass[0].params.lambda=step.ratio;
             }
             float shift=0;
-            if(!freshField && (!fc.media.corrected || step.phase==Phase::Project) && !fc.cooldown && !fc.slow && !fc.slowWarp && !fc.misses)
+            if(!pairOnly && !freshField && (!fc.media.corrected || step.phase==Phase::Project) && !fc.cooldown && !fc.slow && !fc.slowWarp && !fc.misses)
                 shift=s.intent.correction(start->ulLatchNs,end->ulLatchNs,
                     KfgForecast::horizon(step),step.phase==Phase::Project,fc.delay==1 && fc.span==2);
             plan.pass[plan.n-1].params.cut_threshold=fc.retime(step,shift);
