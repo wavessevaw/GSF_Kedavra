@@ -29,6 +29,12 @@ struct KfgForecast {
         bool mapped=false, cut=false, quiet=false, turn=false;
         bool fast=false;
         float x=0,y=0,lx=0,ly=0;
+        float zoom=0,spin=0;
+        bool radial() const {
+            return ready() && !cut && !quiet && !turn && std::abs(zoom)>=2.f &&
+                   std::abs(zoom)<96.f && std::abs(spin)<.35f*std::abs(zoom) &&
+                   x*x+y*y<.55f*zoom*zoom;
+        }
         bool ready() const { return valid && seq && seq<=completed && mapped; }
     };
     struct Step {
@@ -132,6 +138,8 @@ struct KfgForecast {
     }
     uint64_t id=0;
     int64_t anchor=0, last=-1;
+    float previousZoom=0;
+    unsigned zoomSpan=0, wakeWindow=0;
     unsigned sustained=0,span=0,delay=0,misses=0,slow=0,slowWarp=0,cooldown=0;
     bool due=false,lateSeen=false,primed=false,restarting=false;
     bool pairOnly=false, firstThird=false;
@@ -211,6 +219,9 @@ struct KfgForecast {
         return hz && (30u*span>hz || (s.phase==Phase::Project &&
                last>=anchor && 30*(last-anchor+1)>hz));
     }
+    bool pauseCanopy() const {
+        return shutterPause || fieldPause || cooldown || slow || slowWarp || misses;
+    }
     bool aperture(const Pair &pair,unsigned hz) const {
         return !interpolateOnly(hz) && !shutterPause && panel(hz) && span>=2 && pair.ready() && !pair.cut && !pair.quiet &&
                pair.turn && pair.fast && !cooldown && !slow && !slowWarp && !misses;
@@ -221,11 +232,16 @@ struct KfgForecast {
         // even after a longer hold if the compositor has spare time.
         const auto gap=slot-anchor;
         const bool regular=span==2 && gap==2 && delay==1;
-        const bool restart=span>=2 && span<=5 && gap>=3 && gap<=5 &&
-            (delay==1 || delay==2) && !prior.cut && prior.x*prior.x+prior.y*prior.y<4.f;
-        return tracks(hz,cap) && (regular || restart) && !due &&
+        const bool restart=span>=2 && span<=5 && gap>=2 && gap<=5 &&
+            (gap>=3 || !prior.radial()) && (delay==1 || delay==2) && !prior.cut && prior.x*prior.x+prior.y*prior.y<4.f;
+        // An identical pair is what a stop looks like. With GPU margin,
+        // analyse the incoming pair itself for a short reversal window.
+        // Never project a parked view, or pay for this during a long pause.
+        const bool waking=prior.quiet && !prior.cut && wakeWindow &&
+            span>=2 && span<=5 && gap>=2 && gap<=5;
+        return tracks(hz,cap) && (regular || restart || waking) && !due &&
                !cooldown && !shutterPause && !slow && !slowWarp &&
-               !misses && prior.ready() && !prior.turn && !prior.quiet;
+               !misses && prior.ready() && !prior.turn && (!prior.quiet || waking);
     }
     bool allowLead(const Pair &p,unsigned hz) const {
         // A late view offset depends on the availability of the prior
@@ -495,7 +511,7 @@ struct KfgForecast {
         return {arrival?Phase::Bridge:Phase::Settle,num,1024,1.f,arrival};
     }
     void reset() {
-        media={};matrix={};
+        media={};matrix={};previousZoom=0;zoomSpan=wakeWindow=0;
         pairOnly=firstThird=false;
         motion={};
         id=0; sustained=span=delay=misses=slow=slowWarp=cooldown=0;
@@ -581,13 +597,23 @@ struct KfgForecast {
                 const Pair &prior,bool freshField=false) {
         if(pairOnly!=interpolateOnly(hz)){reset();pairOnly=interpolateOnly(hz);}
         if(pairOnly)return arrive60(source,slot,adjacent);
+        if(!adjacent || prior.cut || !prior.ready())wakeWindow=0;
+        else if(!prior.quiet && (Motion::fit(prior) || prior.radial()))wakeWindow=4;
+        else if(wakeWindow)--wakeWindow;
         matrix.observe(prior,span,hz);
         checkForecast(prior);
         unsigned before=span,previousDelay=delay;
+        zoomSpan=prior.radial()?before:0;
+        previousZoom=prior.zoom;
         bool justProjected=slot>0 && projected==slot-1;
         // Confirm must test the velocity actually used by the
         // projector, including a restart after a stationary hold.
-        const unsigned forecastTicks=justProjected && projectionSpan?projectionSpan:before;
+        // The first real displacement after a parked interval covered
+        // fewer moving slots than the full latch interval.
+        const bool fromRest=restarting && !justProjected && prior.turn &&
+                            previousDelay==2 && before>3 && prior.ready() && !prior.cut;
+        const unsigned forecastTicks=justProjected && projectionSpan?projectionSpan:
+            (fromRest?previousDelay+1:before);
         projectionSpan=0;
         projected=-1;
         previousProjection=0;
@@ -651,7 +677,9 @@ struct KfgForecast {
         // a miss and retain the normal overload protection.
         const bool ordered=!pending && paired && delay && before && halfRate && prior.valid &&
             prior.seq>prior.completed && prior.mapped && !slow && !slowWarp && !misses;
-        if(!pending && paired && delay && before && (usable(prior) || ordered) && !cooldown) {
+        const bool wake=freshField && prior.ready() && prior.quiet && !prior.cut &&
+            tracks(hz,cap) && span>=2 && !slow && !slowWarp && !misses;
+        if(!pending && paired && delay && before && (wake || usable(prior) || ordered) && !cooldown) {
             if(ordered)++queuedBridges;
             due=true;
             if(primed && span==delay)--delay;
@@ -675,7 +703,7 @@ struct KfgForecast {
             // through the gap. A newly measured pair has delay+1 moves
             // left, independent of how long the endpoint was held.
             if(freshField && span>=3 && !justProjected && !prior.turn &&
-               !prior.cut && prior.x*prior.x+prior.y*prior.y<4.f){
+               !prior.cut && !prior.radial() && prior.x*prior.x+prior.y*prior.y<4.f){
                 restarting=true;
                 s.num=1;s.den=delay+1;
             }
@@ -689,7 +717,7 @@ struct KfgForecast {
             // Restart from a stationary hold. Analysis and presentation
             // must use the same three moving ticks. Counting the held
             // fourth as motion adds false acceleration in Settle.
-            s.resumed=before==4 && forecastTicks==3;
+            s.resumed=fromRest || (before==4 && forecastTicks==3);
             s.ratio=pan && forecastTicks==2 && span==5?2.5f:
                 std::clamp(float(span)/float(forecastTicks),.5f,2.f);
             ++bridges;
@@ -810,6 +838,15 @@ struct KfgForecast {
         ++projects;
         // Keep the conservative horizon for unmodelled motion. Only
         // a corroborated camera ray may use this measured horizon.
+        // Full-tick progress for a corroborated push-in. A near-zero centre
+        // does not imply a static image. Do not extrapolate further, create
+        // new slots or accelerate a camera from a single ambiguous fit.
+        if(tracks(hz,cap) && elapsed==1 && span==2 && delay==1 &&
+           !slow && !slowWarp && !misses && !shutterPause && pair.radial() &&
+           zoomSpan>=2 && zoomSpan<=3 && pair.zoom*previousZoom>0.f){
+            const float scale=(pair.zoom*zoomSpan)/(previousZoom*span);
+            if(scale>.70f && scale<1.40f)return {Phase::Project,1,2,.5f};
+        }
         return {Phase::Project,elapsed,ticks,horizon};
     }
 };

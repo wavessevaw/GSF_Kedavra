@@ -52,6 +52,13 @@ extern "C" float analysis_ratio(float observed){
     return observed;
 #endif
 }
+extern "C" int pause_canopy(){
+#ifdef KFG_PANEL_CLOCK
+    return clockModel.pauseCanopy();
+#else
+    return 0;
+#endif
+}
 extern "C" int reassess(){return freshField;}
 extern "C" float set_timing(float adjustment){
 #ifdef KFG_PANEL_CLOCK
@@ -70,6 +77,7 @@ extern "C" int step_at(int slot, unsigned cap, unsigned id, int arrival, int val
     pair.seq=pair.completed=arrival?id-1:id;
     pair.x=stats[6];pair.y=stats[7];
     pair.lx=stats[20];pair.ly=stats[21];
+    pair.zoom=stats[12];pair.spin=stats[14];
     const char *spare=std::getenv("KFG_REPLAY_SPARE");
     freshField=arrival && spare && spare[0]=='1' && clock.bridges &&
                clock.currentPair(slot,cap,panel(),pair);

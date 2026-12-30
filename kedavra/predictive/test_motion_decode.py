@@ -46,6 +46,13 @@ int main(){
     // display always builds the real A/B field on the dedicated path.
     assert(f.currentPair(3,45,90,still) && f.currentPair(3,40,80,still));
     assert(!f.currentPair(3,30,60,still));
+    s[12]=0xc900; // -10 expansion, no rotation
+    s[14]=0x3c00;
+    auto radial=Motion(&end,true,2);
+    assert(radial.radial() && radial.zoom==-10.f && radial.spin==1.f);
+    s[14]=0x7e00; // NaN must never enter a projection
+    assert(!Motion(&end,true,2).radial());
+    s[12]=s[14]=0;
     s[6]=0xcd00; // -20 px of translation, with no lens term
     auto pan=Motion(&end,true,2);
     assert(!pan.turn && pan.x==-20.f && !f.currentPair(3,45,90,pan) && !f.currentPair(3,40,80,pan));

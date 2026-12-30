@@ -3,6 +3,7 @@
 #include "kfg_plan.h"
 
 #define KFG_FLAG_ORACLE (1 << 24)
+#define KFG_FLAG_CANOPY_PAUSE (1 << 25)
 
 // Reuse only the real-image pyramid, forward/backward search and camera statistics.
 // The SELECT and WARP pipeline slots in this build contain velocity and predict.

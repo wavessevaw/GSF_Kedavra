@@ -277,6 +277,7 @@ vec3 turnSample(int slot,vec2 q,vec2 h){
     return mix(tap_sharp(slot,q,u_fullSize).rgb,wide,smoothstep(.04,.49,h2));
 }
 #define KFG_FLAG_EXPOSE_REAL 32768
+#define KFG_FLAG_CANOPY_PAUSE (1 << 25)
 float supportForLead(vec2 expected,vec2 measured){
     float speed2=dot(expected,expected);
     if(speed2<4. || dot(measured,measured)<1.)return 0.;
@@ -578,6 +579,78 @@ bool independent(vec2 p,vec2 lens,bool between){
     vec2 from=p+(between?u_t:1.)*d,to=from-d;
     return inside(from) && inside(to) && patchError(from,to,1.)<.12;
 }
+// Restore only corroborated luminance and avoid shifting
+// chroma on bright thin structures. Limit the footprint to two reads.
+vec3 canopyResolve(vec2 from,vec2 to,vec3 x,vec3 y){
+    vec2 fa=fract(from), fb=fract(to);
+    float da=dot(fa,1.-fa),db=dot(fb,1.-fb);
+    float t=u_t+1.25*u_t*(1.-u_t)*(da-db);
+    float left=kfg_luma(x-kfg_tap(0,from,u_fullSize).rgb);
+    float right=kfg_luma(y-kfg_tap(1,to,u_fullSize).rgb);
+    float both=.5*(sign(left)+sign(right))*min(abs(left),abs(right));
+    float recovery=.52*(1.-smoothstep(.06,.22,diff(x,y)));
+    return clamp(mix(x,y,t)+clamp(recovery*both,-.022,.022),0.,1.);
+}
+
+// Translation along the viewing direction: different depths produce
+// different lengths *on the same line*. A weak motion cell can borrow
+// a neighbouring speed only if the two real colour patches agree.
+bool depthTrack(vec2 p, vec2 grad, float scale, bool bridge, out vec3 value){
+    if((u_flags&KFG_FLAG_CANOPY_PAUSE)!=0 || abs(grad.x)<2. || abs(grad.x)>96. || abs(grad.y)>.35*abs(grad.x) ||
+       (u_flags&(KFG_FLAG_SCRGB|KFG_FLAG_PQ))!=0 || centre(p))return false;
+    vec2 c=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
+    if(dot(c,c)>.55*grad.x*grad.x)return false;
+    vec2 axis=2.*(p+.5-.5*vec2(u_fullSize))/float(u_fullSize.x);
+    vec2 radial=scale*(c+grad.x*axis+grad.y*vec2(-axis.y,axis.x))*u_scale;
+    float r2=dot(radial,radial);
+    if(r2<4. || r2>4096.)return false;
+    ivec2 ip=ivec2(p);
+    vec3 a=here(0,ip), b=here(1,ip);
+    float zero=diff(a,b);
+    if(zero<.008 || (zero<.07 && stablePatch(ip,1.)))return false;
+    vec2 d=field(p).xy*u_scale;
+    float u=bridge?u_t:1.+u_t;
+    float localRatio=dot(d,radial)/r2;
+    vec2 best=vec2(0);
+    float bestCost=.142;
+    // Search on the ray, not a square pixel neighbourhood. Include
+    // the unmodified local solution to avoid favouring the lens.
+    for(int k=0;k<4;k++){
+        vec2 vec=k==0?d:radial*(k==1?1.:k==2?.54:clamp(localRatio,.32,1.85));
+        vec2 l=p+u*vec, r=l-vec;
+        if(!inside(l) || !inside(r) || covered(l) || covered(r))continue;
+        float centerErr=diff(kfg_tap(0,l,u_fullSize).rgb,kfg_tap(1,r,u_fullSize).rgb);
+        if(centerErr>.18)continue;
+        float cost=.25*patchError(l,r,1.)+.38*centerErr;
+        if(cost<bestCost){bestCost=cost;best=vec;}
+    }
+    if(bestCost>.075 || dot(best,best)<1. ||
+       bestCost+.02>=.25*patchError(p,p,1.)+.38*zero)return false;
+    vec2 l=p+u*best,r=l-best;
+    vec3 x=tap_sharp(0,l,u_fullSize).rgb,y=tap_sharp(1,r,u_fullSize).rgb;
+    value=bridge?mix(x,y,u_t):y;
+    return true;
+}
+
+
+// Canopy: a block of slow vectors can be an aperture problem. Compare
+// matching supports at BOTH real projected locations against an unmoved
+// patch at the target. An isolated colour match must not attach a whole
+// 4 px decision cell to the screen. Both supports were checked by turn().
+bool transported(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b){
+    if((u_flags&KFG_FLAG_CANOPY_PAUSE)!=0 || centre(p))return false;
+    float stay=diff(a,b);
+    if(stay<.038 && (stablePatch(ivec2(p),1.) || onContour(ivec2(p),a,b)))return false;
+    if(stay<.003 && fixedStroke(ivec2(p),1.))return false;
+    float stillCost=patchError(p,p,1.)+min(.12,stay);
+    if(stillCost<.115)return false;
+    vec3 ca=kfg_tap(0,q0,u_fullSize).rgb;
+    vec3 cb=kfg_tap(1,q1,u_fullSize).rgb;
+    float motionCost=patchError(q0,q1,1.)+min(.12,diff(ca,cb));
+    return motionCost<.275 && motionCost+.065<.78*stillCost;
+}
+
+
 // Reject a transported copy of a near surface. Test at the source, not
 // the hole it would fill. Never project a known occluder across the gap.
 bool obstructed(vec2 q){
@@ -588,10 +661,13 @@ bool obstructed(vec2 q){
 
 // Reconstruct from the actual source coordinates. Geometric support,
 // sight coverage and foreground ownership take precedence over phase.
-vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
+vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge,bool independentLayer,out bool accepted){
     ivec2 ip=ivec2(p);
     vec3 hold=bridge && u_t<=.5?a:b;
     float change=diff(a,b);
+    // A stationary flow cell must not be reclassified twice. Test
+    // both real patches once and reuse the result at the layer boundary.
+    accepted=!independentLayer;
     if(centre(p) && (aimCore(ip) || ink(ip)))return hold;
     bool ok0=inside(q0) && !covered(q0);
     bool ok1=inside(q1) && !covered(q1);
@@ -613,6 +689,13 @@ vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
         if(change<.01*unit && slowLayer && pinned(p,unit))return hold;
         return ok1?turnSample(1,q1,h):turnSample(0,q0,h);
     }
+    vec3 x=turnSample(0,q0,h);
+    vec3 y=turnSample(1,q1,h);
+    bool canRestore=layers && !centre(p) &&
+        (slowLayer || diff(x,y)>.045 || change<.008 || (bridge && change>.055));
+    bool supported=(independentLayer || canRestore) && transported(p,q0,q1,a,b);
+    if(independentLayer && !supported)return hold;
+    accepted=true;
     // A close fence can move faster than the horizon. Interpolate
     // the local surface only where nearby motion samples agree, its
     // displacement is distinct and the two real patches match better.
@@ -636,8 +719,8 @@ vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge){
             }
         }
     }
-    vec3 x=turnSample(0,q0,h);
-    vec3 y=turnSample(1,q1,h);
+    if(canRestore && supported)
+        return bridge?canopyResolve(q0,q1,x,y):y;
     if(layers && !slowLayer && diff(x,y)>.09){
         bool blockA=obstructed(q0),blockB=obstructed(q1);
         if(blockA!=blockB)return blockA?y:x;
@@ -664,16 +747,31 @@ void main() {
         vec2 rotation=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).xy;
         vec2 plane=texelFetch(s_samplers[3],ivec2(3,0),0).xz;
         if(state.x<.5 && state.w>0. && length(rotation)>2. && length(plane)<2. &&
-            (u_flags&(KFG_FLAG_SCRGB|KFG_FLAG_PQ))==0 && !independent(vec2(atPixel),rotation,true)){
+            (u_flags&(KFG_FLAG_SCRGB|KFG_FLAG_PQ))==0){
             vec2 displacement=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
             float norm=2./float(u_srcSize.x);
             vec2 pixel=vec2(atPixel);
             vec2 pt=((pixel+.5)/u_scale-.5*vec2(u_srcSize))*norm;
-            vec2 from=pixel+ray(pt,displacement,rotation,plane,u_t,norm)*u_scale;
-            vec2 to=pixel+ray(pt,displacement,rotation,plane,u_t-1.,norm)*u_scale;
-            vec3 c=turn(pixel,from,to,here(0,atPixel),here(1,atPixel),1.,true);
-            imageStore(dst,atPixel,vec4(c,1));
-            return;
+            float brake=clamp(-texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).z,0.,1.8);
+            // A halved average velocity can mean the pan stopped in
+            // this pair. Ease the clipped fit toward the early stop
+            // limit. Preserve a forward step even on a three-slot pair.
+            float stop=smoothstep(1.35,1.8,brake);
+            float atTime=mix(u_t,min(1.,u_t*(1.+.5*brake+.1*stop)),.96*smoothstep(.32,.84,brake));
+            vec2 from=pixel+ray(pt,displacement,rotation,plane,atTime,norm)*u_scale;
+            vec2 to=pixel+ray(pt,displacement,rotation,plane,atTime-1.,norm)*u_scale;
+            vec3 aa=here(0,atPixel),bb=here(1,atPixel);
+            bool accepted;
+            vec3 result=turn(pixel,from,to,aa,bb,1.,true,independent(pixel,rotation,true),accepted);
+            if(accepted){
+                imageStore(dst,atPixel,vec4(result,1));
+                return;
+            }
+        }
+        vec3 tracked;
+        if(state.x<.5 && state.w>0. && length(rotation)<2. &&
+           depthTrack(vec2(atPixel),plane,1.,true,tracked)){
+            imageStore(dst,atPixel,vec4(tracked,1));return;
         }
         pairWarp();return;
     }
@@ -709,8 +807,13 @@ void main() {
     // and independent rotations still need the local solver.
     bool fitted=trackedTurn && abs(tilt.x)<max(2.,abs(tilt.y)) &&
                 length(tilt)<max(2.,.65*length(lens.xy));
+    vec3 tracked;
+    if(!fitted && dot(lens.xy,lens.xy)<4. &&
+       depthTrack(p,tilt,bridge && phaseLevel==0 && u_lambda>0.?u_lambda:1.,bridge,tracked)){
+        imageStore(dst,ip,vec4(tracked,1));return;
+    }
     bool localLayer=fitted && independent(p,lens.xy,bridge);
-    if(fitted && !localLayer) {
+    if(fitted) {
         vec2 c=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
         float ih=2./float(u_srcSize.x);
         vec2 at=((p+.5)/u_scale-.5*vec2(u_srcSize))*ih;
@@ -723,6 +826,11 @@ void main() {
                      min(.55,1.-1./relative)*smoothstep(.06,.14,relative-1.);
             }
             float visual=u_t-.5*u_t*(1.-u_t)*bend;
+            // Blend bounded constant acceleration with an earlier stop
+            // when the measured displacement has collapsed. Never cross B.
+            float braking=smoothstep(.35,.78,-bend);
+            float coast=min(1.,u_t*(1.-.5*bend));
+            visual=mix(visual,coast,.85*braking);
             // A stick release can precede the game's camera response.
             // Advancing the midpoint while the endpoints still pan
             // uniformly adds a fast/slow pair. Only blend in the input
@@ -757,8 +865,12 @@ void main() {
         vec2 q0=p+ray(at,c*gain,lens.xy*gain,tilt*gain,time,ih)*u_scale;
         vec2 q1=p+ray(at,c*gain,lens.xy*gain,tilt*gain,time-1.,ih)*u_scale;
         vec3 a=bridge?anchor:here(0,ip);
-        imageStore(dst,ip,vec4(turn(p,q0,q1,a,b,unit,bridge),1));
-        return;
+        bool accepted;
+        vec3 result=turn(p,q0,q1,a,b,unit,bridge,localLayer,accepted);
+        if(accepted){
+            imageStore(dst,ip,vec4(result,1));
+            return;
+        }
     }
     // Without a verified turn, distinct chroma can identify a crossing
     // even when there is no reliable local flow.

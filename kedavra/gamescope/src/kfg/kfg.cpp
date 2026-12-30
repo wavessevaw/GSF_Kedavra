@@ -34,6 +34,7 @@
 #include "kfg_sched.h"
 #include "kfg_forecast.hpp"
 #include "kfg_display.hpp"
+#include "kfg_beat.hpp"
 #include "kfg_predict.h"
 #include "kfg_pad.hpp"
 
@@ -121,13 +122,10 @@ namespace kfg
 		bool bInit = false;
 		uint32_t uMultiplier = 1;
 
-		// Vblank grid: index = round((target - origin) / period) + base.
-		uint64_t ulGridOrigin = 0;
-		uint64_t ulGridPeriod = 0;
-		int64_t nGridBase = 0;
-		int64_t nLastVBlank = -1;
+		KfgBeat beat;
+        uint64_t ulGridPeriod=0;
 
-		uint64_t ulLastCommitID = 0;
+        uint64_t ulLastCommitID = 0;
 		uint32_t uLastAppID = 0;
 		uint32_t uWidth = 0, uHeight = 0;
 		int nTransfer = KFG_TRANSFER_SDR;  // of the ring and outputs (enum kfg_transfer)
@@ -830,6 +828,8 @@ namespace kfg
         fprintf(f,",\"predict_us_sum\":%.1f,\"predict_us_last\":%.1f,\"predict_samples\":%" PRIu64,
             s.predictedUsSum,s.predictedUsLast,s.predictedSamples);
         const auto &fc=s.forecast;
+        fprintf(f,",\"beat_gaps\":%" PRIu64 ",\"beat_repaints\":%" PRIu64 ",\"beat_late_skips\":%" PRIu64,
+                s.beat.gaps,s.beat.repaints,s.beat.lateSolvesAvoided);
         fprintf(f,",\"motion_lock\":%u,\"motion_locks\":%" PRIu64 ",\"projection_checks\":%" PRIu64
             ",\"projection_misses\":%" PRIu64 ",\"pulse_lead_samples\":%" PRIu64 ",\"motion_safety\":%" PRIu64,
             fc.motion.fixed,fc.locks,fc.validated,fc.rejected,s.intent.leadSamples,fc.safetyTrips);
@@ -960,7 +960,7 @@ namespace kfg
         const bool padEnabled=uAppID && !bSteamUI && uMult>1 && ulBaseCommitID;
         s.pad.enable(padEnabled);
         if(!padEnabled)s.intent.clear();
-        if ( bSteamUI ) return;
+        if ( bSteamUI ) { s.beat.suspend(); return; }
         if(uMult==1&&!s.bInit&&s.uWidth) ReleaseImages(s);
 		if ( !s.bInit )
 		{
@@ -982,6 +982,7 @@ namespace kfg
 		if ( uMult == 1 && s.sched.state == KFG_STATE_OFF )
 		{
 			// Fully off: drop the ring so an idle feature costs no memory.
+            s.beat.suspend();
 			if ( s.uWidth )
 				ReleaseImages( s );
 			return;
@@ -989,7 +990,8 @@ namespace kfg
 
 		if ( !pFrameInfo->layers.count() || !SupportedSource( pFrameInfo->layers.get( 0 ) ) )
 		{
-			s.ulUnsupported++;
+            s.beat.suspend();
+            s.ulUnsupported++;
 			s.pszLastProblem = "unsupported_layer0";
 			if ( pFrameInfo->layers.count() && pFrameInfo->layers.get( 0 ).tex )
 			{
@@ -1005,21 +1007,15 @@ namespace kfg
         // to the hybrid clock. Wait for the first measured period.
         const uint64_t ulPeriod = ulRefreshCycleNs ? ulRefreshCycleNs : s.ulGridPeriod;
         if(!ulPeriod)return;
-		if ( !s.ulGridPeriod || ulPeriod != s.ulGridPeriod )
-		{
-			s.ulGridOrigin = ulTargetVBlankNs;
-			s.ulGridPeriod = ulPeriod;
-			s.nGridBase = s.nLastVBlank + 1;
-			s.bAutoInit = false;
-			ResetHistory( s, "refresh change" );
-		}
-		const double flSteps = ( double( int64_t( ulTargetVBlankNs - s.ulGridOrigin ) ) ) / double( s.ulGridPeriod );
-		int64_t nVBlank = s.nGridBase + int64_t( std::llround( flSteps ) );
-        // Two paints for one target cannot create a new phase.
-        nVBlank = std::max(nVBlank, s.nLastVBlank);
-		s.nLastVBlank = nVBlank;
+		if ( KfgBeat::changed(s.ulGridPeriod,ulPeriod) )
+        {
+            s.ulGridPeriod=ulPeriod;
+            s.bAutoInit=false;
+            ResetHistory(s, "refresh change");
+        }
+        const int64_t nVBlank=s.beat.observe(ulTargetVBlankNs,s.ulGridPeriod);
 
-		if ( cv_kfg_multiplier.Get() == 1 && !ManualBaseFPS( RefreshHz() ) )
+        if ( cv_kfg_multiplier.Get() == 1 && !ManualBaseFPS( RefreshHz() ) )
 		{
 			const int nFloor = std::max( 0, cv_kfg_auto_floor.Get() );
 			if ( s.bAutoInit && nFloor != s.nAutoFloor )
@@ -1133,6 +1129,11 @@ namespace kfg
                     };
                     info.x=decode(centre[0]);info.y=decode(centre[1]);
                     info.lx=decode(lens[0]);info.ly=decode(lens[1]);
+                    uint16_t axis[4];
+                    std::memcpy(axis,end->pStats->mappedData()+end->statsOffset+24,sizeof axis);
+                    if((axis[0]&0x7fff)<0x7c00 && (axis[2]&0x7fff)<0x7c00){
+                        info.zoom=decode(axis[0]);info.spin=decode(axis[2]);
+                    }
                 }
                 info.fast=span>=2 && span<=5 && speed>=threshold[span] && speed<0x7c00;
             }
@@ -1235,7 +1236,10 @@ namespace kfg
             Frame_t &cur=s.frames[s.uNextFrame];
             s.uNextFrame=(s.uNextFrame+1)%k_uRing;
             bool adjacent=end && end!=&cur && end->bAnalysisReady && end->analysisSeq;
-            freshField=budget && adjacent && fc.currentPair(slot,cap,hz,prior);
+            if(budget && adjacent && fc.currentPair(slot,cap,hz,prior)){
+                freshField=s.beat.fits(get_time_in_nanos(),s.flAnalysisUsLast,s.predictedUsLast,fc.lastCurrent);
+                if(!freshField)++s.beat.lateSolvesAvoided;
+            }
             auto trust=prior;
             // Never reuse a cut's vectors. Independently validate the
             // NEXT interval, which can be continuous after a flash.
@@ -1258,7 +1262,7 @@ namespace kfg
             const int seed=step.analyze && start->ulPrevID && !prior.cut ? int(fa) : -1;
             kfg_tuning tune=kfg_default_tuning();
             tune.transfer=s.nTransfer;
-            tune.camera_ratio=seed>=0 ? kfg_camera_ratio(start->ulIntervalNs,end->ulIntervalNs) : 0.f;
+            tune.camera_ratio=seed>=0 ? kfg_camera_ratio(priorSpan*s.ulGridPeriod,fc.span*s.ulGridPeriod) : 0.f;
             tune.camera_ratio=step.analysisRatio(tune.camera_ratio,fc.media.corrected);
             if(pairOnly){
                 static_assert(k_uRing==3);
@@ -1341,6 +1345,8 @@ namespace kfg
                 plan.pass[plan.n-1].params.radius=fc.displayTicks(fc.span,hz);
             if(fc.longPair(step,hz))
                 plan.pass[plan.n-1].params.flags|=KFG_FLAG_LONG_PAIR;
+            if(fc.pauseCanopy())
+                plan.pass[plan.n-1].params.flags|=KFG_FLAG_CANOPY_PAUSE;
             RecordPlan(cmd,plan,r);
             auto *out=s.pOutput[s.uNextOutput].get();
             CheckChange(cmd,s,out,end->pColor.get(),start->pColor.get());

@@ -7,6 +7,7 @@ extern int apply_exposure(void);
 extern float analysis_ratio(float);
 extern int fractional(void);
 extern int reassess(void);
+extern int pause_canopy(void);
 extern float late_at(int);
 extern int shutter_ticks(int);
 extern int turn_clock(unsigned);
@@ -96,6 +97,7 @@ int main(int argc, char **argv){
                 kfg_predict_output(&p,WIDTH,HEIGHT,a,b,ph,KFG_TRANSFER_SDR);
                 p.pass[0].params.lambda=ratio;
             }
+            if(pause_canopy())p.pass[p.n-1].params.flags|=KFG_FLAG_CANOPY_PAUSE;
             if(slow)p.pass[p.n-1].params.flags|=KFG_FLAG_LONG_PAIR;
             p.pass[p.n-1].params.cut_threshold=adjustment;
             int span=arrival?tick-last:prev;
@@ -125,6 +127,7 @@ int main(int argc, char **argv){
                 }
                 fprintf(stderr,"ORACLE %d %.6f %.6f\n",tick,trust/256.,gain/256.);
             }
+            if(getenv("KFG_REPLAY_AXES"))fprintf(stderr,"SCALE %d %.4f %.4f\n",tick,st[12],st[14]);
             prev=tick-last;last=tick;
         }
         if(fractional())fprintf(stderr,"FRACTION %d\n",tick);
