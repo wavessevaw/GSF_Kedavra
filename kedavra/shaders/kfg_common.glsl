@@ -51,7 +51,9 @@ layout(binding = 0, scalar) uniform kfg_params_t {
 #define KFG_GLOBAL_TEXEL ivec2(1, 0)
 
 // Evaluate both rays directly. k = tan(theta)^2. The cubic expansion
-// of tan(t*atan(sqrt(k))) / sqrt(k) avoids a per-pixel angle solve.
+// is sufficient only for narrow turns. For fast yaw use the measured
+// perspective angle. Both endpoint samples then share the same rotation,
+// even outside [0,1] and away from the principal point.
 // The fitted map is H = I + D in homogeneous coordinates. For a
 // tilted orbit include the similarity part of D and integrate both
 // endpoints with the same second order fractional power of H.
@@ -70,9 +72,13 @@ vec2 ray(vec2 at, vec2 c, vec2 lens, vec2 m, float t, float ih) {
     }
     float k=ih*ih*dot(c,lens);
     float r=t*(1.+(t*t-1.)*(k/3.));
+    if(k>.007){
+        float a=sqrt(k);
+        r=tan(t*atan(a))/a;
+    }
     float v=dot(at,lens)*r;
     vec2 transverse=at-lens*dot(at,lens)/max(.01,dot(lens,lens));
-    return (c*r+at*v+transverse*(.5*k*r*r/ih))/max(.6,1.-v*ih);
+    return (c*r+at*v+transverse*((sqrt(max(.01,1.+k*r*r))-1.)/ih))/max(.6,1.-v*ih);
 }
 
 float kfg_luma(vec3 c)

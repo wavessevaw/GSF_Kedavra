@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Exercise the actual compositor decision code, including cut/quiet metadata.
+#if __has_include("kfg_vector.hpp")
+#define KFG_VECTOR_REPLAY 1
+#include "kfg_vector.hpp"
+#include <cstdio>
+static KfgVector vecClock;
+static float jointScale=1;
+#else
+// Historical comparison targets supply their own clock and input headers.
 #include "kfg_forecast.hpp"
+#endif
 #include "kfg_intent.hpp"
 #include <cstdlib>
 static unsigned panel(){
@@ -53,14 +62,26 @@ extern "C" float analysis_ratio(float observed){
 #endif
 }
 extern "C" int pause_canopy(){
-#ifdef KFG_PANEL_CLOCK
+#ifdef KFG_VECTOR_REPLAY
     return clockModel.pauseCanopy();
 #else
     return 0;
 #endif
 }
 extern "C" int reassess(){return freshField;}
-extern "C" float set_timing(float adjustment){
+extern "C" float set_timing(float adjustment,float *phase,float *ratio){
+#ifdef KFG_VECTOR_REPLAY
+    if(vecClock.live){
+        float v=vecClock.adjust(current,adjustment,jointScale);
+        *phase=float(current.num)/current.den;*ratio=current.ratio;
+        if(current.phase==KfgForecast::Phase::Project && clockModel.media.corrected)
+            clockModel.media.position=1.f+KfgForecast::horizon(current);
+        std::fprintf(stderr,"V %lld %c %d %d %d %.5f %.5f %u\n",(long long)clockModel.last,
+          vecClock.between?'B':'A',int(vecClock.projecting),int(vecClock.assisted),
+          int(vecClock.fallback),vecClock.requested,*phase,vecClock.inferred);
+        return v;
+    }
+#endif
 #ifdef KFG_PANEL_CLOCK
     return clockModel.retime(current,adjustment);
 #else
@@ -77,9 +98,17 @@ extern "C" int step_at(int slot, unsigned cap, unsigned id, int arrival, int val
     pair.seq=pair.completed=arrival?id-1:id;
     pair.x=stats[6];pair.y=stats[7];
     pair.lx=stats[20];pair.ly=stats[21];
+#ifdef KFG_VECTOR_REPLAY
     pair.zoom=stats[12];pair.spin=stats[14];
+#endif
     const char *spare=std::getenv("KFG_REPLAY_SPARE");
-    freshField=arrival && spare && spare[0]=='1' && clock.bridges &&
+#ifdef KFG_VECTOR_REPLAY
+    jointScale=1;vecClock.live=false;
+    freshField=!KfgVector::enabled(panel(),cap) &&
+#else
+    freshField=
+#endif
+               arrival && spare && spare[0]=='1' && clock.bridges &&
                clock.currentPair(slot,cap,panel(),pair);
     if(freshField)pair.cut=false;
 #endif
@@ -89,13 +118,23 @@ extern "C" int step_at(int slot, unsigned cap, unsigned id, int arrival, int val
     const bool expose=clock.aperture(pair,panel());
 #endif
 #ifdef KFG_MEDIA_CLOCK
-    auto s=arrival?clock.arrive(id,slot,cap,panel(),id>1,pair,freshField):clock.held(id,slot,cap,panel(),pair);
+    auto s=
+#ifdef KFG_VECTOR_REPLAY
+        KfgVector::enabled(panel(),cap)?
+        vecClock.plan(clock,slot,id,panel(),arrival,id>1,pair,spare && spare[0]=='1',freshField):
+#endif
+        arrival?clock.arrive(id,slot,cap,panel(),id>1,pair,freshField):clock.held(id,slot,cap,panel(),pair);
 #else
     auto s=arrival?clock.arrive(id,slot,cap,panel(),id>1,pair):clock.held(id,slot,cap,panel(),pair);
 #endif
 #ifdef KFG_MOTION_LOCK
 #if defined(KFG_MEDIA_CLOCK) && !defined(KFG_P4_CONTROL)
-    s=clock.align(s,pair,arrival,spare && spare[0]=='1' && !freshField && clock.tracks(panel(),cap));
+    s=clock.align(s,pair,arrival,spare && spare[0]=='1' && (
+#ifdef KFG_VECTOR_REPLAY
+        vecClock.live ||
+#endif
+        !freshField) && clock.tracks(panel(),cap));
+    freshField=freshField && s.phase==KfgForecast::Phase::Bridge;
     exposed=clock.displayAperture(pair,expose);
 #endif
     leadEligible=expose && !fractional() && clock.allowLead(pair,panel()) && !freshField &&
@@ -133,8 +172,14 @@ extern "C" float intent_at(int tick, int last, int interval, char mode,
     const uint64_t dt=1000000000ull/panel();
     auto now=(tick+1000)*dt, b=(last+1000)*dt, a=b-interval*dt;
     intent.sample(now,{{pad[0],pad[1],pad[2],pad[3]},pad[4],pad[5]});
+#ifdef KFG_VECTOR_REPLAY
+    if(valid)
+        intent.observe(a,b,stats[6],stats[7],stats[20],stats[21],stats[0]==1,stats[3]==0,stats[4],stats[5],stats[12],stats[14]);
+    if(vecClock.live && mode=='P')jointScale=intent.projectionScale(a,b,phase);
+#else
     if(valid)
         intent.observe(a,b,stats[6],stats[7],stats[20],stats[21],stats[0]==1,stats[3]==0,stats[4],stats[5]);
+#endif
     if(panel()==60 || freshField || (fractional() && mode!='P'))return 0;
     if(mode=='B')return intent.correction(b,now,phase,false);
 #ifdef KFG_PANEL_CLOCK

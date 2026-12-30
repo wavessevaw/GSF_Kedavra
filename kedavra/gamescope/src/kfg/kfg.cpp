@@ -32,7 +32,7 @@
 #include "kfg_plan.h"
 #include "kfg_auto.h"
 #include "kfg_sched.h"
-#include "kfg_forecast.hpp"
+#include "kfg_vector.hpp"
 #include "kfg_display.hpp"
 #include "kfg_beat.hpp"
 #include "kfg_predict.h"
@@ -113,11 +113,13 @@ namespace kfg
         bool bBypass;          // the composite did not apply the decision
 		uint64_t ulRefreshNs;
 		uint32_t uMultiplier;
+        bool vectorLive,between,project,fallback,assisted;
 	};
 
 	struct State_t
 	{
         KfgForecast forecast;
+        KfgVector vec;
 		kfg_sched sched;
 		bool bInit = false;
 		uint32_t uMultiplier = 1;
@@ -213,7 +215,9 @@ namespace kfg
     static KfgDisplay g_Display;
     static uint64_t g_onTime=0;
 	// Every KMS page flip of the output (KMS thread), for the displayed frame rate.
-	static std::atomic<uint64_t> flipReal{}, flipGen{}, flipRepeat{}, flipUnknown{}, flipMissed{}, flipUneven{}, flipCut{};
+	struct VectorFlips { uint64_t real,project,between,hold,fallback,retimed,intent,miss; };
+    static VectorFlips vectorFlips{};
+    static std::atomic<uint64_t> flipReal{}, flipGen{}, flipRepeat{}, flipUnknown{}, flipMissed{}, flipUneven{}, flipCut{};
 	static std::atomic<uint64_t> g_ulFlips{ 0 };
 
 	// ---------------------------------------------------------------- on-screen HUD
@@ -553,6 +557,7 @@ namespace kfg
 			kfg_sched_reset_history( &s.sched );
 		s.ulLastCommitID = 0;
         s.forecast.reset();
+        s.vec={};
         s.flAnalysisUsLast=s.predictedUsLast=0;
         s.intent.clear();
         ++s.analysisSerial;
@@ -779,11 +784,13 @@ namespace kfg
 			return;
 		const kfg_sched &q = s.sched;
 
+        VectorFlips vf;
         uint64_t flips, realFlips, genFlips, repeatFlips, unknownFlips, missedFlips, unevenFlips, cutFlips, onTime, displayNs;
 		{
 			std::scoped_lock lock( g_TraceMutex );
 
             flips = g_ulFlips.load(std::memory_order_relaxed);
+            vf=vectorFlips;
             realFlips=flipReal.load(); genFlips=flipGen.load(); repeatFlips=flipRepeat.load();
             unknownFlips=flipUnknown.load(); missedFlips=flipMissed.load();
             unevenFlips=flipUneven.load(); cutFlips=flipCut.load();
@@ -827,6 +834,13 @@ namespace kfg
         fprintf(f,",\"flip_ontime\":%" PRIu64 ",\"flip_ns\":%" PRIu64,onTime,displayNs);
         fprintf(f,",\"predict_us_sum\":%.1f,\"predict_us_last\":%.1f,\"predict_samples\":%" PRIu64,
             s.predictedUsSum,s.predictedUsLast,s.predictedSamples);
+        fprintf(f,",\"vector_real\":%" PRIu64 ",\"vector_project\":%" PRIu64
+            ",\"vector_between\":%" PRIu64 ",\"vector_hold\":%" PRIu64
+            ",\"vector_fallback\":%" PRIu64 ",\"vector_retimed\":%" PRIu64
+            ",\"vector_intent\":%" PRIu64 ",\"vector_miss\":%" PRIu64
+            ",\"vector_mlp\":%u,\"pulse_joint_pairs\":%" PRIu64 ",\"pulse_joint_uses\":%" PRIu64,
+            vf.real,vf.project,vf.between,vf.hold,vf.fallback,vf.retimed,vf.intent,vf.miss,
+            s.vec.inferred,s.intent.jointPairs,s.intent.jointUses);
         const auto &fc=s.forecast;
         fprintf(f,",\"beat_gaps\":%" PRIu64 ",\"beat_repaints\":%" PRIu64 ",\"beat_late_skips\":%" PRIu64,
                 s.beat.gaps,s.beat.repaints,s.beat.lateSolvesAvoided);
@@ -1037,6 +1051,7 @@ namespace kfg
 		if ( uAppID != s.uLastAppID )
 		{
 			s.uLastAppID = uAppID;
+            s.intent.jointUses=s.intent.jointPairs=0;
             s.intent.turns=s.intent.braked=s.intent.retimed=s.intent.leadSamples=0;
             s.forecast.locks=s.forecast.validated=s.forecast.rejected=s.forecast.safetyTrips=0;
 			s.bAutoInit = false;  // a new game starts Auto from scratch, without the old one's history
@@ -1194,7 +1209,7 @@ namespace kfg
             int m=int(half[i]&1023)+(e?1024:0);
             v[i]=std::ldexp(float(half[i]&32768?-m:m),int(e?e:1)-25);
         }
-        intent.observe(end->ulLatchNs-end->ulIntervalNs,end->ulLatchNs,v[0],v[1],v[2],v[3],false,pair.quiet,v[4],v[5]);
+        intent.observe(end->ulLatchNs-end->ulIntervalNs,end->ulLatchNs,v[0],v[1],v[2],v[3],false,pair.quiet,v[4],v[5],pair.zoom,pair.spin);
     }
 
     static void RecordGenerate(CVulkanCmdBuffer *cmd,State_t &s,FrameInfo_t::Layer_t &layer0)
@@ -1212,6 +1227,8 @@ namespace kfg
         // as a missed deadline, including after a short on-time pair.
         const bool pairOnly=KfgForecast::interpolateOnly(hz);
         const bool needTurn=KfgForecast::tracks(hz,cap);
+        const bool vectorMode=KfgVector::enabled(hz,cap) && s.nTransfer==KFG_TRANSFER_SDR;
+        s.vec.live=false;
         const auto prior=start?Motion(end,needTurn,fc.span):KfgForecast::Pair{};
         if(slot>fc.last)fc.displayPressure(flipUneven.load(std::memory_order_relaxed));
         const bool regularExposure=fc.aperture(prior,hz);
@@ -1236,7 +1253,7 @@ namespace kfg
             Frame_t &cur=s.frames[s.uNextFrame];
             s.uNextFrame=(s.uNextFrame+1)%k_uRing;
             bool adjacent=end && end!=&cur && end->bAnalysisReady && end->analysisSeq;
-            if(budget && adjacent && fc.currentPair(slot,cap,hz,prior)){
+            if(!vectorMode && budget && adjacent && fc.currentPair(slot,cap,hz,prior)){
                 freshField=s.beat.fits(get_time_in_nanos(),s.flAnalysisUsLast,s.predictedUsLast,fc.lastCurrent);
                 if(!freshField)++s.beat.lateSolvesAvoided;
             }
@@ -1244,8 +1261,15 @@ namespace kfg
             // Never reuse a cut's vectors. Independently validate the
             // NEXT interval, which can be continuous after a flash.
             if(freshField)trust.cut=false;
-            step=fc.arrive(s.ulPendingID,slot,cap,hz,adjacent,trust,freshField);
-            step=fc.align(step,prior,true,retime && !freshField);
+            if(vectorMode){
+                bool room=budget && s.beat.fits(get_time_in_nanos(),s.flAnalysisUsLast,s.predictedUsLast,fc.lastCurrent);
+                if(budget && !room)++s.beat.lateSolvesAvoided;
+                step=s.vec.plan(fc,slot,s.ulPendingID,hz,true,adjacent,prior,room,freshField);
+            }else step=fc.arrive(s.ulPendingID,slot,cap,hz,adjacent,trust,freshField);
+            // Timing evidence comes from completed real images. A new
+            // spatial solve must not erase the locked source clock.
+            step=fc.align(step,prior,true,retime && (vectorMode || !freshField));
+            freshField=freshField && step.phase==Phase::Bridge;
             s.ulLastCommitID=s.ulPendingID;
             RecordCopy(cmd,layer0.tex,cur.pColor.get());
             cur.ulLatchNs=s.ulLastSourceNs;
@@ -1279,7 +1303,8 @@ namespace kfg
             s.analysisHasPair=step.analyze;
             s.uAnalysisNext=0;
         }else{
-            step=fc.held(s.ulPendingID,slot,cap,hz,prior);
+            step=vectorMode?s.vec.plan(fc,slot,s.ulPendingID,hz,false,false,prior,false,freshField):
+                            fc.held(s.ulPendingID,slot,cap,hz,prior);
             step=fc.align(step,prior,false,retime);
         }
 
@@ -1302,6 +1327,15 @@ namespace kfg
         if(step.generated()){
             d.src_a=start->ulID; d.src_b=end->ulID;
             d.show=KFG_SHOW_GEN;
+            float shift=0;
+            if(!pairOnly && !freshField && (!fc.media.corrected || step.phase==Phase::Project) && !fc.cooldown && !fc.slow && !fc.slowWarp && !fc.misses)
+                shift=s.intent.correction(start->ulLatchNs,end->ulLatchNs,
+                    KfgForecast::horizon(step),step.phase==Phase::Project,fc.delay==1 && fc.span==2);
+            const float joint=vectorMode && step.phase==Phase::Project?
+                s.intent.projectionScale(start->ulLatchNs,end->ulLatchNs,KfgForecast::horizon(step)):1.f;
+            const float timing=vectorMode?s.vec.adjust(step,shift,joint):fc.retime(step,shift);
+            if(vectorMode && step.phase==Phase::Project && fc.media.corrected)
+                fc.media.position=1.f+KfgForecast::horizon(step);
             d.phase_num=step.num; d.phase_den=step.den;
             const float t=float(step.num)/step.den;
             const uint32_t b=FrameIndex(s,start), c=FrameIndex(s,end);
@@ -1335,11 +1369,7 @@ namespace kfg
                 kfg_predict_output(&plan,s.uWidth,s.uHeight,b,c,t,s.nTransfer);
                 plan.pass[0].params.lambda=step.ratio;
             }
-            float shift=0;
-            if(!pairOnly && !freshField && (!fc.media.corrected || step.phase==Phase::Project) && !fc.cooldown && !fc.slow && !fc.slowWarp && !fc.misses)
-                shift=s.intent.correction(start->ulLatchNs,end->ulLatchNs,
-                    KfgForecast::horizon(step),step.phase==Phase::Project,fc.delay==1 && fc.span==2);
-            plan.pass[plan.n-1].params.cut_threshold=fc.retime(step,shift);
+            plan.pass[plan.n-1].params.cut_threshold=timing;
             plan.pass[plan.n-1].params.flags|=kfg_late_camera(lead,fc.span);
             if(expose && fc.span>=2)
                 plan.pass[plan.n-1].params.radius=fc.displayTicks(fc.span,hz);
@@ -1535,7 +1565,8 @@ namespace kfg
             }
         }
         g_InFlight.put(ctx, presentID, TraceRow_t{s.nPendingVBlank,0,s.pending,
-            s.cutRepeat,s.unverified,bypass,s.ulGridPeriod,s.uMultiplier});
+            s.cutRepeat,s.unverified,bypass,s.ulGridPeriod,s.uMultiplier,
+            s.vec.live && s.bApplied,s.vec.between,s.vec.projecting,s.vec.fallback,s.vec.assisted});
     }
 
     void OnDrmCommitFailed(const void *ctx, uint64_t presentID)
@@ -1558,6 +1589,20 @@ namespace kfg
         row.ulFlipNs = ulVBlankNs;
         const auto dt=g_Display.observe(ulVBlankNs,row.ulRefreshNs,uSequence);
         flipMissed+=dt.missed;
+        if(row.vectorLive){
+            vectorFlips.miss+=dt.missed;
+            if(row.fallback)++vectorFlips.fallback;
+            if(!row.bBypass && !row.unverified){
+                if(row.cutRepeat || row.decision.show==KFG_SHOW_REPEAT)++vectorFlips.hold;
+                else if(row.decision.show==KFG_SHOW_REAL)++vectorFlips.real;
+                else if(row.decision.show==KFG_SHOW_GEN){
+                    if(row.between)++vectorFlips.between;
+                    else if(row.project)++vectorFlips.project;
+                    else ++vectorFlips.retimed;
+                    if(row.assisted)++vectorFlips.intent;
+                }
+            }
+        }
         if(!dt.regular)++flipUneven;
         // Count the intersection, not the smaller of two marginal
         // counters. A unique late flip and a regular repeated flip

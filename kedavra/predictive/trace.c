@@ -11,7 +11,7 @@ extern int pause_canopy(void);
 extern float late_at(int);
 extern int shutter_ticks(int);
 extern int turn_clock(unsigned);
-extern float set_timing(float);
+extern float set_timing(float,float*,float*);
 extern int step_at(int,unsigned,unsigned,int,int,int,int,int,const float *,float *,float *,int *,int *,int *);
 extern float intent_at(int,int,int,char,float,int,const float *,const float *);
 int main(int argc, char **argv){
@@ -48,7 +48,7 @@ int main(int argc, char **argv){
             for(int i=0;i<6;i++)if(fscanf(axes,"%f",&pad[i])!=1)return 9;
             adjustment=intent_at(tick,last,prev,mode,ph,valid,st,pad);
         }
-        adjustment=set_timing(adjustment);
+        adjustment=set_timing(adjustment,&ph,&ratio);
         if(axes)fprintf(stderr,"ADJUST %d %c %.9g\n",tick,mode,adjustment);
         int expose=hz!=60 && display && valid && prev>=2 && prev<=5 && turn && !st[0] && st[3]>0 &&
             fmaxf(fabsf(st[6]),fabsf(st[7]))>=8.f*prev;

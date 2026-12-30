@@ -746,7 +746,8 @@ void main() {
         vec4 state=texelFetch(s_samplers[3],ivec2(0),0);
         vec2 rotation=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).xy;
         vec2 plane=texelFetch(s_samplers[3],ivec2(3,0),0).xz;
-        if(state.x<.5 && state.w>0. && length(rotation)>2. && length(plane)<2. &&
+        if(state.x<.5 && state.w>0. && length(rotation)>2. && (length(plane)<2. ||
+            (length(rotation)>14. && abs(plane.y)<3. && abs(plane.x)<.45*length(rotation))) &&
             (u_flags&(KFG_FLAG_SCRGB|KFG_FLAG_PQ))==0){
             vec2 displacement=texelFetch(s_samplers[3],KFG_GLOBAL_TEXEL,0).zw;
             float norm=2./float(u_srcSize.x);
@@ -805,7 +806,8 @@ void main() {
     vec2 tilt=texelFetch(s_samplers[3],ivec2(3,0),0).xz;
     // Only lift the roll restriction for a measured turn. Strong zoom
     // and independent rotations still need the local solver.
-    bool fitted=trackedTurn && abs(tilt.x)<max(2.,abs(tilt.y)) &&
+    bool panZoom=length(lens.xy)>14. && abs(tilt.y)<3. && abs(tilt.x)<.45*length(lens.xy);
+    bool fitted=trackedTurn && (panZoom || abs(tilt.x)<max(2.,abs(tilt.y))) &&
                 length(tilt)<max(2.,.65*length(lens.xy));
     vec3 tracked;
     if(!fitted && dot(lens.xy,lens.xy)<4. &&

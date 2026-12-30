@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include "kfg_pulse3.hpp"
 
 // All times are CLOCK_MONOTONIC nanoseconds. No controller coordinates
 // leave this process. Pulse can retime an observed camera
@@ -20,7 +21,7 @@ struct KfgIntent {
     static constexpr int history=192, delays=9;
     std::array<Sample,history> samples{};
     unsigned head=0, count=0;
-    Ns lastPair=0, blockedUntil=0;
+    Ns lastPair=0, blockedUntil=0, lastActive=0;
     bool aiming=false, firing=false;
 
     // Exponentially weighted regression through zero. A second, centred
@@ -81,14 +82,18 @@ struct KfgIntent {
         ++leadSamples;
         return lead;
     }
+    KfgPulse3 joint;
+    uint64_t jointUses=0,jointPairs=0;
     unsigned trained=0;
     uint64_t retimed=0, braked=0;
 
     void clear() {
         // Preserve only aggregate counters for this Gamescope process.
-        if(count || lastPair){
+        if(count || lastPair || lastActive){
             auto a=retimed,b=braked,c=turns,d=leadSamples;
+            auto u=jointUses,n=jointPairs;
             *this=KfgIntent{};
+            jointUses=u; jointPairs=n;
             retimed=a; braked=b; turns=c; leadSamples=d;
         }
     }
@@ -105,13 +110,14 @@ struct KfgIntent {
         for(float &v:pad.axis){
             if(!validFloat(v) || std::abs(v)>1.01f){clear();return;}
             if(std::abs(v)<.075f)v=0;
+            else lastActive=now;
         }
         if(!validFloat(pad.lt) || !validFloat(pad.rt)){clear();return;}
         // Don't assume either trigger maps to a particular action. Zoom
         // changes sensitivity and firing can produce uncommanded recoil.
         bool a=pad.lt>(aiming?.10f:.20f), f=pad.rt>(firing?.10f:.20f);
         if(count && (aiming!=a || firing!=f)){
-            use={}; pulse={};
+            use={}; pulse={}; joint.best=-1; joint.confidence=0;
             blockedUntil=now+180*ms;
         }
         aiming=a; firing=f;
@@ -180,16 +186,87 @@ struct KfgIntent {
         }
     }
 
+    bool jointAverage(Ns a,Ns b,int lag,KfgPulse3::X &out) const {
+        const Ns dt=lag*lagStep;
+        if(!count || a<=dt || b<=a || b-dt>back(0).stamp ||
+           a-dt<back(count-1).stamp || a-dt<blockedUntil)return false;
+        Ns t=b-dt,from=a-dt;
+        float inv=1.f/float(b-a);
+        for(unsigned i=0;i<count && t>from;i++){
+            const Sample &s=back(i);
+            if(s.stamp>=t)continue;
+            Ns l=std::max(s.stamp,from);
+            KfgPulse3::integrate(out,s.pad.axis,float(t-l)*inv);
+            t=l;
+        }
+        return t==from;
+    }
+    void jointObserve(Ns a,Ns b,float x,float y,float zoom,float spin,bool quiet,bool lens,
+                      float forwardX,float forwardY){
+        // An idle controller supplies no training signal. Keep the recent
+        // release in the window long enough to learn the slowest response.
+        if(!lastActive || (quiet && a>lastActive && a-lastActive>lagStep*KfgPulse3::lags+65*ms))
+            return;
+        if(aiming || firing || !validFloat(zoom) || !validFloat(spin) ||
+           std::abs(zoom)>=96.f || x*x+y*y>220.f*220.f)return;
+        if(!quiet){
+            if(std::abs(spin)>std::max(1.5f,.35f*std::abs(zoom)))return;
+            if(!lens && x*x+y*y>=4.f){
+                if(!validFloat(forwardX) || !validFloat(forwardY))return;
+                float ex=x+forwardX,ey=y+forwardY;
+                if(ex*ex+ey*ey>.04f*(x*x+y*y))return;
+            }
+        }
+        float unit=quiet?0.f:float(lagStep)/float(b-a);
+        // Radial motion evaluated halfway from centre to image boundary.
+        KfgPulse3::Y measured{x*unit,y*unit,.5f*zoom*unit};
+        float strength=KfgPulse3::dot(measured,measured);
+        bool permit=strength>1.f && (lens || std::abs(zoom)>=2.f);
+        float keep=std::exp(-float(b-a)/1600000000.f);
+        KfgPulse3::X past{};
+        bool havePast=false,observed=false;
+        for(int lag=KfgPulse3::lags;lag>=0;--lag){
+            KfgPulse3::X xnow{};
+            if(!jointAverage(a,b,lag,xnow)){havePast=false;continue;}
+            if(havePast){
+                observed=true;
+                KfgPulse3::acceleration(xnow,past);
+                joint.consider(lag,xnow,measured,keep,permit);
+            }
+            past=xnow;
+            havePast=true;
+        }
+        if(!observed)return;
+        joint.start=a; joint.end=b;
+        ++jointPairs;
+    }
+    // Scale only a supported projection. A held input can predict a delayed
+    // response, but no interpolation of the controller into the future.
+    float projectionScale(Ns a,Ns b,float phase){
+        if(!count || joint.best<0 || joint.start!=a || joint.end!=b || lastPair!=b ||
+           aiming || firing || a<blockedUntil || b<=a || b-a>80*ms ||
+           !validFloat(phase) || phase<=0 || phase>1.f ||
+           back(0).stamp<b || back(0).stamp-b>80*ms)return 1.f;
+        Ns t=b+Ns(double(b-a)*phase);
+        KfgPulse3::X now{},past{};
+        if(!jointAverage(b,t,joint.best,now) || !jointAverage(b,t,joint.best+1,past))return 1.f;
+        KfgPulse3::acceleration(now,past);
+        float scale=joint.scale(now);
+        if(scale!=1.f)++jointUses;
+        return scale;
+    }
     void observe(Ns a,Ns b,float x,float y,float lensX,float lensY,bool cut,bool quiet,
-                 float forwardX=0,float forwardY=0) {
+                 float forwardX=0,float forwardY=0,float zoom=0,float spin=0) {
         if(!count || b<=lastPair || b>back(0).stamp)return;
         if(cut){clear();return;}
         Pulse prior=pulse;
         bool linked=lastPair==a;
         lastPair=b; use={}; pulse={}; continuous=false;
+        joint.best=-1; joint.confidence=0;
         if(a>=b || b-a<10*ms || b-a>80*ms || a<blockedUntil ||
            !validFloat(x) || !validFloat(y) ||
            !validFloat(lensX) || !validFloat(lensY))return;
+        jointObserve(a,b,x,y,zoom,spin,quiet,lensX*lensX+lensY*lensY>1.f,forwardX,forwardY);
         // The lens fit requires spatially distributed support (stats.comp).
         // Account for ignored controls on a still camera as negative evidence.
         bool still=quiet || std::max(std::abs(x),std::abs(y))<1.5f;

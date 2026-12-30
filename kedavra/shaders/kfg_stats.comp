@@ -221,7 +221,106 @@ void lockTexture(uint lid,ivec2 cell, inout vec2 c,inout vec2 lens){
     if(s_acc[0].y>=.994*s_acc[0].x){c=c0;lens=lens0;}
     barrier();
 }
-void refineCamera(uint lid,ivec2 cell,ivec2 size) {
+// Direct recovery when a fast pan has outrun the local matcher. Parameter
+// u is the full chord between the projections of the central ray on A/B,
+// in level-2 pixels. r = (halfwidth / focalLength)^2. In the mid-view
+// strip a lens error causes little displacement, so solve for translation
+// there first, then recover the field of view on progressively wider rays.
+vec2 stripAt(vec2 x,vec2 c,float r){
+    float z=dot(c,c);
+    vec2 ortho=x-c*(dot(x,c)/max(.000001,z));
+    return (x+c+ortho*(sqrt(1.+r*z)-1.))/(1.-r*dot(x,c));
+}
+float stripScore(ivec2 dims, vec2 u, float r, float extent, float jitter) {
+    vec2 size=vec2(dims);
+    vec2 h=u/size.x;
+    float e=0.;
+    for(int i=0;i<(extent>.69?64:24);++i){
+        vec2 x=2.*fract(float(i+1)*vec2(.618034,.354249)+jitter)-1.;
+        x*=vec2(extent,min(.49,.15+.7*extent));
+        vec2 p=.5*(size-1.);
+        vec2 a=p+.5*size.x*stripAt(x,h,r);
+        vec2 b=p+.5*size.x*stripAt(x,-h,r);
+        if(any(lessThan(min(a,b),vec2(1))) || any(greaterThan(max(a,b),size-2.))){
+            e+=.065;continue;
+        }
+        float ua=kfg_tap(0,a,dims).r,ub=kfg_tap(1,b,dims).r;
+        e+=min(abs(ua-ub),.095);
+    }
+    return e;
+}
+uint bestStrip(uint lid,float score) {
+    s_best[lid]=(uint(score*100000.)<<8u)|lid;
+    barrier();
+    for(uint s=128u;s>0u;s>>=1){
+        if(lid<s)s_best[lid]=min(s_best[lid],s_best[lid+s]);
+        barrier();
+    }
+    uint winner=s_best[0]&255u;
+    barrier();
+    return winner;
+}
+vec2 firstStrip(int k){
+    // Include both directions; permit a smaller pitch alongside yaw.
+    const float slopes[4]=float[4](-2.2,0.,2.2,0.);
+    return vec2((k%64-31.5)*2.5+(k>=192?1.25:0.),slopes[k/64]);
+}
+bool recoverTurn(uint lid,ivec2 cell,ivec2 dims,out vec2 c,out vec2 lens) {
+    if(dims.x<160)return false;
+    // Only the seed is fixed. Refine both focal length and direction
+    // against this pair, never reuse a previous rendered prediction.
+    float r=.66;
+    vec2 guess=firstStrip(int(lid));
+    int b=int(bestStrip(lid,stripScore(dims,guess,r,.22,.11)));
+    vec2 u=firstStrip(b);
+    if(abs(u.x)<12.)return false;
+    for(int n=0;n<3;n++) {
+        float stepSize=n==0?.45:n==1?.2:.075;
+        float fw=n==0?.24:n==1?.43:.61;
+        vec2 delta=vec2(cell)-7.5;
+        int win=int(bestStrip(lid,stripScore(dims,u+stepSize*delta,r,fw,.24)));
+        u+=stepSize*(vec2(win%16,win/16)-7.5);
+        // The chord and focal length covary. Couple the final horizontal
+        // subpixel adjustment to the lens fit, with wider sampling.
+        bool joint=n==2;
+        float dr=joint?.42/max(14.,abs(u.x)):(n==0?.79:.19)/128.;
+        float drId=joint?float(cell.y)-7.5:float(lid)-127.5;
+        vec2 trial=u+vec2(joint?.045*delta.x:0.,0.);
+        win=int(bestStrip(lid,stripScore(dims,trial,clamp(r+drId*dr,.12,1.8),fw+.16,.32)));
+        if(joint)u.x+=.045*(win%16-7.5);
+        r=clamp(r+(joint?win/16-7.5:win-127.5)*dr,.12,1.8);
+    }
+    c=4.*u/(1.-r*dot(u,u)/float(dims.x*dims.x));
+    lens=c*r;
+    if(length(c)<57. || length(lens)*.5>float(dims.x)*.46)return false;
+    // Independent validation across the two overlapping views.
+    vec2 x=(vec2(cell)+fract(.413*float(lid)))/8.-1.;
+    x*=vec2(.89,.87*float(dims.y)/float(dims.x));
+    vec2 h=u/float(dims.x);
+    vec2 a=.5*(vec2(dims)-1.)+.5*float(dims.x)*stripAt(x,h,r);
+    vec2 b0=.5*(vec2(dims)-1.)+.5*float(dims.x)*stripAt(x,-h,r);
+    bool inside=all(greaterThan(min(a,b0),vec2(.5))) && all(lessThan(max(a,b0),vec2(dims)-1.5));
+    float l=kfg_tap(0,a,dims).r;
+    float err=min(.10,abs(l-kfg_tap(1,b0,dims).r));
+    float zero=min(.10,abs(l-kfg_tap(1,a,dims).r));
+    s_acc[lid]=inside?vec3(err,zero,1.):vec3(0);
+    if(lid<4u)s_supported[lid]=0;
+    barrier();
+    // Exclude the central region from the breadth test. A single foreground
+    // sprite crossing the centre can otherwise contribute to all quadrants.
+    if(inside && abs(x.x)>.30 && err<.04 && err<.5*zero)atomicAdd(s_supported[(cell.x>>3)+2*(cell.y>>3)],1u);
+    barrier();
+    for(uint s=128u;s>0u;s>>=1){
+        if(lid<s)s_acc[lid]+=s_acc[lid+s];
+        barrier();
+    }
+    vec3 check=s_acc[0];
+    uvec4 support=uvec4(s_supported[0],s_supported[1],s_supported[2],s_supported[3]);
+    barrier();
+    return all(greaterThanEqual(support,uvec4(4))) && check.z>=120. &&
+           check.x<.56*check.y && check.x<.033*check.z;
+}
+void refineCamera(uint lid,ivec2 cell,ivec2 size,inout bool direct) {
     ivec2 q=min((cell*2+1)*size/32,size-1);
     vec2 d=((vec2(q)+.5)-.5*vec2(size))*(2./float(size.x));
     vec2 v=texelFetch(s_samplers[2],q,0).zw;
@@ -335,6 +434,7 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
                  count.x+count.y+count.z+count.w>=96u;
         barrier();
     }
+    bool failed=false;
     for(int it=0;it<6;++it){
         vec2 end=d+ih*v;
         vec2 side=perp(axis);
@@ -394,18 +494,26 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size) {
         float n=max(1.,a.x);
         vec2 centre=a.yz/n;
         float spread=a.w-dot(centre,a.yz);
-        if(n<40. || spread<.08*n || (it==5 && (n<(length(lens)>6.?89.:118.) || spread<.15*n)))return;
+        if(n<40. || spread<.08*n || (it==5 && (n<(length(lens)>6.?89.:118.) || spread<.15*n))){
+            failed=true;
+            break;
+        }
         vec2 crossV=b.zw-vec2(dot(centre,b.xy),dot(perp(centre),b.xy));
         vec2 crossH=u.zw-vec2(dot(centre,u.xy),dot(perp(centre),u.xy));
         float normH=hh.x-dot(u.xy,u.xy)/n-dot(crossH,crossH)/spread;
         float gain=normH>.012*n?(hh.y-dot(u.xy,b.xy)/n-dot(crossH,crossV)/spread)/normH:0.;
-        gain=clamp(gain,0.,min(.19/ih,1.9*length(c)));
+        gain=clamp(gain,0.,min(.37/ih,1.9*length(c)));
         gain*=smoothstep(.38,1.2,gain);
         lens=axis*gain;
 
         ab=(crossV-gain*crossH)/spread;
         b.xy-=gain*u.xy;
         c=b.xy/n-ab.x*centre-ab.y*perp(centre);
+    }
+    if(failed){
+        if(!recoverTurn(lid,cell,size,c,lens))return;
+        ab=vec2(0);seed=false;
+        direct=true;
     }
     // A pinhole with fixed FOV has lens = c * (halfWidth/focalLength)^2.
     // Repeating detail on one side can trade curvature for a spurious
@@ -609,7 +717,7 @@ void main()
 	float bad = 0.0, mc = 0.0, zero = 0.0, inc = 0.0, n = 0.0;
 	ivec2 cell = ivec2(int(lid) % 16, int(lid) / 16);
     // Clear on missing history as well: the three ring slots are reused.
-    imageStore(dst,ivec2(KFG_TILE_OFFSET+int(lid),0),oracle(cell));
+    vec4 evidence=oracle(cell);
     ivec2 start = size * cell / 16, end = size * (cell + 1) / 16;
     for (int y = start.y; y < end.y; ++y) {
         if (start.x >= end.x)
@@ -637,7 +745,12 @@ void main()
 	}
 	// Distributed support for motion; a single static HUD or a coincidentally
     // matching block cannot certify a moving scene.
-    refineCamera(lid,cell,size);
+    bool direct=false;
+    refineCamera(lid,cell,size,direct);
+    // Preserve all Oracle weights. Only the first tile carries an extra
+    // support code in its diagnostic component (2 = direct recovery).
+    if(lid==0u && direct)evidence.w=2.;
+    imageStore(dst,ivec2(KFG_TILE_OFFSET+int(lid),0),evidence);
     // A very different new image inflates the zero-motion residual:
     // even unrelated nearest matches can look good relative to it.
     // Test a forward/backward cycle once per cell. Pack votes above
@@ -683,7 +796,7 @@ void main()
 		uint supported=s_supported[0]&65535u;
         uint cycles=s_supported[0]>>16u;
         bool lost=cycles<36u && incoherent>.4 && mean_mc>.045;
-        float cut=(frac_bad>u_cutThreshold || unexplained || lost) &&
+        float cut=!direct && (frac_bad>u_cutThreshold || unexplained || lost) &&
                   supported*4u<uint(min(size.x,16)*min(size.y,16)) ? 1.0 : 0.0;
 		imageStore(dst, ivec2(0, 0), vec4(cut, frac_bad, s_mc[0] / total, s_zero[0] / total));
 	}
