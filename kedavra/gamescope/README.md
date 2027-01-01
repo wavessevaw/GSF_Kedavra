@@ -1,3 +1,5 @@
+> **3.0.0-interp.1** uses the [real-pair scheduler](../predictive/vector/INTERPOLATION.md) at every refresh. The build instructions below still apply. The mode descriptions and format limits are historical.
+
 > **GFG Eclipse 2.0.0 · Sonic** — [Presentation modes, build settings and checks](SONIC.md) for the Eclipse runtime. The standalone integration notes below describe an earlier feature set.
 
 # KEDAVRA in Gamescope

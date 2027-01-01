@@ -5,17 +5,10 @@
 #define KFG_FLAG_ORACLE (1 << 24)
 #define KFG_FLAG_CANOPY_PAUSE (1 << 25)
 
-// Reuse only the real-image pyramid, forward/backward search and camera statistics.
-// The SELECT and WARP pipeline slots in this build contain velocity and predict.
-static inline void kfg_predict_analyze(kfg_plan *p, uint32_t w, uint32_t h,
-                                      uint32_t a, uint32_t b, int have_a,
-                                      int prev_pair, const kfg_tuning *tune) {
-    kfg_plan_flow(p,w,h,a,b,b,have_a,prev_pair,tune);
-    if (!have_a) return;
-    uint32_t asz[2], luma[2], blocks[2];
-    kfg_analysis_size(w,h,asz);
-    kfg_level_size(asz[0],asz[1],1,luma);
-    kfg_select_size(asz[0],asz[1],blocks);
+// Score a previous real camera fit against the observed pair. Confidence
+// is consumed by Resonance, never used to invent an endpoint.
+static inline void kfg_pair_oracle(kfg_plan *p,uint32_t a,uint32_t b,int prev_pair,
+                                   const kfg_tuning *tune,const uint32_t *asz) {
     // The final STATS pass already owns one lane per cell. A prior
     // real pair is the instrument, the new colour is held-out truth.
     kfg_pass *stats=&p->pass[p->n-1];
@@ -28,6 +21,20 @@ static inline void kfg_predict_analyze(kfg_plan *p, uint32_t w, uint32_t h,
         stats->params.full_size[0]=(int)asz[0];
         stats->params.full_size[1]=(int)asz[1];
     }
+}
+
+// Reuse only the real-image pyramid, forward/backward search and camera statistics.
+// The SELECT and WARP pipeline slots in this build contain velocity and predict.
+static inline void kfg_predict_analyze(kfg_plan *p, uint32_t w, uint32_t h,
+                                      uint32_t a, uint32_t b, int have_a,
+                                      int prev_pair, const kfg_tuning *tune) {
+    kfg_plan_flow(p,w,h,a,b,b,have_a,prev_pair,tune);
+    if (!have_a) return;
+    uint32_t asz[2], luma[2], blocks[2];
+    kfg_analysis_size(w,h,asz);
+    kfg_level_size(asz[0],asz[1],1,luma);
+    kfg_select_size(asz[0],asz[1],blocks);
+    kfg_pair_oracle(p,a,b,prev_pair,tune,asz);
     kfg_pass *x=kfg_plan_add(p,KFG_SHADER_SELECT,kfg_ref(KFG_ROLE_PAIR_SELECT,b,0),"velocity");
     x->slots[0]=kfg_ref(KFG_ROLE_LUMA,a,1);
     x->slots[1]=kfg_ref(KFG_ROLE_LUMA,b,1);
@@ -154,13 +161,16 @@ static inline void kfg_append_pair_selection(kfg_plan *p,uint32_t w,uint32_t h,
     }
 }
 
-// At 60 Hz one measured A/B field lives until B retires. There is no
+// At all refresh rates one measured A/B field lives until B retires. There is no
 // velocity dispatch, extrapolation or replacement between the thirds.
 static inline void kfg_interpolate_analyze(kfg_plan *p,uint32_t w,uint32_t h,
                                            uint32_t a,uint32_t b,uint32_t spare,
                                            int paired,int seed,const kfg_tuning *tune) {
     kfg_plan_flow(p,w,h,a,b,b,paired,seed,tune);
     if(!paired)return;
+    uint32_t asz[2];
+    kfg_analysis_size(w,h,asz);
+    kfg_pair_oracle(p,a,b,seed,tune,asz);
     const uint32_t first=p->n;
     kfg_append_pair_selection(p,w,h,a,b,spare);
     // Compare the halves of the matching window separately so one
@@ -177,6 +187,25 @@ static inline void kfg_interpolate_generate(kfg_plan *p,uint32_t w,uint32_t h,
     int flags=kfg_transfer_flags(transfer);
     if(transfer==KFG_TRANSFER_SDR)flags|=KFG_FLAG_VARIABLE_INTERVAL;
     kfg_plan_generate(p,w,h,a,b,b,phase,flags);
+}
+
+
+static inline void kfg_suspend_oracle(kfg_plan *p){
+    for(uint32_t i=0;i<p->n;++i)
+        if(p->pass[i].shader==KFG_SHADER_STATS)
+            p->pass[i].params.flags&=~KFG_FLAG_ORACLE;
+}
+
+// The cut_threshold push constant is unused by WARP. A correction
+// controls the camera ray only and cannot exceed either real pose.
+static inline void kfg_pair_draw(kfg_plan *p,uint32_t w,uint32_t h,
+                                 uint32_t a,uint32_t b,float phase,int transfer,
+                                 float shift,unsigned ticks,int paused){
+    kfg_interpolate_generate(p,w,h,a,b,phase,transfer);
+    kfg_params *x=&p->pass[p->n-1].params;
+    x->cut_threshold=(transfer==KFG_TRANSFER_SDR && phase+shift>0.f && phase+shift<1.f)?shift:0.f;
+    if(paused)x->flags|=KFG_FLAG_CANOPY_PAUSE;
+    else if(transfer==KFG_TRANSFER_SDR)x->radius=(int)ticks;
 }
 
 // Hybrid path for higher refresh rates. Velocity follows presentation.

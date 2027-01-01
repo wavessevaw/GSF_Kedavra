@@ -30,7 +30,7 @@ cp "$K/shaders/kfg_select.comp" "$K/shaders/kfg_warp.comp" "$K/shaders/kfg_commo
 for s in copy reduce me stats select warp; do
     cp "$K/shaders/kfg_$s.comp" "$G/src/shaders/cs_kfg_$s.comp"
 done
-# Reuse Gamescope's descriptor layouts, compile the causal pair instead of interpolators.
+# Reuse Gamescope's descriptor layouts, use the Eclipse selection and real-pair warp kernels.
 cp "$K/shaders/kfg_velocity.comp" "$G/src/shaders/cs_kfg_select.comp"
 cp "$K/shaders/kfg_predict.comp" "$G/src/shaders/cs_kfg_warp.comp"
-echo "KEDAVRA predictive sources copied into $G"
+echo "KEDAVRA real-pair sources copied into $G"

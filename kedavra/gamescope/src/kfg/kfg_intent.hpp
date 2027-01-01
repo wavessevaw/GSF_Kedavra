@@ -240,6 +240,46 @@ struct KfgIntent {
         joint.start=a; joint.end=b;
         ++jointPairs;
     }
+    // Estimate a *fraction of observed displacement* inside A..B. Do
+    // not sample any pad interval newer than B. Both half-velocities
+    // must support the measured displacement, including left-stick zoom.
+    float pairShift(Ns a,Ns b,float t) {
+        if(!count || !a || a>=b || b!=lastPair || a<blockedUntil ||
+           aiming || firing || b-a>80*ms || b-a<10*ms ||
+           !(t>0 && t<1) || back(0).stamp<b || back(0).stamp-b>80*ms)return 0;
+        float window=4.f*t*(1.f-t);
+        if(joint.best>=0 && joint.start==a && joint.end==b){
+            const auto &m=joint.model[joint.best];
+            auto estimate=[&](Ns l,Ns r,KfgPulse3::Y &v){
+                KfgPulse3::X x{},past{};
+                if(!jointAverage(l,r,joint.best,x) ||
+                   !jointAverage(l,r,joint.best+1,past))return false;
+                KfgPulse3::acceleration(x,past);
+                if(m.leverage(x)>1.75f)return false;
+                v=m.predict(x);
+                return true;
+            };
+            KfgPulse3::Y u{},v{};
+            Ns mid=a+(b-a)/2;
+            if(!estimate(a,mid,u) || !estimate(mid,b,v))return 0;
+            const auto &y=joint.measured;
+            float uu=KfgPulse3::dot(u,y),vv=KfgPulse3::dot(v,y);
+            float yy=KfgPulse3::dot(y,y);
+            if(!(yy>1 && uu>0 && vv>0) || std::abs(.5f*(uu+vv)-yy)>.27f*yy ||
+               KfgPulse3::dot(u,v)<.7f*std::sqrt(KfgPulse3::dot(u,u)*KfgPulse3::dot(v,v)))
+                return 0;
+            float contrast=uu-vv;
+            if(contrast*contrast<yy*m.errors/m.mass)return 0;
+            float d=std::clamp(.5f*contrast/(uu+vv),-.075f,.075f)*
+                    std::clamp((joint.confidence-.81f)/.14f,0.f,1.f);
+            if(std::abs(d)<.008f)return 0;
+            ++jointUses;++retimed;
+            return d*window;
+        }
+        // Direct right-stick and per-axis correlations also use A..B.
+        if(use.confidence<.15f && !continuous)return 0;
+        return window*std::clamp(correction(a,b,.5f,false),-.075f,.075f);
+    }
     // Scale only a supported projection. A held input can predict a delayed
     // response, but no interpolation of the controller into the future.
     float projectionScale(Ns a,Ns b,float phase){

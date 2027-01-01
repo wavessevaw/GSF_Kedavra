@@ -595,11 +595,36 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size,inout bool direct) {
             // on a steady pan must never generate a false acceleration.
             if(dt>0. && length(prior)>.75 && dot(c,old)>.98*length(c)*length(old) &&
                texelFetch(s_samplers[3],ivec2(0),0).x<.5){
-                float gain=length(c)/max(1.,length(old)*dt);
-                if(gain<1.)
-                    bend=max(-1.8,2.*(1.-1./max(gain,.2)))*smoothstep(.09,.22,1.-gain);
-                else if(gain>1.10)
-                    bend=min(.55,1.-1./gain);
+                // Angular speeds over successive exposures. If the
+                // current span is D and the previous one D/dt, their
+                // centres are D*(1+1/dt)/2 apart. This gives a*D/v
+                // for a constant-acceleration segment through both.
+                float now=atan(sqrt(max(0.,dot(c,lens)))*ih);
+                float last=atan(sqrt(max(0.,dot(old,prior)))*ih);
+                float ratio=dot(c,old)*dt/max(1.,dot(c,c));
+                float fov=length(lens)/max(length(c),1.);
+                float priorFov=length(prior)/max(length(old),1.);
+                if(now>.02 && last>.01 && abs(fov-priorFov)<.05*fov)
+                    ratio=last*dt/now;
+                float k=1.-ratio;
+                // Do not compound a partial first step after a stop.
+                float ramp=1.-smoothstep(.28,.50,k);
+                bend=clamp((2.*dt/(1.+dt))*k,-2.7,1.3)*smoothstep(.028,.095,abs(k))*ramp;
+                // Following a confirmed cruise, a sudden short arc can
+                // contain a stop. Estimate the moving fraction from the
+                // last angular speed. Tag this *pair* only, never infer
+                // a cruise from a prior turn-in, cut or braking arc.
+                float priorK=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).z;
+                vec2 residual=texelFetch(s_samplers[3],KFG_CURVE_TEXEL,0).xy;
+                if(abs(priorK)<.03 && length(residual)<.045*length(old) &&
+                   ratio>1.15 && length(old)>20. && abs(fov-priorFov)<.08*fov)
+                    bend=-4.-min(4.,ratio);
+            }else if(dt>0. && length(prior)>4. && dot(c,old)<-.97*length(c)*length(old) &&
+                     texelFetch(s_samplers[3],ivec2(0),0).x<.5){
+                // First short segment leaving a reversal. Start closer
+                // to the turning point, never extrapolate the old sign.
+                float relative=length(old)*dt/max(1.,length(c));
+                bend=1.3*smoothstep(.15,.55,relative);
             }
         }
         imageStore(dst,KFG_LENS_TEXEL,vec4(lens,bend,.5*ih*dot(c,lens)));

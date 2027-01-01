@@ -46,7 +46,7 @@ layout(binding = 0, scalar) uniform kfg_params_t {
 // motion as affine fields over normalised image coordinates: texel 1 = motion at the image
 // centre (xy forward, zw backward, pixels), texels 2 and 3 = forward and backward gradients
 // (x: xy, y: zw, pixels per half image).
-#define KFG_LENS_TEXEL ivec2(5, 0)  // xy pinhole coefficient in pixels, z turn acceleration, w off-axis stretch
+#define KFG_LENS_TEXEL ivec2(5, 0)  // xy pinhole coefficient in pixels, z acceleration or -4-speedRatio on abrupt stop, w off-axis stretch
 #define KFG_CURVE_TEXEL ivec2(4, 0)
 #define KFG_GLOBAL_TEXEL ivec2(1, 0)
 

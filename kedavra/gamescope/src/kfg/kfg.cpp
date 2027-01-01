@@ -32,7 +32,7 @@
 #include "kfg_plan.h"
 #include "kfg_auto.h"
 #include "kfg_sched.h"
-#include "kfg_vector.hpp"
+#include "kfg_pair_clock.hpp"
 #include "kfg_display.hpp"
 #include "kfg_beat.hpp"
 #include "kfg_predict.h"
@@ -119,7 +119,7 @@ namespace kfg
 	struct State_t
 	{
         KfgForecast forecast;
-        KfgVector vec;
+        KfgPairClock pairs;
 		kfg_sched sched;
 		bool bInit = false;
 		uint32_t uMultiplier = 1;
@@ -557,7 +557,7 @@ namespace kfg
 			kfg_sched_reset_history( &s.sched );
 		s.ulLastCommitID = 0;
         s.forecast.reset();
-        s.vec={};
+        s.pairs={};
         s.flAnalysisUsLast=s.predictedUsLast=0;
         s.intent.clear();
         ++s.analysisSerial;
@@ -840,7 +840,7 @@ namespace kfg
             ",\"vector_intent\":%" PRIu64 ",\"vector_miss\":%" PRIu64
             ",\"vector_mlp\":%u,\"pulse_joint_pairs\":%" PRIu64 ",\"pulse_joint_uses\":%" PRIu64,
             vf.real,vf.project,vf.between,vf.hold,vf.fallback,vf.retimed,vf.intent,vf.miss,
-            s.vec.inferred,s.intent.jointPairs,s.intent.jointUses);
+            0u,s.intent.jointPairs,s.intent.jointUses);
         const auto &fc=s.forecast;
         fprintf(f,",\"beat_gaps\":%" PRIu64 ",\"beat_repaints\":%" PRIu64 ",\"beat_late_skips\":%" PRIu64,
                 s.beat.gaps,s.beat.repaints,s.beat.lateSolvesAvoided);
@@ -853,7 +853,7 @@ namespace kfg
             ",\"predict_project\":%" PRIu64 ",\"predict_duplicate\":%" PRIu64
             ",\"predict_expired\":%" PRIu64 ",\"predict_delay_slots\":%u",
             fc.bridges,fc.settles,fc.projects,fc.duplicates,fc.expired,fc.delay);
-        fprintf(f, ",\"predictive\":true,\"predictive_version\":10,\"predict_late\":%" PRIu64 ",\"predict_pressure\":%" PRIu64
+        fprintf(f, ",\"interpolation_only\":true,\"predictive\":false,\"predictive_version\":11,\"predict_late\":%" PRIu64 ",\"predict_pressure\":%" PRIu64
             ",\"predict_skipped\":%" PRIu64 ",\"predict_quiet\":%" PRIu64 ",\"predict_cut\":%" PRIu64
             ",\"predict_span\":%u,\"predict_cooldown\":%u",
             fc.late,fc.throttles,fc.skipped,fc.quiet,fc.refused,fc.span,fc.cooldown);
@@ -1018,7 +1018,7 @@ namespace kfg
 
 		// Vblank index of this paint.
 		// A missing period sample must not switch a 59.94/60 Hz panel
-        // to the hybrid clock. Wait for the first measured period.
+        // to another cadence. Wait for the first measured period.
         const uint64_t ulPeriod = ulRefreshCycleNs ? ulRefreshCycleNs : s.ulGridPeriod;
         if(!ulPeriod)return;
 		if ( KfgBeat::changed(s.ulGridPeriod,ulPeriod) )
@@ -1084,7 +1084,7 @@ namespace kfg
             if (s.forecast.id) ResetHistory(s,"empty source");
             return;
         }
-        if(padEnabled && !KfgForecast::interpolateOnly(RefreshHz()))s.pad.sample(s.intent,ulNow);
+        if(padEnabled)s.pad.sample(s.intent,ulNow);
         s.bNewSource = ulBaseCommitID != s.ulLastCommitID;
         if (s.bNewSource && s.bAutoInit)
             kfg_auto_on_latch(&s.autoc, nVBlank);
@@ -1214,211 +1214,96 @@ namespace kfg
 
     static void RecordGenerate(CVulkanCmdBuffer *cmd,State_t &s,FrameInfo_t::Layer_t &layer0)
     {
-        using Phase=KfgForecast::Phase;
+        static_assert(k_uRing==3);
         RecordHistoryBarrier(cmd);
         Resolve_t r={&s,layer0.tex,s.uNextOutput};
         auto &fc=s.forecast;
         const unsigned hz=unsigned(std::llround(1e9/double(s.ulGridPeriod)));
-        const unsigned cap=unsigned(std::max(1,SourceCapFPS(int(hz))));
         const auto slot=s.nPendingVBlank;
+        const unsigned previousSpan=fc.span;
         auto *end=FindFrame(s,fc.id);
-        auto *start=end?FindFrame(s,end->ulPrevID):nullptr;
-        // Arrival and exposure need the same completed turn evidence
-        // as a missed deadline, including after a short on-time pair.
-        const bool pairOnly=KfgForecast::interpolateOnly(hz);
-        const bool needTurn=KfgForecast::tracks(hz,cap);
-        const bool vectorMode=KfgVector::enabled(hz,cap) && s.nTransfer==KFG_TRANSFER_SDR;
-        s.vec.live=false;
-        const auto prior=start?Motion(end,needTurn,fc.span):KfgForecast::Pair{};
+        const auto pair=Motion(end,true,previousSpan);
         if(slot>fc.last)fc.displayPressure(flipUneven.load(std::memory_order_relaxed));
-        const bool regularExposure=fc.aperture(prior,hz);
-        const unsigned priorSpan=fc.span;
-        if(!pairOnly && !fc.cooldown)ObserveCamera(s.intent,end,prior);
+        if(!fc.cooldown)ObserveCamera(s.intent,end,pair);
         else s.intent.clear();
-        // The extra selection must fit *before* presentation. Start
-        // with ordinary bridges. Missing timestamp support, pressure or
-        // a missed flip disables this optional route. Its entire prefix
-        // is charged by TimingDrain to the real presentation workload.
-        const bool timed=s.queryPool && s.analysisPool && !s.bQueryUnsupported &&
-            !s.analysisTimingFailed && s.pendingQueries.size()<k_uTimingSlots &&
-            s.pendingAnalysis.size()<k_uAnalysisSlots;
-        const bool budget=timed && fc.headroom(s.flAnalysisUsLast,s.predictedUsLast,s.ulGridPeriod);
-        // Require timestamp headroom to substitute a warp for an endpoint.
-        // Once acquired, release on the existing pressure hysteresis.
-        const bool retime=needTurn && s.nTransfer==KFG_TRANSFER_SDR && timed &&
-            (budget || (fc.media.active && !fc.fieldPause));
-        bool freshField=false;
-        KfgForecast::Step step{Phase::Repeat};
+
+        const bool adjacent=end && end->bAnalysisReady && end->analysisSeq &&
+                            end!=&s.frames[s.uNextFrame];
+        auto draw=s.pairs.plan(fc,slot,s.ulPendingID,hz,s.bNewSource,adjacent,pair);
         if(s.bNewSource){
-            Frame_t &cur=s.frames[s.uNextFrame];
+            auto &cur=s.frames[s.uNextFrame];
             s.uNextFrame=(s.uNextFrame+1)%k_uRing;
-            bool adjacent=end && end!=&cur && end->bAnalysisReady && end->analysisSeq;
-            if(!vectorMode && budget && adjacent && fc.currentPair(slot,cap,hz,prior)){
-                freshField=s.beat.fits(get_time_in_nanos(),s.flAnalysisUsLast,s.predictedUsLast,fc.lastCurrent);
-                if(!freshField)++s.beat.lateSolvesAvoided;
-            }
-            auto trust=prior;
-            // Never reuse a cut's vectors. Independently validate the
-            // NEXT interval, which can be continuous after a flash.
-            if(freshField)trust.cut=false;
-            if(vectorMode){
-                bool room=budget && s.beat.fits(get_time_in_nanos(),s.flAnalysisUsLast,s.predictedUsLast,fc.lastCurrent);
-                if(budget && !room)++s.beat.lateSolvesAvoided;
-                step=s.vec.plan(fc,slot,s.ulPendingID,hz,true,adjacent,prior,room,freshField);
-            }else step=fc.arrive(s.ulPendingID,slot,cap,hz,adjacent,trust,freshField);
-            // Timing evidence comes from completed real images. A new
-            // spatial solve must not erase the locked source clock.
-            step=fc.align(step,prior,true,retime && (vectorMode || !freshField));
-            freshField=freshField && step.phase==Phase::Bridge;
             s.ulLastCommitID=s.ulPendingID;
             RecordCopy(cmd,layer0.tex,cur.pColor.get());
             cur.ulLatchNs=s.ulLastSourceNs;
-            cur.ulIntervalNs=adjacent && cur.ulLatchNs>end->ulLatchNs ? cur.ulLatchNs-end->ulLatchNs : 0;
+            cur.ulIntervalNs=draw.analyze && cur.ulLatchNs>end->ulLatchNs?
+                             cur.ulLatchNs-end->ulLatchNs:0;
             cur.ulID=s.ulPendingID;
-            cur.ulPrevID=step.analyze ? end->ulID : 0;
-            cur.bValid=true;
-            cur.bAnalysisReady=false;
-            cur.analysisSeq=0;
-            start=end;
-            end=&cur;
-            const uint32_t fb=FrameIndex(s,end);
-            const uint32_t fa=step.analyze ? FrameIndex(s,start) : fb;
-            const int seed=step.analyze && start->ulPrevID && !prior.cut ? int(fa) : -1;
+            cur.ulPrevID=draw.analyze?end->ulID:0;
+            cur.bValid=true;cur.bAnalysisReady=false;cur.analysisSeq=0;
+            const uint32_t fb=FrameIndex(s,&cur);
+            const uint32_t fa=draw.analyze?FrameIndex(s,end):fb;
+            const int seed=draw.analyze && end->ulPrevID && !pair.cut?int(fa):-1;
             kfg_tuning tune=kfg_default_tuning();
             tune.transfer=s.nTransfer;
-            tune.camera_ratio=seed>=0 ? kfg_camera_ratio(priorSpan*s.ulGridPeriod,fc.span*s.ulGridPeriod) : 0.f;
-            tune.camera_ratio=step.analysisRatio(tune.camera_ratio,fc.media.corrected);
-            if(pairOnly){
-                static_assert(k_uRing==3);
-                kfg_interpolate_analyze(&s.analysisPlan,s.uWidth,s.uHeight,fa,fb,
-                                         (fb+1)%k_uRing,step.analyze,seed,&tune);
-            }else{
-                kfg_predict_analyze(&s.analysisPlan,s.uWidth,s.uHeight,fa,fb,step.analyze,seed,&tune);
-                if(step.analyze && (fc.shutterPause || fc.cooldown || fc.slow || fc.slowWarp || fc.misses))
-                    s.analysisPlan.pass[s.analysisPlan.n-2].params.flags&=~KFG_FLAG_ORACLE;
-            }
+            tune.camera_ratio=seed>=0?kfg_camera_ratio(previousSpan*s.ulGridPeriod,fc.span*s.ulGridPeriod):0.f;
+            kfg_interpolate_analyze(&s.analysisPlan,s.uWidth,s.uHeight,fa,fb,
+                                    (fb+1)%k_uRing,draw.analyze,seed,&tune);
+            if(fc.pauseCanopy())kfg_suspend_oracle(&s.analysisPlan);
             s.bAnalysisQueued=true;
-            s.analysisFrameID=end->ulID;
+            s.analysisFrameID=cur.ulID;
             ++s.analysisSerial;
-            s.analysisHasPair=step.analyze;
+            s.analysisHasPair=draw.analyze;
             s.uAnalysisNext=0;
-        }else{
-            step=vectorMode?s.vec.plan(fc,slot,s.ulPendingID,hz,false,false,prior,false,freshField):
-                            fc.held(s.ulPendingID,slot,cap,hz,prior);
-            step=fc.align(step,prior,false,retime);
-        }
-
-        const bool expose=!pairOnly && fc.displayAperture(prior,regularExposure);
-        // The pad was sampled during this paint, after the last source latch.
-        // Generated and real presentations share the same bounded camera time.
-        const bool cameraOnly=expose && !fc.media.corrected && fc.allowLead(prior,hz) &&
-            s.nTransfer==KFG_TRANSFER_SDR && !freshField &&
-            (step.generated() || step.phase==Phase::Carry ||
-             (step.phase==Phase::Native && !s.bNewSource));
-        const float lead=s.intent.cameraLead(get_time_in_nanos(),s.ulGridPeriod,cameraOnly,fc.delay);
-        auto &d=s.pending;
-        d.content=slot;
-        d.pos=slot*KFG_SCHED_SUB;
-        if(!end || (step.generated() && !start)){
-            ++s.ulRingMiss;
-            return;
-        }
-        d.src_a=end->ulID;
-        if(step.generated()){
-            d.src_a=start->ulID; d.src_b=end->ulID;
-            d.show=KFG_SHOW_GEN;
-            float shift=0;
-            if(!pairOnly && !freshField && (!fc.media.corrected || step.phase==Phase::Project) && !fc.cooldown && !fc.slow && !fc.slowWarp && !fc.misses)
-                shift=s.intent.correction(start->ulLatchNs,end->ulLatchNs,
-                    KfgForecast::horizon(step),step.phase==Phase::Project,fc.delay==1 && fc.span==2);
-            const float joint=vectorMode && step.phase==Phase::Project?
-                s.intent.projectionScale(start->ulLatchNs,end->ulLatchNs,KfgForecast::horizon(step)):1.f;
-            const float timing=vectorMode?s.vec.adjust(step,shift,joint):fc.retime(step,shift);
-            if(vectorMode && step.phase==Phase::Project && fc.media.corrected)
-                fc.media.position=1.f+KfgForecast::horizon(step);
-            d.phase_num=step.num; d.phase_den=step.den;
-            const float t=float(step.num)/step.den;
-            const uint32_t b=FrameIndex(s,start), c=FrameIndex(s,end);
-            kfg_plan plan;
-            if(pairOnly){
-                // On half-rate arrivals analysis normally runs after the
-                // real flip. A late pair needs its first third immediately.
-                // SubmitAnalysis still publishes the completion fence and
-                // host barrier, but must not overwrite this selection.
-                if(step.phase==Phase::Bridge){
-                    s.uAnalysisNext=s.analysisPlan.n;
-                    RecordPlan(cmd,s.analysisPlan,r);
-                }
-                kfg_interpolate_generate(&plan,s.uWidth,s.uHeight,b,c,t,s.nTransfer);
-            }else if(freshField && step.phase==Phase::Bridge){
-                static_assert(k_uRing==3);
-                // Run the pyramid and flow once. Keep the final velocity
-                // dispatch in the original ordered post-composite job.
-                s.uAnalysisNext=s.analysisPlan.n-1;
-                RecordPlan(cmd,s.analysisPlan,r,0,s.uAnalysisNext);
-                kfg_current_pair(&plan,s.uWidth,s.uHeight,b,c,(c+1)%k_uRing,s.nTransfer);
-                // Selection stays centred, pairWarp transports that
-                // field to the real bridge time, including non-midpoints.
-                plan.pass[plan.n-1].params.t=t;
+            if(draw.immediate){
+                // First usable phase of A/B on B's latch. The cut test and
+                // both directions of flow run before this warp on the GPU.
+                s.uAnalysisNext=s.analysisPlan.n;
+                RecordPlan(cmd,s.analysisPlan,r);
                 ++s.reassessed;
-            }else if(step.phase==Phase::Bridge)
-                kfg_bridge_output(&plan,s.uWidth,s.uHeight,b,c,t,step.ratio,s.nTransfer);
-            else if(step.phase==Phase::Settle)
-                kfg_settle_output(&plan,s.uWidth,s.uHeight,b,c,t,s.nTransfer);
-            else {
-                kfg_predict_output(&plan,s.uWidth,s.uHeight,b,c,t,s.nTransfer);
-                plan.pass[0].params.lambda=step.ratio;
             }
-            plan.pass[plan.n-1].params.cut_threshold=timing;
-            plan.pass[plan.n-1].params.flags|=kfg_late_camera(lead,fc.span);
-            if(expose && fc.span>=2)
-                plan.pass[plan.n-1].params.radius=fc.displayTicks(fc.span,hz);
-            if(fc.longPair(step,hz))
-                plan.pass[plan.n-1].params.flags|=KFG_FLAG_LONG_PAIR;
-            if(fc.pauseCanopy())
-                plan.pass[plan.n-1].params.flags|=KFG_FLAG_CANOPY_PAUSE;
+        }
+        auto &d=s.pending;
+        d.content=slot;d.pos=slot*KFG_SCHED_SUB;
+        d.src_a=draw.right.id?draw.right.id:fc.id;
+        Frame_t *b=draw.right.id?FindFrame(s,draw.right.id):nullptr;
+        if(draw.right.id && !b){++s.ulRingMiss;return;}
+        if(draw.generated()){
+            auto *a=FindFrame(s,draw.left.id);
+            if(!a || !b || b->ulPrevID!=a->ulID ||
+               (!draw.immediate && (!b->bAnalysisReady || !b->analysisSeq))){
+                ++s.ulRingMiss;return;
+            }
+            const unsigned span=unsigned(draw.right.tick-draw.left.tick);
+            d.src_a=a->ulID;d.src_b=b->ulID;d.show=KFG_SHOW_GEN;
+            d.phase_num=unsigned(draw.tick-draw.left.tick);d.phase_den=span;
+            float shift=0.f;
+            // Only a completed real-pair observation can qualify input.
+            if(!draw.immediate && pair.ready() && !pair.cut && !pair.quiet &&
+               (pair.turn || pair.radial()) && s.nTransfer==KFG_TRANSFER_SDR)
+                shift=s.intent.pairShift(a->ulLatchNs,b->ulLatchNs,draw.phase());
+            s.pairs.assisted=shift!=0;
+            kfg_plan plan;
+            kfg_pair_draw(&plan,s.uWidth,s.uHeight,FrameIndex(s,a),FrameIndex(s,b),
+                          draw.phase(),s.nTransfer,shift,KfgForecast::shutterTicks(span,hz),fc.pauseCanopy());
             RecordPlan(cmd,plan,r);
             auto *out=s.pOutput[s.uNextOutput].get();
-            CheckChange(cmd,s,out,end->pColor.get(),start->pColor.get());
-            s.pLastShown=out;
-            s.uNextOutput^=1u;
+            CheckChange(cmd,s,out,b->pColor.get(),a->pColor.get());
+            s.pLastShown=out;s.uNextOutput^=1u;
             layer0.tex=s.pLastShown;
             ++s.sched.n_gen;
-        }else if(step.phase==Phase::Carry){
+        }else if(b){
             d.show=KFG_SHOW_REAL;
-            d.src_a=start->ulID;
-            s.pLastShown=start->pColor.get();
-            layer0.tex=s.pLastShown;
-            ++s.sched.n_real;
-        }else if(step.phase==Phase::Native){
-            d.show=KFG_SHOW_REAL;
-            s.pLastShown=end->pColor.get();
-            if(!s.bNewSource)layer0.tex=s.pLastShown;
+            s.pLastShown=b->pColor.get();
+            if(!s.bNewSource || b->ulID!=s.ulPendingID)layer0.tex=s.pLastShown;
             ++s.sched.n_real;
         }else{
             d.show=KFG_SHOW_REPEAT;
-            d.reason=prior.valid && !prior.ready()?KFG_REPEAT_ME_LATE:KFG_REPEAT_CADENCE;
-            s.cutRepeat=prior.cut;
+            d.reason=pair.valid && !pair.ready()?KFG_REPEAT_ME_LATE:KFG_REPEAT_CADENCE;
+            s.cutRepeat=pair.cut;
             if(!s.pLastShown)return;
             layer0.tex=s.pLastShown;
             ++s.sched.n_repeat;
-        }
-        if(expose && (step.phase==Phase::Carry ||
-                     (step.phase==Phase::Native && !s.bNewSource))){
-            // Carry retires the PREVIOUS real even after this paint has
-            // latched a fresh commit. Read only the completed older pair.
-            auto *real=step.phase==Phase::Carry?start:end;
-            auto *past=real?FindFrame(s,real->ulPrevID):nullptr;
-            if(past && real){
-                kfg_plan filter;
-                kfg_expose_output(&filter,s.uWidth,s.uHeight,
-                    FrameIndex(s,past),FrameIndex(s,real),fc.displayTicks(priorSpan,hz),s.nTransfer);
-                filter.pass[0].params.flags|=kfg_late_camera(lead,priorSpan);
-                RecordPlan(cmd,filter,r);
-                s.pLastShown=s.pOutput[s.uNextOutput].get();
-                s.uNextOutput^=1u;
-                layer0.tex=s.pLastShown;
-            }
         }
         s.bApplied=true;
         ++s.ulApplied;
@@ -1452,7 +1337,7 @@ namespace kfg
 		}
 	}
 
-    // After composite submission, on the same queue. Forecasting checks
+    // After composite submission, on the same queue. Interpolation checks
     // timeline completion separately and never waits on the CPU.
 	static bool SubmitAnalysis( State_t &s )
 	{
@@ -1553,20 +1438,23 @@ namespace kfg
             std::memcpy(tag,s.pWitness->mappedData()+s.witnessOffset,sizeof tag);
             s.checkChange=false;
             if(tag[3]!=0x3c00) s.unverified=true;
-            else if(!tag[0] || !tag[2] || (!tag[1] && !s.forecast.due)){
+            else if(!tag[0] || !tag[2]){
                 s.pending.show=KFG_SHOW_REPEAT;
                 --s.sched.n_gen; ++s.sched.n_repeat; ++s.forecast.duplicates;
             }else if(!tag[1]){
                 // First actual display of the newest endpoint. Never charge
                 // another real flip on the next slot for this same image.
                 s.pending.show=KFG_SHOW_REAL;
-                s.forecast.due=false;
+                s.pending.src_a=s.pending.src_b;
+                s.pending.src_b=0;
+                s.pending.phase_num=s.pending.phase_den=0;
+                s.pairs.reachedEnd();
                 --s.sched.n_gen; ++s.sched.n_real;
             }
         }
         g_InFlight.put(ctx, presentID, TraceRow_t{s.nPendingVBlank,0,s.pending,
             s.cutRepeat,s.unverified,bypass,s.ulGridPeriod,s.uMultiplier,
-            s.vec.live && s.bApplied,s.vec.between,s.vec.projecting,s.vec.fallback,s.vec.assisted});
+            s.bApplied,true,false,s.pairs.fallback,s.pairs.assisted});
     }
 
     void OnDrmCommitFailed(const void *ctx, uint64_t presentID)
