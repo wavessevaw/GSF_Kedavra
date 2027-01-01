@@ -588,7 +588,8 @@ VkResult CreateDevice(VkPhysicalDevice gpu,const VkDeviceCreateInfo *p,Alloc a,V
 #undef LOAD
     ((PFN_vkGetPhysicalDeviceMemoryProperties)parent.next(parent.handle,"vkGetPhysicalDeviceMemoryProperties"))(gpu,&d->mem);
     const char *game=getenv("SteamAppId"), *enabled=getenv("GFG_DIRECT");
-    if(game && enabled && !strcmp(enabled,"1")){
+    const char *scope=getenv("GFG_ECLIPSE_APP");
+    if(game && enabled && !strcmp(enabled,"1") && (!scope || !strcmp(scope,game))){
         uint64_t id=0;
         for(;*game && id<UINT32_MAX && *game>='0' && *game<='9';++game)id=10*id+(*game-'0');
         if(!*game && id && id<UINT32_MAX && id!=769)d->app=uint32_t(id);

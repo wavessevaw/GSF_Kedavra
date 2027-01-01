@@ -1,9 +1,11 @@
-# Eclipse Direct · 3.0.0-direct.1
+# Eclipse Direct · 3.0.0
 
 The Vulkan producer and Gamescope consumer are separate Linux processes. Decky
 registers a per-user manifest with an environment gate and removes it on unload.
-Opt in for an offline, 64-bit Steam title without anti-cheat with
-`GFG_DIRECT=1 %command%`. The optical path still works without the layer.
+Enable Eclipse on the library page of a supported offline Steam game without
+anti-cheat. The plugin scopes the enable variable to that game through
+Steam's client API. No manual command is needed. A running process must
+restart before Vulkan can discover the layer. The optical path works without it.
 Do not install an unconditional Vulkan layer on the host.
 
 ## Source and timing
@@ -82,3 +84,33 @@ the same matcher. Test output frames are not timing measurements. See
 gamescope/apply.sh for source integration and the packaged Decky installer
 for the reversible runtime. Build/test host dependencies are absent from the
 Decky ZIP.
+
+## Frame reconstruction and input
+
+* Direct works at the level of a **real pair**. The image solver, the
+  timing model and the visibility network also work when capture fails.
+  See [Continuum](../predictive/vector/INTERPOLATION.md) for pair timing.
+* During an SDR turn, a slowly moving foreground surface can contradict the
+  camera fit. Four interior probes, two cross checks and a component-wise
+  median test the velocity. Two textured locations must agree across the
+  actual images before that surface may screen a camera ray. This is a
+  local test, independent of title, object type and position on screen.
+* Each 8 × 8 workgroup retains 256 bytes of packed guidance. Only disputed
+  samples with five or more neighbours can be corrected. The original
+  full-precision colour stays in the lane. The test protects matching
+  fixed details and the centre sight. The extra checks yield under pressure.
+  Source frames, cuts and HDR skip the impulse correction. It may still
+  soften a genuine isolated highlight or miss one at a tile corner.
+* The input reader consumes complete reports from one controller, timestamps
+  the drain against CLOCK_MONOTONIC and allows a 32 ms maximum gap for a
+  split packet. A SYN_DROPPED still invalidates history. No additional input
+  is sent to the game. Trigger changes suspend phase adjustments.
+* For a reproducible optical-only stress run after check.sh use
+  `python3 direct/tests/edges.py /tmp/eclipse-check/sweep /tmp/eclipse-check/final`.
+  Requires Linux, NumPy and OpenCV. Extra shader directories compare the
+  same display slots. The test reports synthetic luma MAE and counts
+  wrong, isolated extrema (eight neighbours, excursion >35 in the result,
+  <10 in the reference, absolute error >35) and the converse, missed extrema.
+  The silhouette band spans six pixels each side. The outside region spans
+  50 pixels. These proxies include sampling error. They do not measure panel
+  latency, memory bandwidth, frame time, power or in-game image quality.

@@ -1126,7 +1126,7 @@ namespace kfg
             if (s.forecast.id) ResetHistory(s,"empty source");
             return;
         }
-        if(padEnabled)s.pad.sample(s.intent,ulNow);
+        if(padEnabled)s.pad.sample(s.intent,get_time_in_nanos());
         s.bNewSource = ulBaseCommitID != s.ulLastCommitID;
         if (s.bNewSource && s.bAutoInit)
             kfg_auto_on_latch(&s.autoc, nVBlank);

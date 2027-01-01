@@ -178,6 +178,21 @@ int main(){
     Pad mean{},quad{};
     assert(sub.average(1100000000ull,1112000000ull,0,mean,quad));
     assert(std::abs(mean.axis[0]+1.f/3.f)<.001f);
+    // A report split across two nonblocking drains must neither expose
+    // mixed axes nor cause device rediscovery / loss of the learned fit.
+    input_event partial[]={
+        {{1,113000},EV_ABS,ABS_RX,32767},
+        {{1,114000},EV_ABS,ABS_RY,32767},{{1,114000},EV_SYN,SYN_REPORT,0}
+    };
+    assert(write(fds[1],partial,sizeof(*partial))==sizeof(*partial));
+    assert(d.readPad(p,&sub,1113500000ull) && p.axis[0]==-1 && d.dirty);
+    assert(write(fds[1],partial+1,2*sizeof(*partial))==2*sizeof(*partial));
+    assert(d.readPad(p,&sub,1117000000ull) && p.axis[0]==1 && p.axis[1]==1 && !d.dirty);
+    assert(sub.back(0).stamp==1114000000ull && sub.count==5);
+    assert(write(fds[1],partial,sizeof(*partial))==sizeof(*partial));
+    assert(d.readPad(p,&sub,1120000000ull));
+    assert(!d.readPad(p,&sub,1153000000ull));
+    d.partialSince=0;
     input_event drop{{},EV_SYN,SYN_DROPPED,0};
     assert(write(fds[1],&drop,sizeof(drop))==sizeof(drop));
     assert(!d.readPad(p));

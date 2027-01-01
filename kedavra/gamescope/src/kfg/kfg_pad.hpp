@@ -3,6 +3,7 @@
 #include "kfg_intent.hpp"
 #include <atomic>
 #include <cerrno>
+#include <ctime>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -30,6 +31,7 @@ struct KfgPad {
         input_absinfo limits[6]{};
         KfgIntent::Pad staging{},current{};
         bool dirty=false, monotonic=false;
+        uint64_t partialSince=0;
         void axis(int i,int v){
             auto &a=limits[i];
             if(a.maximum<=a.minimum)return;
@@ -47,24 +49,38 @@ struct KfgPad {
             }
             if(e.type==EV_SYN && e.code==SYN_REPORT){
                 current=staging;
-                dirty=false;
+                dirty=false;partialSince=0;
             }
             return true;
         }
-        bool readPad(KfgIntent::Pad &out,KfgIntent *model=nullptr,uint64_t now=0){
+        bool readPad(KfgIntent::Pad &out,KfgIntent *model=nullptr,uint64_t now=0,uint64_t *finished=nullptr){
             // Preserve SYN_REPORT boundaries, including a release and
             // restart between paints. Only accept this FD's monotonic
             // events inside the last observed display interval.
             uint64_t after=model && model->count?model->back(0).stamp:now;
+            // Keep a split report private for at most one short interval.
+            // Never promote half an axis pair, even on a silent controller.
+            if(partialSince && (now<partialSince || now-partialSince>32*KfgIntent::ms))return false;
+            if(finished)*finished=now;
             input_event buf[64];
             for(int batch=0;batch<4;batch++){
                 ssize_t n=read(fd,buf,sizeof(buf));
                 if(n<0 && errno==EINTR)continue;
                 if(n<0 && errno==EAGAIN){
                     out=current;
-                    return !dirty;
+                    if(dirty && !partialSince)partialSince=now;
+                    return !dirty || (monotonic && now!=0);
                 }
                 if(n<=0 || n%sizeof(*buf))return false;
+                // An event can arrive between paint start and the drain.
+                // Timestamp the completed read, never backdate it to paint.
+                if(finished && monotonic){
+                    timespec ts{};
+                    if(!clock_gettime(CLOCK_MONOTONIC,&ts)){
+                        now=uint64_t(ts.tv_sec)*1000000000ull+uint64_t(ts.tv_nsec);
+                        *finished=now;
+                    }
+                }
                 for(size_t i=0;i<size_t(n)/sizeof(*buf);i++){
                     const auto &ev=buf[i];
                     bool complete=dirty && ev.type==EV_SYN && ev.code==SYN_REPORT;
@@ -220,12 +236,13 @@ struct KfgPad {
         status=device.source;
         if(device.fd<0){model.clear();return;}
         KfgIntent::Pad pad;
-        if(!device.readPad(pad,&model,now)){
+        uint64_t finished=now;
+        if(!device.readPad(pad,&model,now,&finished)){
             device.closePad();
             status=device.source=Absent;
             model.clear();wake();return;
         }
-        model.sample(now,pad);
+        model.sample(finished,pad);
     }
     ~KfgPad(){
         if(started){stop.store(true);wake();pthread_join(worker,nullptr);}

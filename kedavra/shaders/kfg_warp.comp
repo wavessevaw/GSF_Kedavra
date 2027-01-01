@@ -92,6 +92,7 @@ float phaseWeight(vec4 sel, bool pair)
 #ifdef KFG_ECLIPSE_WARP
 void pairWarp()
 #else
+void storeWarp(ivec2 p,vec4 c){imageStore(dst,p,c);}
 void main()
 #endif
 {
@@ -104,7 +105,7 @@ void main()
 		// Scene cut (or a pair motion does not explain): never blend two unrelated images, and
 		// never show B before its own time (GSF 1.5): every phase repeats the real frame A.
 		vec4 c = texelFetch(s_samplers[0], p, 0);
-		imageStore(dst, p, vec4(c.rgb, 1.0));
+		storeWarp( p, vec4(c.rgb, 1.0));
 		return;
 	}
 	// The field and its vectors are in analysis pixels: the source's own up to the Deck's
@@ -150,7 +151,7 @@ void main()
 		vec3 a = texelFetch(s_samplers[0], p, 0).rgb;
 		vec3 b = texelFetch(s_samplers[1], p, 0).rgb;
 		vec3 rgb = mix(a, b, w);
-		imageStore(dst, p, vec4(marker ? vec3(u_t) : rgb, 1.0));
+		storeWarp( p, vec4(marker ? vec3(u_t) : rgb, 1.0));
 		return;
 	}
 #endif
@@ -161,7 +162,7 @@ void main()
 		screenA = texelFetch(s_samplers[0], p, 0).rgb;
 		screenB = texelFetch(s_samplers[1], p, 0).rgb;
 		if (stableEdge(p, size, screenA, screenB, stationary)) {
-			imageStore(dst, p, vec4(stationary, 1.0));
+			storeWarp( p, vec4(stationary, 1.0));
 			return;
 		}
 	}
@@ -306,11 +307,11 @@ void main()
 #ifdef KFG_ECLIPSE_WARP
     // Retain Eclipse sight protection during a current-pair recovery.
     if(centre(vec2(p)) && ink(p)){
-        imageStore(dst,p,vec4(here(0,p),1.));return;
+        storeWarp(p,vec4(here(0,p),1.));return;
     }
     ina=ina && !covered(pa);
     inb=inb && !covered(pb);
-    if(!ina && !inb){imageStore(dst,p,vec4(here(0,p),1.));return;}
+    if(!ina && !inb){storeWarp(p,vec4(here(0,p),1.));return;}
 #endif
 	float w_b = phaseWeight(sel, pair);
 	if (ina && !inb)
@@ -333,11 +334,14 @@ void main()
         vec3 b=w_b>0.?cb.rgb:kfg_tap(1,pb,size).rgb;
         vec3 exposed;
         if(diff(a,b)>.07 && directReveal(vec2(p),pa,pb,screenA,screenB,a,b,exposed)){
-            imageStore(dst,p,vec4(exposed,1.));return;
+            disputed=true;storeWarp(p,vec4(exposed,1.));return;
         }
     }
 #endif
 	vec3 c = mix(ca.rgb, cb.rgb, w_b);
+#ifdef KFG_ECLIPSE_WARP
+    disputed=!still && dot(v,v)>16. && (w_b==0. || w_b==1. || diff(ca.rgb,cb.rgb)>.10);
+#endif
 #ifdef KFG_EXPERIMENT_SOFT_SELECT
 	if (p2_on && !still) {
 		float ws = 0.0, wbest = 0.0;
@@ -389,5 +393,5 @@ void main()
 		// Optical-verification marker: brightness encodes the phase (camera tests only).
 		c = vec3(u_t);
 	}
-	imageStore(dst, p, vec4(c, 1.0));
+	storeWarp( p, vec4(c, 1.0));
 }
