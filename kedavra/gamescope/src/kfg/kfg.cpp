@@ -9,6 +9,7 @@
 #include "kfg_hud_file.hpp"
 #include "kfg_plan_bindings.hpp"
 #include "kfg.hpp"
+#include "kfg_direct.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -89,7 +90,9 @@ namespace kfg
 	static constexpr uint32_t k_uTimingQueries = 2;  // generation start and end
 	static constexpr uint32_t k_uAnalysisSlots = 8;  // analysis submissions timed in flight (start, end each)
 
-	struct Frame_t
+	static constexpr int kDirectSampler=6;
+    static_assert(KFG_STATS_WIDTH==262 && KFG_MAX_SLOTS>kDirectSampler);
+    struct Frame_t
 	{
 		uint64_t ulID = 0;
 		uint64_t ulLatchNs = 0;
@@ -99,6 +102,9 @@ namespace kfg
         bool bAnalysisReady = false;
         uint64_t analysisSeq = 0;
         VkDeviceSize statsOffset = 0;
+        gamescope::OwningRc<CVulkanTexture> pDirect;
+        unsigned directCount=0;
+        bool directRead=false,directVelocity=false;
 		gamescope::OwningRc<CVulkanTexture> pColor;
 		gamescope::OwningRc<CVulkanTexture> pLuma[ KFG_LEVELS + 1 ];
 		gamescope::OwningRc<CVulkanTexture> pFlow[ KFG_LEVELS + 1 ];  // pair (ulPrevID, ulID)
@@ -124,6 +130,9 @@ namespace kfg
         KfgPairClock pairs;
         KfgContinuum continuum;
         KfgWarpBudget warpBudget;
+        EclipseDirect::Server direct;
+        EclipseDirect::Budget directBudget;
+        uint64_t directMotion=0,directTested=0,directMatched=0,directUploads=0;
         uint64_t signalNs=0;
 		kfg_sched sched;
 		bool bInit = false;
@@ -497,13 +506,13 @@ namespace kfg
 				if ( !f.pLuma[ l ] || ( l >= 2 && !f.pFlow[ l ] ) )
 					return false;
 			}
-			f.pStats = CreateImage(KFG_STATS_WIDTH, 1, KFG_FORMAT_RGBA16F, true);
+			f.pStats = CreateImage(KFG_STATS_WIDTH+1, 1, KFG_FORMAT_RGBA16F, true);
             if (f.pStats) {
                 VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
                 VkSubresourceLayout layout{};
                 g_device.vk.GetImageSubresourceLayout(g_device.device(), f.pStats->vkImage(), &sub, &layout);
                 f.statsOffset = layout.offset;
-            } else f.pStats = CreateImage( KFG_STATS_WIDTH, 1, KFG_FORMAT_RGBA16F );
+            } else f.pStats = CreateImage( KFG_STATS_WIDTH+1, 1, KFG_FORMAT_RGBA16F );
 			if ( !f.pStats )
 				return false;
 		}
@@ -715,17 +724,31 @@ namespace kfg
             // KFG uses constant ID 0 as a variant key, never for compositing.
             // Match the precompiled 1..7 layer keys and blur_layers=1.
             const auto shader=ShaderFor(pass.shader);
+            auto params=pass.params;
+            CVulkanTexture *atlas=nullptr;
+            const bool match=pass.shader==KFG_SHADER_STATS && pass.nslots==6 && (params.flags&KFG_FLAG_ORACLE);
+            const bool warp=pass.shader==KFG_SHADER_WARP && (params.flags&KFG_FLAG_PAIR);
+            if(match || warp){
+                auto &frame=r.s->frames[match?pass.dst.ring:pass.slots[3].ring];
+                if(frame.directCount && frame.pDirect){
+                    atlas=frame.pDirect.get();
+                    params.flags|=KFG_FLAG_DIRECT;
+                    if(frame.directVelocity)params.flags|=KFG_FLAG_NATIVE_FLOW;
+                    if(match)params.radius=frame.directCount;
+                }
+            }
             if(pass.shader==KFG_SHADER_WARP)
-                pCmd->bindPipeline(g_device.pipeline(shader,kfg_warp_variant(&pass.params),0,1));
+                pCmd->bindPipeline(g_device.pipeline(shader,kfg_warp_variant(&params),0,1));
             else if(pass.shader==KFG_SHADER_SELECT)
                 pCmd->bindPipeline(g_device.pipeline(shader,(pass.params.flags&KFG_FLAG_PAIR)?2:1,0,1));
             else
                 pCmd->bindPipeline(g_device.pipeline(shader));
             bindings.bind(pCmd, pass.nearest_mask, [&](uint32_t slot) {
+                if(slot==kDirectSampler && atlas)return atlas;
                 return slot < pass.nslots ? ResolveRef(r, pass.slots[slot]) : nullptr;
             });
 			pCmd->bindTarget( ResolveRef( r, pass.dst ) );
-			UploadParams( pCmd, pass.params );
+			UploadParams( pCmd, params );
 			pCmd->dispatch( pass.groups[ 0 ], pass.groups[ 1 ] );
 		}
 	}
@@ -840,6 +863,10 @@ namespace kfg
         fprintf(f,",\"flip_ontime\":%" PRIu64 ",\"flip_ns\":%" PRIu64,onTime,displayNs);
         fprintf(f,",\"predict_us_sum\":%.1f,\"predict_us_last\":%.1f,\"predict_samples\":%" PRIu64,
             s.predictedUsSum,s.predictedUsLast,s.predictedSamples);
+        fprintf(f,",\"direct_online\":%s,\"direct_packets\":%" PRIu64 ",\"direct_invalid\":%" PRIu64
+            ",\"direct_uploads\":%" PRIu64 ",\"direct_checked\":%" PRIu64 ",\"direct_matched\":%" PRIu64,
+            s.direct.online()?"true":"false",s.direct.packets,s.direct.invalid,s.directUploads,s.directTested,s.directMatched);
+        fprintf(f,",\"direct_motion\":%" PRIu64 ",\"direct_pauses\":%" PRIu64,s.directMotion,s.directBudget.pauses);
         fprintf(f,",\"vector_real\":%" PRIu64 ",\"vector_project\":%" PRIu64
             ",\"vector_between\":%" PRIu64 ",\"vector_hold\":%" PRIu64
             ",\"vector_fallback\":%" PRIu64 ",\"vector_retimed\":%" PRIu64
@@ -863,7 +890,7 @@ namespace kfg
             ",\"predict_project\":%" PRIu64 ",\"predict_duplicate\":%" PRIu64
             ",\"predict_expired\":%" PRIu64 ",\"predict_delay_slots\":%u",
             fc.bridges,fc.settles,fc.projects,fc.duplicates,fc.expired,fc.delay);
-        fprintf(f, ",\"interpolation_only\":true,\"predictive\":false,\"predictive_version\":12,\"predict_late\":%" PRIu64 ",\"predict_pressure\":%" PRIu64
+        fprintf(f, ",\"interpolation_only\":true,\"predictive\":false,\"predictive_version\":13,\"predict_late\":%" PRIu64 ",\"predict_pressure\":%" PRIu64
             ",\"predict_skipped\":%" PRIu64 ",\"predict_quiet\":%" PRIu64 ",\"predict_cut\":%" PRIu64
             ",\"predict_span\":%u,\"predict_cooldown\":%u",
             fc.late,fc.throttles,fc.skipped,fc.quiet,fc.refused,fc.span,fc.cooldown);
@@ -983,6 +1010,9 @@ namespace kfg
 		HudPushLayer( pFrameInfo );
 		const uint32_t uMult = RequestedMultiplier();
         const bool padEnabled=uAppID && !bSteamUI && uMult>1 && ulBaseCommitID;
+        auto game=padEnabled && cv_kfg_visibility.Get() && s.nTransfer==KFG_TRANSFER_SDR ? uAppID : 0;
+        s.direct.update(s.directBudget.select(game,ulNow,s.directTested,s.directMatched,s.direct.packets,
+                        s.forecast.slow || s.forecast.slowWarp || s.forecast.cooldown),s.uWidth,s.uHeight);
         s.pad.enable(padEnabled);
         if(!padEnabled)s.intent.clear();
         if ( bSteamUI ) { s.beat.suspend(); return; }
@@ -1123,6 +1153,16 @@ namespace kfg
         info.completed=info.seq?g_device.completedSeqNo():0;
         info.mapped=end->pStats->mappedData()!=nullptr;
         if(info.ready()){
+            if(end->directCount && !end->directRead){
+                uint16_t tag[4]{};
+                std::memcpy(tag,end->pStats->mappedData()+end->statsOffset+8*KFG_STATS_WIDTH,sizeof tag);
+                ++g_State.directTested;
+                if(tag[0]>tag[1] && tag[1]>=0x3c00 && tag[0]<=0x4200){
+                    ++g_State.directMatched;
+                    if(tag[2] || tag[3])++g_State.directMotion;
+                }
+                end->directRead=true;
+            }
             uint16_t half[4]={};
             std::memcpy(half,end->pStats->mappedData()+end->statsOffset,sizeof half);
             info.cut=half[0]==0x3c00;
@@ -1224,6 +1264,43 @@ namespace kfg
         intent.observe(end->ulLatchNs-end->ulIntervalNs,end->ulLatchNs,v[0],v[1],v[2],v[3],false,pair.quiet,v[4],v[5],pair.zoom,pair.spin);
     }
 
+    static void AttachDepth(CVulkanCmdBuffer *cmd,State_t &s,Frame_t &cur)
+    {
+        using namespace EclipseDirect;
+        cur.directCount=0;cur.directRead=false;
+        if(!s.direct.online() || s.nTransfer!=KFG_TRANSFER_SDR || !cv_kfg_visibility.Get())return;
+        // Match against the same full-resolution attachments used by Oracle.
+        // Never attach a stale atlas when the scheduler suspends this pass.
+        bool eligible=false;
+        for(uint32_t i=0;i<s.analysisPlan.n;i++){
+            const auto &p=s.analysisPlan.pass[i];
+            eligible|=p.shader==KFG_SHADER_STATS && p.nslots==6 && (p.params.flags&KFG_FLAG_ORACLE);
+        }
+        if(!eligible)return;
+        unsigned count=s.direct.available(s.uWidth,s.uHeight);
+        if(count<2)return;
+        const bool mv=s.direct.motion();
+        const unsigned rows=Count*(mv?H+H/4:H);
+        if(!cur.pDirect || cur.pDirect->height()<rows){
+            CVulkanTexture::createFlags flags{};
+            flags.bSampled=true;
+            flags.bTransferDst=true;
+            gamescope::OwningRc<CVulkanTexture> tex=new CVulkanTexture();
+            if(!tex->BInit(W,rows,1u,DRM_FORMAT_ABGR8888,flags))return;
+            cur.pDirect=std::move(tex);
+        }
+        auto [dst,offset]=g_device.uploadBufferData(W*cur.pDirect->height()*4u);
+        s.direct.copy(dst,count,cur.pDirect->height()>H*Count);
+        cur.directVelocity=mv;
+        cmd->copyBufferToImage(g_device.uploadBuffer(),offset,0,cur.pDirect.get());
+        // The final STATS pass can be recorded in the next submission.
+        VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,
+                              VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT};
+        g_device.vk.CmdPipelineBarrier(cmd->rawBuffer(),VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&ready,0,nullptr,0,nullptr);
+        cur.directCount=count;++s.directUploads;
+    }
+
     static void RecordGenerate(CVulkanCmdBuffer *cmd,State_t &s,FrameInfo_t::Layer_t &layer0)
     {
         static_assert(k_uRing==3);
@@ -1271,6 +1348,7 @@ namespace kfg
                     if(s.analysisPlan.pass[i].shader==KFG_SHADER_STATS)
                         s.analysisPlan.pass[i].params.flags|=KFG_FLAG_NO_COVERAGE;
             s.bAnalysisQueued=true;
+            AttachDepth(cmd,s,cur);
             s.analysisFrameID=cur.ulID;
             ++s.analysisSerial;
             s.analysisHasPair=draw.analyze;

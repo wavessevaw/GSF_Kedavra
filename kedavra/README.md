@@ -1,3 +1,5 @@
+> **Eclipse 3.0.0-direct.1** · [Vulkan capture and pair validation](direct/README.md). Historical notes follow.
+
 > **GFG Eclipse 2.0.0 · Sonic** — Follow the [Gamescope guide for this branch](gamescope/SONIC.md) to build the runtime. The standalone plugin documentation follows.
 
 # KEDAVRA (GSF 1.2.0 Kedavra)

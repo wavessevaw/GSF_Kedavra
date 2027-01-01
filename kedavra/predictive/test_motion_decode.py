@@ -21,10 +21,12 @@ struct Device {
     uint64_t completedSeqNo(){return 2;}
 } g_device;
 struct Row {
-    uint16_t data[32]{};
+    uint16_t data[4*(KFG_STATS_WIDTH+1)+2]{};
     unsigned char *mappedData(){return reinterpret_cast<unsigned char *>(data);}
 };
+struct { unsigned directTested=0,directMatched=0,directMotion=0; } g_State;
 struct Frame_t {
+    unsigned directCount=2; bool directRead=false;
     unsigned ulPrevID=1;
     bool bAnalysisReady=true;
     unsigned analysisSeq=2;
@@ -40,6 +42,7 @@ int main(){
     KfgForecast f;
     f.span=f.delay=2;
     s[3]=0x3c00;
+    s[KFG_STATS_WIDTH*4]=0x4000;s[KFG_STATS_WIDTH*4+1]=0x3c00;s[KFG_STATS_WIDTH*4+2]=0x3c00;
     auto still=Motion(&end,true,2);
     assert(still.ready());
     // The restart shortcut is part of the hybrid scheduler only. A 60 Hz
@@ -68,7 +71,9 @@ int main(){
         v=saved;
     }
     end.analysisSeq=3;
+    end.directRead=false;
     assert(!Motion(&end,true,2).ready());
+    assert(g_State.directTested==1 && g_State.directMatched==1 && g_State.directMotion==1);
 }
 '''
     with tempfile.TemporaryDirectory() as work:

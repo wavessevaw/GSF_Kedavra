@@ -324,6 +324,19 @@ void main()
 		ca = fract(pa) == vec2(0.0) ? texelFetch(s_samplers[0], clamp(ivec2(pa), ivec2(0), size - 1), 0) : tap_sharp(0, pa, size);
 	if (w_b > 0.0)
 		cb = fract(pb) == vec2(0.0) ? texelFetch(s_samplers[1], clamp(ivec2(pb), ivec2(0), size - 1), 0) : tap_sharp(1, pb, size);
+#ifdef KFG_ECLIPSE_WARP
+    // Rotation is optional. Apply identical visibility constraints to
+    // independent local flow, but never invent a missing or offscreen tap.
+    if(warpVariant!=7u && (u_flags&KFG_FLAG_DIRECT)!=0 && haveScreenPair && !still && ina && inb &&
+       !centre(vec2(p)) && dot(pa-pb,pa-pb)>49.){
+        vec3 a=w_b<1.?ca.rgb:kfg_tap(0,pa,size).rgb;
+        vec3 b=w_b>0.?cb.rgb:kfg_tap(1,pb,size).rgb;
+        vec3 exposed;
+        if(diff(a,b)>.07 && directReveal(vec2(p),pa,pb,screenA,screenB,a,b,exposed)){
+            imageStore(dst,p,vec4(exposed,1.));return;
+        }
+    }
+#endif
 	vec3 c = mix(ca.rgb, cb.rgb, w_b);
 #ifdef KFG_EXPERIMENT_SOFT_SELECT
 	if (p2_on && !still) {

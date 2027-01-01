@@ -5,6 +5,8 @@
 #define KFG_FLAG_ORACLE (1 << 24)
 #define KFG_FLAG_CANOPY_PAUSE (1 << 25)
 #define KFG_FLAG_NO_COVERAGE (1 << 26)
+#define KFG_FLAG_DIRECT (1 << 27)
+#define KFG_FLAG_NATIVE_FLOW (1 << 28)
 
 // Score a previous real camera fit against the observed pair. Confidence
 // is consumed by Resonance, never used to invent an endpoint.
@@ -89,7 +91,9 @@ static inline int kfg_late_camera(float ticks, unsigned span) {
 // regular paths. 1/3 = bridge/settle, 2 = long bridge OR settle,
 // 4 = long projection, 5 = regular projection. See kfg_predict.comp.
 static inline uint32_t kfg_warp_variant(const kfg_params *p) {
-    if(p->flags & KFG_FLAG_PAIR)return 7u;
+    // Specialization 7 stays optical. Eclipse reuses the otherwise
+    // dormant bridge key only for a pair that carries a Direct atlas.
+    if(p->flags & KFG_FLAG_PAIR)return (p->flags & KFG_FLAG_DIRECT)?1u:7u;
     if(p->flags & KFG_FLAG_EXPOSE_REAL)return 6u;
     int slow = p->flags & KFG_FLAG_LONG_PAIR;
     if (p->flags & KFG_FLAG_BRIDGE)

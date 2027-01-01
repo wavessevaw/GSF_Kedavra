@@ -44,7 +44,7 @@ vec4 field(vec2 pix) {
     // turn() uses inverse motion. Do not treat the occlusion weight
     // of a current pair as confidence in a separate local layer.
     vec4 v=textureLod(s_samplers[2],(pix+0.5)/(4.*u_scale*vec2(textureSize(s_samplers[2],0))),0);
-    if(warpVariant==7u || (warpVariant==0u && (u_flags&KFG_FLAG_PAIR)!=0))
+    if(warpVariant==7u || ((warpVariant==0u || warpVariant==1u) && (u_flags&KFG_FLAG_PAIR)!=0))
         v=vec4(-v.xy,0.,0.);
     return v;
 }
@@ -706,6 +706,7 @@ float pairTime(float t,float acceleration){
 }
 
 #include "kfg_visibility.glsl"
+#include "kfg_direct.glsl"
 // Reconstruct from the actual source coordinates. Geometric support,
 // sight coverage and foreground ownership take precedence over phase.
 vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge,bool independentLayer,out bool accepted){
@@ -782,6 +783,13 @@ vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge,bool indep
     }
     vec3 x=turnSample(0,q0);
     vec3 y=turnSample(1,q1);
+    if(warpVariant!=7u && (u_flags&KFG_FLAG_DIRECT)!=0 && bridge && layers && !centre(p) && diff(x,y)>.07){
+        vec3 exposed;
+        if(directReveal(p,q0,q1,a,b,x,y,exposed)){
+            accepted=true;
+            return exposed;
+        }
+    }
     bool canRestore=!wide && layers && !centre(p) &&
         (slowLayer || diff(x,y)>.045 || change<.008 || (bridge && change>.055));
     bool supported=!wide && (independentLayer || canRestore) && transported(p,q0,q1,a,b);
@@ -823,7 +831,7 @@ vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge,bool indep
 #define KFG_ECLIPSE_WARP
 #include "kfg_warp.comp"
 void predictMain() {
-    if(warpVariant==7u || (warpVariant==0u && (u_flags&KFG_FLAG_PAIR)!=0)){
+    if(warpVariant==7u || ((warpVariant==0u || warpVariant==1u) && (u_flags&KFG_FLAG_PAIR)!=0)){
         // The first recovered interval has a CURRENT fit, not a prior.
         // Stay on the same pinhole path as subsequent slots if confirmed.
         // Retain pairWarp for cuts, HDR, zoom, roll and uncertain fits.
@@ -832,6 +840,31 @@ void predictMain() {
         vec4 state=texelFetch(s_samplers[3],ivec2(0),0);
         vec2 rotation=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).xy;
         vec2 plane=texelFetch(s_samplers[3],ivec2(3,0),0).xz;
+        if(warpVariant!=7u && (u_flags&KFG_FLAG_DIRECT)!=0 && state.x<.5){
+            // Preserve a confirmed, static surface even if the global
+            // camera fit was rejected. Depth may never pin a moving pixel.
+            vec4 tag=texelFetch(s_samplers[3],directTag,0);
+            ivec2 pair=ivec2(tag.xy)-1;
+            if(pair.x>pair.y && pair.y>=0 && pair.x<3){
+                vec3 a=here(0,atPixel),b=here(1,atPixel);
+                if((u_flags&KFG_FLAG_NATIVE_FLOW)!=0 && diff(a,b)>.055 &&
+                    !centre(vec2(atPixel)) && length(rotation)<2.){
+                    vec3 driven;
+                    if(nativePair(vec2(atPixel),tag,field(vec2(atPixel)).xy*u_scale,driven)){
+                        imageStore(dst,atPixel,vec4(driven,1.));return;
+                    }
+                }
+                if(diff(a,b)<.012){
+                    float za=proximity(vec2(atPixel),pair.x,kfg_luma(a));
+                    float zb=proximity(vec2(atPixel),pair.y,kfg_luma(b));
+                    if(min(za,zb)>.001 && abs(za-zb)<.035*za && onContour(atPixel,a,b) &&
+                       fixedSurface(vec2(atPixel),pair,za) && patchError(vec2(atPixel),vec2(atPixel),1.)<.025){
+                        imageStore(dst,atPixel,vec4(mix(a,b,u_t),1.));
+                        return;
+                    }
+                }
+            }
+        }
         if(state.x<.5 && state.w>0. && length(rotation)>2. && (length(plane)<2. ||
             (length(rotation)>14. && abs(plane.y)<3. && abs(plane.x)<.45*length(rotation))) &&
             (u_flags&(KFG_FLAG_SCRGB|KFG_FLAG_PQ))==0){

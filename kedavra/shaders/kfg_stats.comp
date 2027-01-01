@@ -746,6 +746,8 @@ vec4 oracle(ivec2 cell) {
     return vec4(trust,trust*gain,error/count,1.);
 }
 
+#define DIRECT_VALIDATE
+#include "kfg_direct.glsl"
 void main()
 {
 	uint lid = gl_LocalInvocationID.x;
@@ -869,7 +871,8 @@ void main()
 		}
 		barrier();
 	}
-	if (lid == 0u) {
+	float directCut=1.;
+    if (lid == 0u) {
 		float total = float(size.x * size.y);
 		float frac_bad = s_bad[0] / total;
 		float mean_mc = s_mc[0] / total, mean_zero = s_zero[0] / total;
@@ -889,6 +892,8 @@ void main()
         bool lost=cycles<36u && incoherent>.4 && mean_mc>.045;
         float cut=!direct && (frac_bad>u_cutThreshold || unexplained || lost) &&
                   supported*4u<uint(min(size.x,16)*min(size.y,16)) ? 1.0 : 0.0;
-		imageStore(dst, ivec2(0, 0), vec4(cut, frac_bad, s_mc[0] / total, s_zero[0] / total));
+		directCut=cut;
+        imageStore(dst, ivec2(0, 0), vec4(cut, frac_bad, s_mc[0] / total, s_zero[0] / total));
 	}
+    if((u_flags&KFG_FLAG_DIRECT)!=0)directMatch(lid,directCut);
 }
