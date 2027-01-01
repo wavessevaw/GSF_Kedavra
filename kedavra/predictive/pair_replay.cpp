@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "kfg_pair_clock.hpp"
+#include "kfg_continuum.hpp"
+#include <cstdlib>
 #include "kfg_intent.hpp"
 #include <cassert>
 #include <cstdio>
 static KfgForecast fc;
 static KfgPairClock clock_;
 static KfgIntent intent;
+static KfgContinuum cv;
 extern "C" char plan_pair(int tick,unsigned hz,unsigned count,int arrival,int valid,
                             const float *st,const float *pad,unsigned *a,unsigned *b,
                             float *phase,float *shift,unsigned *delay,int *solve,int *immediate){
@@ -23,6 +25,19 @@ extern "C" char plan_pair(int tick,unsigned hz,unsigned count,int arrival,int va
            p.x,p.y,p.lx,p.ly,p.cut,p.quiet,st[4],st[5],p.zoom,p.spin);
     }
     auto d=clock_.plan(fc,tick,count,hz,arrival,count>1,p);
+    // Controlled timestamp fixture. The laboratory has no physical deadlines.
+    static const char *path=std::getenv("KFG_REPLAY_SIGNAL_NS");
+    static FILE *times=path?std::fopen(path,"r"):nullptr;
+    uint64_t stamp=0;
+    if(path){
+        if(arrival){
+            unsigned long long ns;
+            if(!times || std::fscanf(times,"%llu",&ns)!=1)std::abort();
+            stamp=ns;
+        }
+        cv.apply(clock_,d,fc,tick,hz,arrival,p,stamp,time(tick),dt,true);
+        if(d.subphase>0)std::fprintf(stderr,"ADJUST %d %.8f\n",tick,d.subphase);
+    }
     *solve=d.analyze;*immediate=d.immediate;*delay=fc.delay;
     *phase=d.phase();*shift=0;
     if(!d.right.id)return 'R';

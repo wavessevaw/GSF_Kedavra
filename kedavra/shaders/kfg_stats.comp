@@ -8,6 +8,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "kfg_common.glsl"
+#define KFG_FLAG_NO_COVERAGE (1 << 26)
 
 layout(local_size_x = 256) in;
 
@@ -265,7 +266,76 @@ vec2 firstStrip(int k){
     const float slopes[4]=float[4](-2.2,0.,2.2,0.);
     return vec2((k%64-31.5)*2.5+(k>=192?1.25:0.),slopes[k/64]);
 }
-bool recoverTurn(uint lid,ivec2 cell,ivec2 dims,out vec2 c,out vec2 lens) {
+// Independent anchors. A compensated sample must beat zero motion
+// on both sides, above and below the centre, before using one lens.
+vec3 supportTurn(uint lid,ivec2 cell,vec2 x,bool ok,float err,float zero) {
+    s_acc[lid]=ok?vec3(err,zero,1.):vec3(0);
+    if(lid<4u)s_supported[lid]=0;
+    barrier();
+    if(ok && abs(x.x)>.30 && err<.04 && err<.5*zero)atomicAdd(s_supported[(cell.x>>3)+2*(cell.y>>3)],1u);
+    barrier();
+    for(uint s=128u;s>0u;s>>=1){
+        if(lid<s)s_acc[lid]+=s_acc[lid+s];
+        barrier();
+    }
+    vec3 check=s_acc[0];
+    uvec4 support=uvec4(s_supported[0],s_supported[1],s_supported[2],s_supported[3]);
+    barrier();
+    return all(greaterThanEqual(support,uvec4(4))) ? check : vec3(0);
+}
+// Pure rotation can be rejected on a turn with forward travel. Search
+// centre displacement and divergence together, then refine lens and pitch.
+// The winning fit must still pass the independent quadrant test below.
+float orbitCost(ivec2 dims, vec2 c, float r, float zoom, float jitter) {
+    float sum=0.;
+    for(int i=1;i<=48;++i){
+        vec2 x=2.*fract(float(i)*vec2(.618034,.354249)+jitter)-1.;
+        x*=vec2(.71,.50);
+        vec2 b=.5*(vec2(dims)-1.)+.5*float(dims.x)*x;
+        vec2 a=b+.25*ray(x,c,c*r,vec2(zoom,0.),1.,.5/float(dims.x));
+        if(any(lessThan(a,vec2(1))) || any(greaterThan(a,vec2(dims-2)))){
+            sum+=.07;continue;
+        }
+        sum+=min(abs(kfg_tap(0,a,dims).r-kfg_tap(1,b,dims).r),.09);
+    }
+    return sum;
+}
+bool travelTurn(uint lid,ivec2 cell,ivec2 dims,inout vec2 c,inout vec2 lens,out vec2 ab){
+    if(abs(c.x)<64. || abs(c.y)>.15*abs(c.x))return false;
+    float r=dot(lens,c)/dot(c,c), z=0.;
+    vec2 d=vec2(cell)-7.5;
+    for(int j=0;j<4;j++){
+        vec2 dc=j==0?vec2(2.4*d.x,0.):j==1?vec2(0.,.70*d.y):j==2?vec2(.55*d.x,0.):vec2(.16*d.x,0.);
+        float dr=j==1?.032*d.x:j==3?.004*d.y:0.;
+        float dz=j==0?4.*d.y:j==2?.85*d.y:0.;
+        float e=orbitCost(dims,c+dc,clamp(r+dr,.12,1.8),z+dz,.13+.153*float(j));
+        int win=int(bestStrip(lid,e));
+        vec2 a=vec2(win%16,win/16)-7.5;
+        if(j==0 || j==2){
+            c.x+=a.x*(j==0?2.4:.55);
+            z+=a.y*(j==0?4.:.85);
+        }else{
+            if(j==1)c.y+=a.y*.70;else c.x+=a.x*.16;
+            r=clamp(r+(j==1?.032*a.x:.004*a.y),.12,1.8);
+        }
+    }
+    lens=c*r;ab=vec2(z,0.);
+    if(abs(z)<2. || abs(z)>=.45*length(lens))return false;
+    vec2 x=(vec2(cell)+fract(.413*float(lid)))/8.-1.;
+    x*=vec2(.87,.86*float(dims.y)/float(dims.x));
+    vec2 b=.5*(vec2(dims)-1.)+.5*float(dims.x)*x;
+    vec2 a=b+.25*ray(x,c,lens,ab,1.,.5/float(dims.x));
+    bool ok=all(greaterThan(a,vec2(1))) && all(lessThan(a,vec2(dims)-2.));
+    float l=kfg_tap(1,b,dims).r;
+    float err=min(.10,abs(l-kfg_tap(0,a,dims).r));
+    float zero=min(.10,abs(l-kfg_tap(0,b,dims).r));
+    vec3 check=supportTurn(lid,cell,x,ok,err,zero);
+    // Depth variation increases the residual of a single lens. Reject
+    // a weak or narrow victory over identity even after searching zoom.
+    return check.z>=120. && check.x<.68*check.y && check.x<.048*check.z;
+}
+bool recoverTurn(uint lid,ivec2 cell,ivec2 dims,out vec2 c,out vec2 lens,out vec2 ab) {
+    ab=vec2(0);
     if(dims.x<160)return false;
     // Only the seed is fixed. Refine both focal length and direction
     // against this pair, never reuse a previous rendered prediction.
@@ -303,22 +373,10 @@ bool recoverTurn(uint lid,ivec2 cell,ivec2 dims,out vec2 c,out vec2 lens) {
     float l=kfg_tap(0,a,dims).r;
     float err=min(.10,abs(l-kfg_tap(1,b0,dims).r));
     float zero=min(.10,abs(l-kfg_tap(1,a,dims).r));
-    s_acc[lid]=inside?vec3(err,zero,1.):vec3(0);
-    if(lid<4u)s_supported[lid]=0;
-    barrier();
-    // Exclude the central region from the breadth test. A single foreground
-    // sprite crossing the centre can otherwise contribute to all quadrants.
-    if(inside && abs(x.x)>.30 && err<.04 && err<.5*zero)atomicAdd(s_supported[(cell.x>>3)+2*(cell.y>>3)],1u);
-    barrier();
-    for(uint s=128u;s>0u;s>>=1){
-        if(lid<s)s_acc[lid]+=s_acc[lid+s];
-        barrier();
-    }
-    vec3 check=s_acc[0];
-    uvec4 support=uvec4(s_supported[0],s_supported[1],s_supported[2],s_supported[3]);
-    barrier();
-    return all(greaterThanEqual(support,uvec4(4))) && check.z>=120. &&
-           check.x<.56*check.y && check.x<.033*check.z;
+    vec3 check=supportTurn(lid,cell,x,inside,err,zero);
+    if(check.z>=120. && check.x<.56*check.y && check.x<.033*check.z)return true;
+    if(check.x>=.9*check.y || check.z<120. || (u_flags&KFG_FLAG_NO_COVERAGE)!=0)return false;
+    return travelTurn(lid,cell,dims,c,lens,ab);
 }
 void refineCamera(uint lid,ivec2 cell,ivec2 size,inout bool direct) {
     ivec2 q=min((cell*2+1)*size/32,size-1);
@@ -511,8 +569,8 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size,inout bool direct) {
         c=b.xy/n-ab.x*centre-ab.y*perp(centre);
     }
     if(failed){
-        if(!recoverTurn(lid,cell,size,c,lens))return;
-        ab=vec2(0);seed=false;
+        if(!recoverTurn(lid,cell,size,c,lens,ab))return;
+        seed=false;
         direct=true;
     }
     // A pinhole with fixed FOV has lens = c * (halfWidth/focalLength)^2.
@@ -587,7 +645,10 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size,inout bool direct) {
             // displacement. Leaving the coarse derivative here creates
             // false one-frame braking on a perfectly steady turn.
             if(length(prior)>.75 && texelFetch(s_samplers[3],ivec2(0),0).x<.5) {
-                vec2 delta=old*dt-c;
+                // Fitting both a fractional and a latched clock can explain
+                // the same pair. In that case do not certify a cruise on
+                // the next pair from this fitted zero residual alone.
+                vec2 delta=old*u_t-c;
                 if(length(delta)<.035*length(c))delta=vec2(0);
                 imageStore(dst,KFG_CURVE_TEXEL,vec4(delta,0,0));
             }
@@ -616,6 +677,11 @@ void refineCamera(uint lid,ivec2 cell,ivec2 size,inout bool direct) {
                 // a cruise from a prior turn-in, cut or braking arc.
                 float priorK=texelFetch(s_samplers[3],KFG_LENS_TEXEL,0).z;
                 vec2 residual=texelFetch(s_samplers[3],KFG_CURVE_TEXEL,0).xy;
+                // A confirmed reversal starts from low speed. On the next
+                // interval use the measured increase, rather than assuming
+                // a full-speed restart from a partial stop.
+                if(priorK>.95 && k>.45 && abs(fov-priorFov)<.08*fov)
+                    bend=clamp(2.*dt*k/(1.+dt),0.,1.3);
                 if(abs(priorK)<.03 && length(residual)<.045*length(old) &&
                    ratio>1.15 && length(old)>20. && abs(fov-priorFov)<.08*fov)
                     bend=-4.-min(4.,ratio);

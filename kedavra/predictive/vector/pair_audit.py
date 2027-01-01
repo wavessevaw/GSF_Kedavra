@@ -9,6 +9,7 @@ def audit(file):
     sources = {}
     seen = Counter()
     part = None
+    adjustments = {}
     last = -1
     changed = 0
     count = 0
@@ -16,6 +17,8 @@ def audit(file):
         r = raw.split()
         if not r:
             continue
+        if r[0] == "ADJUST":
+            adjustments[int(r[1])]=float(r[2])
         if r[0] == "PAIR":
             assert part is None
             part = r[1:]
@@ -37,10 +40,16 @@ def audit(file):
             part = None
             target = i-int(r[4])
             assert (slot == i and a+1 == b and b <= j and
-                    sources[a] == ta and sources[b] == tb and ta < target < tb <= i)
+                    sources[a] == ta and sources[b] == tb and ta < target <= tb <= i)
             assert (mode == 'B') == (i == tb)
             phase = float(r[5])
-            assert abs(phase-(target-ta)/(tb-ta)) < 1e-5
+            assert 0<phase<1
+            if i in adjustments:
+                assert abs(phase-adjustments.pop(i)) < 1e-5
+                assert 0 < (target-ta)/(tb-ta)-phase < .14
+            else:
+                assert abs(phase-(target-ta)/(tb-ta)) < 1e-5
+            target=ta+phase*(tb-ta)
             assert 0 < phase+hint < 1 and abs(hint) <= .075001
             changed += hint != 0
         else:

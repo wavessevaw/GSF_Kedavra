@@ -12,10 +12,13 @@ struct KfgPairClock {
         Point left{},right{};
         int64_t tick=-1;
         bool analyze=false, immediate=false;
+        float subphase=0; // Continuum, inside a verified real pair only
         bool generated() const {
-            return left.id && right.id && left.tick<tick && tick<right.tick;
+            return left.id && right.id && left.tick<tick &&
+                (tick<right.tick || (subphase>0 && subphase<1 && tick==right.tick));
         }
         float phase() const {
+            if(subphase>0)return subphase;
             return generated()?float(tick-left.tick)/float(right.tick-left.tick):0.f;
         }
     };

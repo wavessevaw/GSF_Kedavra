@@ -32,7 +32,7 @@
 #include "kfg_plan.h"
 #include "kfg_auto.h"
 #include "kfg_sched.h"
-#include "kfg_pair_clock.hpp"
+#include "kfg_continuum.hpp"
 #include "kfg_display.hpp"
 #include "kfg_beat.hpp"
 #include "kfg_predict.h"
@@ -71,7 +71,9 @@ namespace kfg
 
 	gamescope::ConVar<std::string> cv_kfg_status{ "kfg_status", "", "JSON status file, rewritten once per second. Empty = $XDG_RUNTIME_DIR/kedavra-status.json.", CopyTo( g_sStatusPath ) };
 
-	gamescope::ConVar<int> cv_kfg_budget_us{ "kfg_budget_us", 4000, "GPU time of KEDAVRA passes per composite above which a frame counts as over budget." };
+	gamescope::ConVar<int> cv_kfg_continuum{ "kfg_continuum", 1, "Permit signal-timed correction within confirmed turns." };
+    gamescope::ConVar<int> cv_kfg_visibility{ "kfg_visibility", 1, "Use disputed-edge coverage on wide SDR turns." };
+    gamescope::ConVar<int> cv_kfg_budget_us{ "kfg_budget_us", 4000, "GPU time of KEDAVRA passes per composite above which a frame counts as over budget." };
 	// A controller sets kfg_multiplier and kfg_base_fps, then kfg_policy to a new
 	// revision; the status file echoes the revision with the values in force, so the
 	// controller knows its whole policy arrived.
@@ -120,6 +122,9 @@ namespace kfg
 	{
         KfgForecast forecast;
         KfgPairClock pairs;
+        KfgContinuum continuum;
+        KfgWarpBudget warpBudget;
+        uint64_t signalNs=0;
 		kfg_sched sched;
 		bool bInit = false;
 		uint32_t uMultiplier = 1;
@@ -557,7 +562,7 @@ namespace kfg
 			kfg_sched_reset_history( &s.sched );
 		s.ulLastCommitID = 0;
         s.forecast.reset();
-        s.pairs={};
+        s.pairs={};s.continuum.reset();s.warpBudget={};
         s.flAnalysisUsLast=s.predictedUsLast=0;
         s.intent.clear();
         ++s.analysisSerial;
@@ -664,6 +669,7 @@ namespace kfg
                 s.predictedUsSum += flUs;
                 s.predictedUsLast = flUs;
                 s.forecast.cost(current,flUs,s.ulGridPeriod);
+                if(!current)s.warpBudget.sample(flUs);
                 s.forecast.warpSample(flUs,s.ulGridPeriod);
             }
             s.flGpuUsLast = flUs;
@@ -841,6 +847,10 @@ namespace kfg
             ",\"vector_mlp\":%u,\"pulse_joint_pairs\":%" PRIu64 ",\"pulse_joint_uses\":%" PRIu64,
             vf.real,vf.project,vf.between,vf.hold,vf.fallback,vf.retimed,vf.intent,vf.miss,
             0u,s.intent.jointPairs,s.intent.jointUses);
+        fprintf(f,",\"continuum_slots\":%" PRIu64 ",\"continuum_edges\":%" PRIu64
+            ",\"continuum_budget_skips\":%" PRIu64 ",\"warp_p95_us\":%.1f,\"coverage_enabled\":%s",
+            s.continuum.adjusted,s.continuum.endpoints,s.continuum.declined,s.warpBudget.p95,
+            cv_kfg_visibility.Get()?"true":"false");
         const auto &fc=s.forecast;
         fprintf(f,",\"beat_gaps\":%" PRIu64 ",\"beat_repaints\":%" PRIu64 ",\"beat_late_skips\":%" PRIu64,
                 s.beat.gaps,s.beat.repaints,s.beat.lateSolvesAvoided);
@@ -853,7 +863,7 @@ namespace kfg
             ",\"predict_project\":%" PRIu64 ",\"predict_duplicate\":%" PRIu64
             ",\"predict_expired\":%" PRIu64 ",\"predict_delay_slots\":%u",
             fc.bridges,fc.settles,fc.projects,fc.duplicates,fc.expired,fc.delay);
-        fprintf(f, ",\"interpolation_only\":true,\"predictive\":false,\"predictive_version\":11,\"predict_late\":%" PRIu64 ",\"predict_pressure\":%" PRIu64
+        fprintf(f, ",\"interpolation_only\":true,\"predictive\":false,\"predictive_version\":12,\"predict_late\":%" PRIu64 ",\"predict_pressure\":%" PRIu64
             ",\"predict_skipped\":%" PRIu64 ",\"predict_quiet\":%" PRIu64 ",\"predict_cut\":%" PRIu64
             ",\"predict_span\":%u,\"predict_cooldown\":%u",
             fc.late,fc.throttles,fc.skipped,fc.quiet,fc.refused,fc.span,fc.cooldown);
@@ -928,7 +938,7 @@ namespace kfg
 		return WantsEveryVBlank() || (!g_State.bSteamUI && g_Hud.bVisible && g_Hud.bUpload);
 	}
 
-	void OnPaint( FrameInfo_t *pFrameInfo, uint64_t ulBaseCommitID, uint32_t uAppID, uint64_t ulTargetVBlankNs, uint64_t ulRefreshCycleNs )
+	void OnPaint( FrameInfo_t *pFrameInfo, uint64_t ulBaseCommitID, uint64_t ulBaseSignalNs, uint32_t uAppID, uint64_t ulTargetVBlankNs, uint64_t ulRefreshCycleNs )
 	{
 		State_t &s = g_State;
 		const uint64_t ulNow = get_time_in_nanos();
@@ -966,6 +976,7 @@ namespace kfg
         if (s.nativeCadence.observe(uAppID, ulBaseCommitID, ulNow, bSteamUI))
             ++s.ulSources;
         s.ulLastSourceNs = s.nativeCadence.lastNs;
+        s.signalNs=ulBaseSignalNs;
         if (ulRefreshCycleNs) s.observedRefreshNs = ulRefreshCycleNs;
         // Status is published in OnPresented, after the final composite.
 		HudPoll( ulNow );
@@ -1051,6 +1062,7 @@ namespace kfg
 		if ( uAppID != s.uLastAppID )
 		{
 			s.uLastAppID = uAppID;
+            s.continuum={};
             s.intent.jointUses=s.intent.jointPairs=0;
             s.intent.turns=s.intent.braked=s.intent.retimed=s.intent.leadSamples=0;
             s.forecast.locks=s.forecast.validated=s.forecast.rejected=s.forecast.safetyTrips=0;
@@ -1230,6 +1242,10 @@ namespace kfg
         const bool adjacent=end && end->bAnalysisReady && end->analysisSeq &&
                             end!=&s.frames[s.uNextFrame];
         auto draw=s.pairs.plan(fc,slot,s.ulPendingID,hz,s.bNewSource,adjacent,pair);
+        const bool timeOK=s.nTransfer==KFG_TRANSFER_SDR && cv_kfg_continuum.Get() &&
+            !s.bQueryUnsupported && s.warpBudget.fits(get_time_in_nanos(),s.beat.target,s.ulGridPeriod);
+        s.continuum.apply(s.pairs,draw,fc,slot,hz,s.bNewSource,pair,
+            s.signalNs,s.beat.target,s.ulGridPeriod,timeOK);
         if(s.bNewSource){
             auto &cur=s.frames[s.uNextFrame];
             s.uNextFrame=(s.uNextFrame+1)%k_uRing;
@@ -1250,6 +1266,10 @@ namespace kfg
             kfg_interpolate_analyze(&s.analysisPlan,s.uWidth,s.uHeight,fa,fb,
                                     (fb+1)%k_uRing,draw.analyze,seed,&tune);
             if(fc.pauseCanopy())kfg_suspend_oracle(&s.analysisPlan);
+            if(fc.pauseCanopy() || !cv_kfg_visibility.Get() || s.nTransfer!=KFG_TRANSFER_SDR)
+                for(uint32_t i=0;i<s.analysisPlan.n;i++)
+                    if(s.analysisPlan.pass[i].shader==KFG_SHADER_STATS)
+                        s.analysisPlan.pass[i].params.flags|=KFG_FLAG_NO_COVERAGE;
             s.bAnalysisQueued=true;
             s.analysisFrameID=cur.ulID;
             ++s.analysisSerial;
@@ -1277,6 +1297,7 @@ namespace kfg
             const unsigned span=unsigned(draw.right.tick-draw.left.tick);
             d.src_a=a->ulID;d.src_b=b->ulID;d.show=KFG_SHOW_GEN;
             d.phase_num=unsigned(draw.tick-draw.left.tick);d.phase_den=span;
+            if(draw.subphase>0){d.phase_num=unsigned(draw.phase()*65536.f+.5f);d.phase_den=65536;}
             float shift=0.f;
             // Only a completed real-pair observation can qualify input.
             if(!draw.immediate && pair.ready() && !pair.cut && !pair.quiet &&
@@ -1286,6 +1307,7 @@ namespace kfg
             kfg_plan plan;
             kfg_pair_draw(&plan,s.uWidth,s.uHeight,FrameIndex(s,a),FrameIndex(s,b),
                           draw.phase(),s.nTransfer,shift,KfgForecast::shutterTicks(span,hz),fc.pauseCanopy());
+            if(!cv_kfg_visibility.Get())plan.pass[plan.n-1].params.flags|=KFG_FLAG_NO_COVERAGE;
             RecordPlan(cmd,plan,r);
             auto *out=s.pOutput[s.uNextOutput].get();
             CheckChange(cmd,s,out,b->pColor.get(),a->pColor.get());

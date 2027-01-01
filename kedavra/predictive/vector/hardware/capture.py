@@ -13,7 +13,8 @@ import time
 # Input samples, device identifiers, app_id, filenames and game names never enter CSV.
 VECTOR = ("vector_real", "vector_project", "vector_between", "vector_hold",
           "vector_fallback", "vector_retimed", "vector_intent", "vector_miss")
-OPTIONAL = VECTOR + (
+TIMING = ("continuum_slots", "continuum_edges", "continuum_budget_skips")
+OPTIONAL = VECTOR + TIMING + (
     "vector_mlp", "pulse_joint_pairs", "pulse_joint_uses", "pulse_turns",
     "pulse_lead_samples", "input_braked", "input_retimed", "beat_gaps", "beat_repaints",
     "beat_late_skips", "predict_current_pair", "predict_pressure", "predict_project",
@@ -92,6 +93,10 @@ class Windows:
                 r.update(regular_new=good, slots=slots, pace_pct=100 * good / slots)
         r.update({k: delta(a, s, k) for k in OPTIONAL})
         r["predict_ms"] = predictor_ms(a, s, r["predict_samples"])
+        p95 = s.get("warp_p95_us")
+        r["warp_p95_us"] = p95 if type(p95) in (float,int) and math.isfinite(p95) and 0 < p95 < 1e6 else None
+        enabled = s.get("coverage_enabled")
+        r["coverage_enabled"] = int(enabled) if type(enabled) is bool else None
         source = s.get("input_source")
         r["input_source"] = source if isinstance(source, str) and source in INPUTS else None
         for key in ("input_confidence", "input_pairs", "predict_delay_slots"):
@@ -131,8 +136,8 @@ def summarize(rows):
         duration = total("seconds")
         out = {"segment": segment, "seconds": duration, "source_fps": total("sources") / duration,
                "known_display_fps": (total("flip_real")+total("flip_gen")) / duration}
-        for key in ("flip_repeat", "flip_unknown", "flip_missed", "flip_uneven", *VECTOR):
-            subset = [r for r in windows if r[key] not in ("", None)]
+        for key in ("flip_repeat", "flip_unknown", "flip_missed", "flip_uneven", *VECTOR, *TIMING):
+            subset = [r for r in windows if r.get(key) not in ("", None)]
             out[key] = int(total(key)) if len(subset) == len(windows) else None
         timed = [r for r in windows if r["slots"] not in ("", None)]
         out["pace_coverage_s"] = total("seconds", timed)

@@ -6,7 +6,7 @@
 // flips, so frame generation runs here instead of in the game process:
 //   * only native commits feed motion history. A fresh commit can correct
 //     the last prediction, with one endpoint pending for up to two ticks.
-//   * held frames use the real endpoint, a refined phase or a bounded forecast.
+//   * held frames use the real endpoint, or a bounded interpolation within a real pair.
 //   * generation is counted on matched DRM flips after a change check.
 // Control: gamescopectl kfg_multiplier 0|1|2|3, kfg_base_fps,
 // kfg_policy <revision>, kfg_trace <csv path>, kfg_status <json path>.
@@ -31,14 +31,14 @@ namespace kfg
 
 	// steamcompmgr paint_all, before the connector presents frameInfo. Feeds the
 	// scheduler with the base plane commit and the vblank this paint targets.
-	void OnPaint( FrameInfo_t *pFrameInfo, uint64_t ulBaseCommitID, uint32_t uAppID, uint64_t ulTargetVBlankNs, uint64_t ulRefreshCycleNs );
+	void OnPaint( FrameInfo_t *pFrameInfo, uint64_t ulBaseCommitID, uint64_t ulBaseSignalNs, uint32_t uAppID, uint64_t ulTargetVBlankNs, uint64_t ulRefreshCycleNs );
 	// steamcompmgr paint_all, after the present: whether it reached the backend.
 	void OnPresented( bool bPresented );
 	// Compositor thread only. Called after a successful physical commit,
 	// immediately before the existing DRM page-flip wait.
 	void BeforeFlipWait();
 
-	// vulkan_composite, before the upscalers: records a native copy or predicts a held layer.
+	// vulkan_composite, before the upscalers: records a native copy or interpolates a real pair.
 	void RecordComposite( CVulkanCmdBuffer *pCmd, FrameInfo_t *pFrameInfo );
 
 	// KMS thread: page flip completed at ulVBlankNs (kernel timestamp).

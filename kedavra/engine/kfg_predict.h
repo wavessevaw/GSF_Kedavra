@@ -4,6 +4,7 @@
 
 #define KFG_FLAG_ORACLE (1 << 24)
 #define KFG_FLAG_CANOPY_PAUSE (1 << 25)
+#define KFG_FLAG_NO_COVERAGE (1 << 26)
 
 // Score a previous real camera fit against the observed pair. Confidence
 // is consumed by Resonance, never used to invent an endpoint.

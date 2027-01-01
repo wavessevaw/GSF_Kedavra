@@ -163,10 +163,9 @@ index 0636ad0..01c9acb 100644
  	SHADER_TYPE_COUNT
  };
 diff --git a/src/steamcompmgr.cpp b/src/steamcompmgr.cpp
-index 397a112..59562a9 100644
 --- a/src/steamcompmgr.cpp
 +++ b/src/steamcompmgr.cpp
-@@ -124,6 +124,7 @@ static const int g_nBaseCursorScale = 36;
+@@ -124,6 +124,7 @@
  
  #define GPUVIS_TRACE_IMPLEMENTATION
  #include "gpuvis_trace_utils.h"
@@ -174,7 +173,23 @@ index 397a112..59562a9 100644
  
  LogScope xwm_log("xwm");
  LogScope focus_log("focus");
-@@ -3505,7 +3506,16 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
+@@ -1027,6 +1028,7 @@
+ 	bool bPendingFade = false;
+ 	GamescopeUpscaleFilter eActiveUpscaler = GamescopeUpscaleFilter::LINEAR;
+ 	uint64_t ulBasePlaneCommitID = 0;
++	uint64_t ulBaseSignalNs = 0;
+ 	uint32_t uBasePlaneAppID = 0;
+ 	bool bBasePlaneIsFifo = false;
+ 	pid_t nFocusWindowPid = 0;
+@@ -2807,6 +2809,7 @@
+ 			pFocus->CachedPlanes[ HELD_COMMIT_FADE ] = basePlane;
+ 
+ 		pFocus->ulBasePlaneCommitID = lastCommit->commitID;
++		pFocus->ulBaseSignalNs = lastCommit->present_time;
+ 		pFocus->uBasePlaneAppID = lastCommit->appID;
+ 		pFocus->bBasePlaneIsFifo = lastCommit->IsPerfOverlayFIFO();
+ 	}
+@@ -3505,7 +3508,16 @@
  		}
  	}
  
@@ -182,7 +197,7 @@ index 397a112..59562a9 100644
 +	// KEDAVRA frame generation drives the physical output only.
 +	const bool bKfgPaint = pConnector && !pFocus->pVirtualConnector;
 +	if ( bKfgPaint )
-+		kfg::OnPaint( &frameInfo, pFocus->ulBasePlaneCommitID, pFocus->uBasePlaneAppID,
++		kfg::OnPaint( &frameInfo, pFocus->ulBasePlaneCommitID, pFocus->ulBaseSignalNs, pFocus->uBasePlaneAppID,
 +			g_SteamCompMgrVBlankTime.schedule.ulTargetVBlank, g_SteamCompMgrVBlankTime.schedule.ulRefreshCycle );
 +
 +	const bool bPresentFailed = pConnector && pConnector->Present( &frameInfo, async ) != 0;
@@ -192,7 +207,7 @@ index 397a112..59562a9 100644
  	{
  		return;
  	}
-@@ -6833,6 +6843,18 @@ static std::optional<uint64_t> s_oLowestFPSLimitScheduleVRR;
+@@ -6833,6 +6845,18 @@
  
  // Display vblank index of the previous vblank pass. The limiter opens when a pass crosses a divisor boundary.
  static uint64_t s_ulPrevVBlankIdx = 0;
@@ -211,7 +226,7 @@ index 397a112..59562a9 100644
  
  static bool steamcompmgr_should_vblank_window( bool bShouldLimitFPS, uint64_t vblank_idx, steamcompmgr_win_t *w = nullptr, uint64_t now = 0 )
  {
-@@ -6864,10 +6886,18 @@ static bool steamcompmgr_should_vblank_window( bool bShouldLimitFPS, uint64_t vb
+@@ -6864,10 +6888,18 @@
  	{
  		if ( g_nSteamCompMgrTargetFPS && bShouldLimitFPS && nRefreshHz > nTargetFPS )
  		{
@@ -233,7 +248,7 @@ index 397a112..59562a9 100644
  		}
  	}
  
-@@ -8127,7 +8157,14 @@ void handle_done_commits_xwayland( xwayland_ctx_t *ctx, bool vblank, uint64_t vb
+@@ -8127,7 +8159,14 @@
  		if ( result == gamescope::CommitQueue::SelectionResult::Blocked )
  			commits_before_their_time.push_back( entry );
  		else if ( result == gamescope::CommitQueue::SelectionResult::Ready && entry.fifo )
@@ -248,7 +263,7 @@ index 397a112..59562a9 100644
  	}
  
  	ctx->doneCommits->listCommitsDone.swap( commits_before_their_time );
-@@ -8178,7 +8215,14 @@ void handle_done_commits_xdg( bool vblank, uint64_t vblank_idx )
+@@ -8178,7 +8217,14 @@
  		if ( result == gamescope::CommitQueue::SelectionResult::Blocked )
  			commits_before_their_time.push_back( entry );
  		else if ( result == gamescope::CommitQueue::SelectionResult::Ready && entry.fifo )
@@ -263,7 +278,7 @@ index 397a112..59562a9 100644
  	}
  
  	g_steamcompmgr_xdg_done_commits->listCommitsDone.swap( commits_before_their_time );
-@@ -10530,6 +10574,28 @@ steamcompmgr_main(int argc, char **argv)
+@@ -10530,6 +10576,28 @@
  			int nRealRefreshmHz = g_nNestedRefresh ? g_nNestedRefresh : g_nOutputRefresh;
  			g_SteamCompMgrAppRefreshCycle = gamescope::mHzToRefreshCycle( nRealRefreshmHz );
  			g_SteamCompMgrLimitedAppRefreshCycle = g_SteamCompMgrAppRefreshCycle;
@@ -292,7 +307,7 @@ index 397a112..59562a9 100644
  			if ( g_nSteamCompMgrTargetFPS )
  			{
  				int nRealRefreshHz = gamescope::ConvertmHzToHz( nRealRefreshmHz );
-@@ -10545,6 +10611,8 @@ steamcompmgr_main(int argc, char **argv)
+@@ -10545,6 +10613,8 @@
  					int nVblankDivisor = nRealRefreshHz / nTargetFPS;
  
  					g_SteamCompMgrLimitedAppRefreshCycle = g_SteamCompMgrAppRefreshCycle * nVblankDivisor;
@@ -301,7 +316,7 @@ index 397a112..59562a9 100644
  				}
  			}
  		}
-@@ -10804,6 +10872,10 @@ steamcompmgr_main(int argc, char **argv)
+@@ -10804,6 +10874,10 @@
  			// A false vblank value means bShouldPaint will resolve to false below, effectively ignoring this flag and losing any request
  			// to force a repaint. Don't clear g_bForceRepaint unless vblank is true.
  			const bool bForceRepaint = vblank && g_bForceRepaint.exchange(false);

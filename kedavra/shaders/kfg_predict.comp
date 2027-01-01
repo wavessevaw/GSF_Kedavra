@@ -251,6 +251,7 @@ vec2 shutter(vec2 displacement) {
     return displacement*(radius/max(length(displacement),1.));
 }
 #define KFG_FLAG_CANOPY_PAUSE (1 << 25)
+#define KFG_FLAG_NO_COVERAGE (1 << 26)
 vec3 turnSample(int slot,vec2 q){
     return tap_sharp(slot,q,u_fullSize).rgb;
 }
@@ -589,6 +590,22 @@ bool obstructed(vec2 q){
     return diff(a,b)<.034 && length(field(q).xy*u_scale)<5.;
 }
 
+// A single accidental match between two leaves must not pin the
+// background to the display. Gather overlapping 2x2 support in both
+// directions; allow a narrow line through either half of the patch.
+bool screenSupport(vec2 p){
+#ifdef KFG_TEACHER
+    return true;
+#endif
+    if(u_radius<=0 || (u_flags&KFG_FLAG_NO_COVERAGE)!=0)return true;
+    vec2 inv=1./vec2(u_fullSize);
+    vec4 a=textureGather(s_samplers[0],(p+1.)*inv,1);
+    vec4 b=textureGather(s_samplers[1],(p+1.)*inv,1);
+    vec4 l=textureGather(s_samplers[0],p*inv,1);
+    vec4 r=textureGather(s_samplers[1],p*inv,1);
+    vec4 n=step(abs(a-b),vec4(.023))+step(abs(l-r),vec4(.023));
+    return dot(n,vec4(1.))>=4.;
+}
 // Equal colours at both endpoints need not denote a fixed surface.
 // A narrow moving silhouette can pass BETWEEN two clear sky samples.
 // Ask for a repeatable, structured patch or a foreground island that
@@ -646,10 +663,25 @@ bool attached(vec2 p,vec3 a,vec3 b,vec2 span){
 }
 // A source that stays on the screen may occlude a camera ray. Check
 // for repeatable structure across it. Equal flats are not occluders.
+// A hand can slide on the screen. Near a disputed camera sample,
+// test the very same surface at its local motion in the opposite
+// image. Equal colours alone cannot mask the background.
+bool nearSurface(vec2 q,int source,float limit){
+    vec2 d=field(q).xy*u_scale;
+    if(dot(d,d)>limit*limit)return false;
+    vec2 b=q+(source==0?-d:d);
+    if(!inside(b))return false;
+    vec3 ca=kfg_tap(source,q,u_fullSize).rgb;
+    vec3 cb=kfg_tap(1-source,b,u_fullSize).rgb;
+    if(diff(ca,cb)>.061)return false;
+    vec2 off=vec2(4.,2.);
+    vec2 l=field(q-off).xy*u_scale,r=field(q+off).xy*u_scale;
+    return min(length(l-d),length(r-d))<2.8 && max(length(l),length(r))<limit*1.6;
+}
 bool fixedAt(vec2 q){
     ivec2 ip=safe(ivec2(round(q)));
     vec3 a=here(0,ip);
-    if(diff(a,here(1,ip))>.042)return false;
+    if(diff(a,here(1,ip))>.042 || !screenSupport(vec2(ip)))return false;
     ivec2 l=safe(ip-ivec2(6,3)),r=safe(ip+ivec2(6,3));
     vec3 x=here(0,l),y=here(0,r);
     return (diff(x,a)>.068 && diff(x,here(1,l))<.035) ||
@@ -673,6 +705,7 @@ float pairTime(float t,float acceleration){
     return mix(curved,min(1.,t*1.95),.95*smoothstep(1.7,2.7,-acceleration));
 }
 
+#include "kfg_visibility.glsl"
 // Reconstruct from the actual source coordinates. Geometric support,
 // sight coverage and foreground ownership take precedence over phase.
 vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge,bool independentLayer,out bool accepted){
@@ -694,7 +727,8 @@ vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge,bool indep
     bool wide=layers && speed>24.;
     if(wide){
         accepted=true;
-        if(change<.042 && attached(p,a,b,span))return hold;
+        if(change<.042 && attached(p,a,b,span) &&
+           (centre(p) || screenSupport(p)))return hold;
         if(!ok0 || !ok1){
             vec2 q=ok1?q1:q0;
             if(fixedAt(q))return hold;
@@ -758,6 +792,16 @@ vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge,bool indep
         if(error>.07){
             bool occA=fixedAt(q0),occB=fixedAt(q1);
             if(occA!=occB)return occA?y:x;
+            if(bridge && u_radius>0 && !centre(p) && (u_flags&KFG_FLAG_NO_COVERAGE)==0){
+#ifdef KFG_TEACHER
+                return visibleRay(q0,q1,x,y,u_t);
+#else
+                float limit=clamp(speed*.28,4.,24.);
+                bool nearA=nearSurface(q0,0,limit),nearB=nearSurface(q1,1,limit);
+                if(nearA!=nearB)return nearA?y:x;
+                if(!nearA && !independentLayer && !slowLayer)return visibleRay(q0,q1,x,y,u_t);
+#endif
+            }
         }
         return bridge?mix(x,y,u_t):y;
     }
@@ -778,7 +822,7 @@ vec3 turn(vec2 p,vec2 q0,vec2 q1,vec3 a,vec3 b,float unit,bool bridge,bool indep
 }
 #define KFG_ECLIPSE_WARP
 #include "kfg_warp.comp"
-void main() {
+void predictMain() {
     if(warpVariant==7u || (warpVariant==0u && (u_flags&KFG_FLAG_PAIR)!=0)){
         // The first recovered interval has a CURRENT fit, not a prior.
         // Stay on the same pinhole path as subsequent slots if confirmed.
@@ -825,4 +869,12 @@ void main() {
     // Defensive pass-through if the runtime flags ever disagree.
     ivec2 ip=ivec2(gl_GlobalInvocationID.xy);
     if(all(lessThan(ip,u_dstSize)))imageStore(dst,ip,vec4(here(1,ip),1.));
+}
+
+void main(){
+    predictMain();
+#ifdef KFG_TEACHER
+    ivec2 pixel=ivec2(gl_GlobalInvocationID.xy);
+    if(all(lessThan(pixel,u_dstSize)))imageStore(dst,pixel,visibilityInputs);
+#endif
 }

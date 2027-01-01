@@ -25,6 +25,16 @@ class CaptureTest(unittest.TestCase):
         self.w = Windows()
         self.assertIsNone(self.w.feed(record(1)))
 
+    def test_continuum_is_never_a_flip(self):
+        w = Windows()
+        w.feed(dict(record(1), continuum_slots=9, continuum_edges=4, continuum_budget_skips=5))
+        r = w.feed(dict(record(2), continuum_slots=109, continuum_edges=14, continuum_budget_skips=6,
+                        warp_p95_us=754.5, coverage_enabled=True))
+        self.assertEqual((r["known_display_fps"], r["pace_pct"]), (90, 100))
+        self.assertEqual((r["continuum_slots"], r["continuum_edges"], r["continuum_budget_skips"]), (100,10,1))
+        self.assertEqual((r["warp_p95_us"], r["coverage_enabled"]), (754.5,1))
+        self.assertIsNone(self.w.feed(record(2))["warp_p95_us"])
+
     def test_counts(self):
         r = self.w.feed(record(2))
         self.assertEqual((r["source_fps"], r["known_display_fps"], r["pace_pct"]), (30, 90, 100))
