@@ -20,6 +20,7 @@
 #include <time.h>
 
 #include "kfg_vk.h"
+#include "kfg_predict.h"
 
 // KFG_NO_TEMPORAL=1 disables the temporal seed (A/B comparisons).
 static int g_temporal = 1;
@@ -949,9 +950,9 @@ static int hdr_checks(kfg_vk *vk, int w, int h, int transfer, FILE *js)
 		upload_hdr(vk, &e.color[0], Af, tmp);
 		upload_hdr(vk, &e.color[1], Bf, tmp);
 		kfg_plan p;
-		kfg_plan_analyze(&p, (uint32_t)w, (uint32_t)h, 1, 0, 0, 0, -1, &tune);
+		kfg_interpolate_analyze(&p, (uint32_t)w, (uint32_t)h, 1, 0, 2, 0, -1, &tune);
 		run_plan(&e, &p, NULL, NULL);
-		kfg_plan_analyze(&p, (uint32_t)w, (uint32_t)h, 0, 1, 1, 1, -1, &tune);
+		kfg_interpolate_analyze(&p, (uint32_t)w, (uint32_t)h, 0, 1, 2, 1, -1, &tune);
 		run_plan(&e, &p, NULL, NULL);
 		float st[KFG_STATS_WIDTH * 4];
 		kfg_vk_download_rgba16f(vk, &e.stats[1], st);
@@ -964,7 +965,7 @@ static int hdr_checks(kfg_vk *vk, int w, int h, int transfer, FILE *js)
 		double gain = 99;
 		for (int pi = 0; pi < 2; pi++) {
 			const double t = (pi + 1) / 3.0;
-			kfg_plan_generate(&p, (uint32_t)w, (uint32_t)h, 0, 1, 1, (float)t, flags);
+			kfg_interpolate_generate(&p, (uint32_t)w, (uint32_t)h, 0, 1, (float)t, transfer);
 			run_plan(&e, &p, NULL, NULL);
 			kfg_vk_download_rgba16f(vk, &e.output, Gf);
 			hdr_view(Gf, G, npx, transfer);
@@ -1189,7 +1190,7 @@ static int hard_suite(kfg_vk *vk, engine *e, int w, int h, FILE *js, const char 
 					hold = kfg_response_hold(prev, cur, hold);
 					pair_tune.interval_ratio = hold ? (float)cur / (float)prev : 0.0f;
 				}
-				kfg_plan_analyze(&p, (uint32_t)w, (uint32_t)h, fa, fb, fb, f > 0, f > 1 && g_temporal ? (int)fa : -1, &pair_tune);
+				kfg_interpolate_analyze(&p, (uint32_t)w, (uint32_t)h, fa, fb, (fb + 1) % KFG_RING, f > 0, f > 1 && g_temporal ? (int)fa : -1, &pair_tune);
 				run_plan(e, &p, NULL, NULL);
 				if (timing && f > 0) log_dispatch_times(e, &p);
 				if (f == 0)
@@ -1282,7 +1283,7 @@ static int hard_suite(kfg_vk *vk, engine *e, int w, int h, FILE *js, const char 
 					if (j == 0) {
 						memcpy(O, T, nbytes);
 					} else {
-						kfg_plan_generate(&p, (uint32_t)w, (uint32_t)h, fa, fb, fb, (float)t, hold ? KFG_FLAG_VARIABLE_INTERVAL : 0);
+						kfg_interpolate_generate(&p, (uint32_t)w, (uint32_t)h, fa, fb, (float)t, KFG_TRANSFER_SDR);
 						run_plan(e, &p, NULL, NULL);
 						if (timing) log_dispatch_times(e, &p);
 						kfg_vk_download_rgba8(vk, &e->output, O);
@@ -1411,7 +1412,7 @@ static int ringing_checks(kfg_vk *vk)
 		const float phases[] = {1.0f/3.0f, 0.5f, 2.0f/3.0f};
 		for (int t = 0; t < 3; t++) {
 			kfg_plan p;
-			kfg_plan_generate(&p, w, h, 0, 1, 1, phases[t], 0);
+			kfg_interpolate_generate(&p, w, h, 0, 1, phases[t], KFG_TRANSFER_SDR);
 			run_plan(&e, &p, NULL, NULL);
 			kfg_vk_download_rgba8(vk, &e.output, output);
 			for (int i = 0; i < w*h; i++) {
@@ -1520,9 +1521,9 @@ int main(int argc, char **argv)
 		kfg_vk_upload_rgba8(&vk, &e.color[0], A);
 		kfg_vk_upload_rgba8(&vk, &e.color[1], B);
 		kfg_plan p;
-		kfg_plan_analyze(&p, (uint32_t)w, (uint32_t)h, 1, 0, 0, 0, -1, &tune); // pyramid of A (ring 0)
+		kfg_interpolate_analyze(&p, (uint32_t)w, (uint32_t)h, 1, 0, 2, 0, -1, &tune); // pyramid of A (ring 0)
 		run_plan(&e, &p, NULL, NULL);
-		kfg_plan_analyze(&p, (uint32_t)w, (uint32_t)h, 0, 1, 1, 1, -1, &tune); // pair A(0)->B(1), pair ring 1
+		kfg_interpolate_analyze(&p, (uint32_t)w, (uint32_t)h, 0, 1, 2, 1, -1, &tune); // pair A(0)->B(1), pair ring 1
 		run_plan(&e, &p, NULL, NULL);
 		float st[KFG_STATS_WIDTH * 4];
 		kfg_vk_download_rgba16f(&vk, &e.stats[1], st);
@@ -1607,7 +1608,7 @@ int main(int argc, char **argv)
 		}
 		for (size_t pi = 0; pi < 3; pi++) {
 			double t = phases[pi];
-			kfg_plan_generate(&p, (uint32_t)w, (uint32_t)h, 0, 1, 1, (float)t, 0);
+			kfg_interpolate_generate(&p, (uint32_t)w, (uint32_t)h, 0, 1, (float)t, KFG_TRANSFER_SDR);
 			run_plan(&e, &p, NULL, NULL);
 			kfg_vk_download_rgba8(&vk, &e.output, G);
 			if (pi == 0)
@@ -1705,13 +1706,13 @@ int main(int argc, char **argv)
 			render(s, (double)f, w, h, B);
 			kfg_vk_upload_rgba8(&vk, &e.color[fb], B);
 			kfg_plan p;
-			kfg_plan_analyze(&p, (uint32_t)w, (uint32_t)h, fa, fb, fb, f > 0, f > 1 && g_temporal ? (int)fa : -1, &tune);
+			kfg_interpolate_analyze(&p, (uint32_t)w, (uint32_t)h, fa, fb, (fb + 1) % KFG_RING, f > 0, f > 1 && g_temporal ? (int)fa : -1, &tune);
 			run_plan(&e, &p, NULL, NULL);
 			if (f == 0)
 				continue;
 			for (int j = 1; j < PHASES_PER_PAIR; j++) {
 				double t = j * PHASE_STEP;
-				kfg_plan_generate(&p, (uint32_t)w, (uint32_t)h, fa, fb, fb, (float)t, 0);
+				kfg_interpolate_generate(&p, (uint32_t)w, (uint32_t)h, fa, fb, (float)t, KFG_TRANSFER_SDR);
 				run_plan(&e, &p, NULL, NULL);
 				kfg_vk_download_rgba8(&vk, &e.output, G);
 				render(s, f - 1 + t, w, h, T);
@@ -1741,7 +1742,7 @@ int main(int argc, char **argv)
 			render(s, (double)f, w, h, B);
 			kfg_vk_upload_rgba8(&vk, &e.color[fb], B);
 			kfg_plan p;
-			kfg_plan_analyze(&p, (uint32_t)w, (uint32_t)h, fa, fb, fb, f > 0, f > 1 && g_temporal ? (int)fa : -1, &tune);
+			kfg_interpolate_analyze(&p, (uint32_t)w, (uint32_t)h, fa, fb, (fb + 1) % KFG_RING, f > 0, f > 1 && g_temporal ? (int)fa : -1, &tune);
 			run_plan(&e, &p, NULL, NULL);
 			if (f == 0)
 				continue;
@@ -1794,7 +1795,7 @@ int main(int argc, char **argv)
 				if (j == 0) {
 					render(s, f - 1, w, h, O);
 				} else {
-					kfg_plan_generate(&p, (uint32_t)w, (uint32_t)h, fa, fb, fb, (float)t, 0);
+					kfg_interpolate_generate(&p, (uint32_t)w, (uint32_t)h, fa, fb, (float)t, KFG_TRANSFER_SDR);
 					run_plan(&e, &p, NULL, NULL);
 					kfg_vk_download_rgba8(&vk, &e.output, O);
 					double pg = psnr_region(O, T, w, h, 0, 0, w, h);
@@ -1859,7 +1860,7 @@ int main(int argc, char **argv)
 			render(s, (double)f, w, h, B);
 			kfg_vk_upload_rgba8(&vk, &e.color[fb], B);
 			kfg_plan p;
-			kfg_plan_analyze(&p, (uint32_t)w, (uint32_t)h, fa, fb, fb, f > 0, f > 1 && g_temporal ? (int)fa : -1, &tune);
+			kfg_interpolate_analyze(&p, (uint32_t)w, (uint32_t)h, fa, fb, (fb + 1) % KFG_RING, f > 0, f > 1 && g_temporal ? (int)fa : -1, &tune);
 			run_plan(&e, &p, NULL, NULL);
 			if (f == 0)
 				continue;
@@ -1870,7 +1871,7 @@ int main(int argc, char **argv)
 				if (j == 0) {
 					render(s, f - 1, w, h, O);
 				} else {
-					kfg_plan_generate(&p, (uint32_t)w, (uint32_t)h, fa, fb, fb, (float)t, 0);
+					kfg_interpolate_generate(&p, (uint32_t)w, (uint32_t)h, fa, fb, (float)t, KFG_TRANSFER_SDR);
 					run_plan(&e, &p, NULL, NULL);
 					kfg_vk_download_rgba8(&vk, &e.output, O);
 					if (f == 3 && j == 1) {
@@ -1924,9 +1925,9 @@ int main(int argc, char **argv)
 		kfg_vk_upload_rgba8(&vk, &e.color[1], B);
 		for (int r = 0; r < reps + 3; r++) {
 			kfg_plan pa, g1, g2;
-			kfg_plan_analyze(&pa, (uint32_t)w, (uint32_t)h, 0, 1, 1, 1, g_temporal ? 0 : -1, &tune);
-			kfg_plan_generate(&g1, (uint32_t)w, (uint32_t)h, 0, 1, 1, 1.0f / 3.0f, 0);
-			kfg_plan_generate(&g2, (uint32_t)w, (uint32_t)h, 0, 1, 1, 2.0f / 3.0f, 0);
+			kfg_interpolate_analyze(&pa, (uint32_t)w, (uint32_t)h, 0, 1, 2, 1, g_temporal ? 0 : -1, &tune);
+			kfg_interpolate_generate(&g1, (uint32_t)w, (uint32_t)h, 0, 1, 1.0f / 3.0f, KFG_TRANSFER_SDR);
+			kfg_interpolate_generate(&g2, (uint32_t)w, (uint32_t)h, 0, 1, 2.0f / 3.0f, KFG_TRANSFER_SDR);
 			kfg_vk_begin(&vk);
 			kfg_vk_record(&vk, &pa, resolve, &e);
 			kfg_vk_record(&vk, &g1, resolve, &e);

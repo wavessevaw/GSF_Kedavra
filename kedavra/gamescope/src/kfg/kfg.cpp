@@ -1,18 +1,21 @@
+#include "kfg_hud_input.hpp"
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // KEDAVRA frame generation inside Gamescope. See kfg.hpp for the data flow.
 
 #include "kfg_native_cadence.hpp"
+#include "kfg_display.hpp"
 #include "kfg_present_match.hpp"
 #include "kfg_analysis_timing.hpp"
 #include "kfg_resource_policy.hpp"
-#include "kfg_hud_file.hpp"
 #include "kfg_plan_bindings.hpp"
+#include "kfg_hud_file.hpp"
 #include "kfg.hpp"
-#include "kfg_direct.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -22,6 +25,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <sys/stat.h>
@@ -31,8 +35,12 @@
 #include "rendervulkan.hpp"
 
 #include "kfg_plan.h"
+#include "kfg_post.h"
+#include "kfg_smaa_tex.h"
 #include "kfg_auto.h"
 #include "kfg_sched.h"
+
+#include "kfg_direct.hpp"
 #include "kfg_continuum.hpp"
 #include "kfg_display.hpp"
 #include "kfg_beat.hpp"
@@ -53,7 +61,7 @@ namespace kfg
 	// a use-after-free (stopping a trace crashed the session on the Deck). The callback
 	// copies each new value under a lock and the compositor reads only that copy.
 	static std::mutex g_CvarMutex;
-	static std::string g_sStatusPath;
+	static std::string g_sTracePath, g_sStatusPath, g_sHudPath = "/dev/shm/kedavra-hud.raw", g_sPost;
 
 	static std::string CvarCopy( const std::string &s )
 	{
@@ -70,30 +78,53 @@ namespace kfg
 		};
 	}
 
-	gamescope::ConVar<std::string> cv_kfg_status{ "kfg_status", "", "JSON status file, rewritten once per second. Empty = $XDG_RUNTIME_DIR/kedavra-status.json.", CopyTo( g_sStatusPath ) };
+	// A short lease lets Gamescope restore its own temporary display after
+	// controller death. No settings or launch options are written to Steam.
+	static SrRequest g_sr{};
+	gamescope::ConVar<std::string> cv_kfg_sr{ "kfg_sr", "0", "Temporary game resolution lease",
+		[](gamescope::ConVar<std::string> &cv) {
+			unsigned app = 0, height = 0, launch = 0;
+			char extra;
+			SrRequest request{};
+			if (sscanf(cv.Get().c_str(), "%u:%u:%u%c", &app, &height, &launch, &extra) == 3 &&
+			    app && app != 769 && (height == 480 || height == 500 || height == 540 ||
+			    height == 600 || height == 640 || height == 720 || height == 800))
+				request = {app, height, launch, get_time_in_nanos() + 20000000000ull};
+			std::scoped_lock lock(g_CvarMutex);
+			g_sr = request;
+		} };
+	SrRequest SuperResolutionRequest() {
+		std::scoped_lock lock(g_CvarMutex);
+		return g_sr.until > get_time_in_nanos() ? g_sr : SrRequest{};
+	}
 
-	gamescope::ConVar<int> cv_kfg_continuum{ "kfg_continuum", 1, "Permit signal-timed correction within confirmed turns." };
-    gamescope::ConVar<int> cv_kfg_visibility{ "kfg_visibility", 1, "Use disputed-edge coverage on wide SDR turns." };
-    gamescope::ConVar<int> cv_kfg_budget_us{ "kfg_budget_us", 4000, "GPU time of KEDAVRA passes per composite above which a frame counts as over budget." };
-	// A controller sets kfg_multiplier and kfg_base_fps, then kfg_policy to a new
+	gamescope::ConVar<std::string> cv_kfg_trace{ "kfg_trace", "", "CSV trace of every KMS flip while frame generation is on (kedavra/tools/kfg_pacing.py). Empty = off.", CopyTo( g_sTracePath ) };
+	gamescope::ConVar<std::string> cv_kfg_status{ "kfg_status", "", "JSON status file, rewritten once per second. Empty = $XDG_RUNTIME_DIR/kedavra-status.json.", CopyTo( g_sStatusPath ) };
+	gamescope::ConVar<bool> cv_kfg_blade{ "kfg_blade", false, "Kedavra Blade SDR surface reconstruction." };
+	gamescope::ConVar<bool> cv_kfg_debug_marker{ "kfg_debug_marker", false, "Mark generated frames with a corner square, for camera checks." };
+	gamescope::ConVar<int> cv_kfg_budget_us{ "kfg_budget_us", 4000, "GPU time of KEDAVRA passes per composite above which a frame counts as over budget." };
+	gamescope::ConVar<std::string> cv_kfg_post{ "kfg_post", "", "KEDAVRA filters on the frame each vblank shows, after generation (kfg_post.h), e.g. \"vibrance,cas=0.5,smaa\". Empty = off.", CopyTo( g_sPost ) };
+	// A controller sets kfg_multiplier, kfg_base_fps and kfg_post, then kfg_policy to a new
 	// revision; the status file echoes the revision with the values in force, so the
 	// controller knows its whole policy arrived.
 	gamescope::ConVar<int> cv_kfg_auto_floor{ "kfg_auto_floor", 0, "Lowest base cap Auto may use, in fps: 0 = refresh / 3 (x3, at least 30); down to 24 or refresh / 4, whichever is higher (90 Hz: 24, x3.75; 60 Hz: 24, x2.5; 120 Hz: 30, x4)." };
 	gamescope::ConVar<int> cv_kfg_analysis_pixels{ "kfg_analysis_pixels", 1536 * 960, "Pixel count KEDAVRA's motion analysis works at: larger games (1080p, 4K) are analysed scaled down to it and only the final warp runs at their own size. 0 = always the game's own size." };
 	gamescope::ConVar<bool> cv_kfg_hold_vrr{ "kfg_hold_vrr", true, "With generation on (Auto or a fixed mode), keep the display at its fixed refresh rate: generated frames need a vblank grid, which adaptive sync (VRR) does not give." };
-	gamescope::ConVar<bool> cv_kfg_hdr{ "kfg_hdr", true, "Generate HDR games too (HDR10 PQ and scRGB, in float frames). false = HDR games pass through untouched." };
+	gamescope::ConVar<bool> cv_kfg_hdr{ "kfg_hdr", true, "Generate and filter HDR games too (HDR10 PQ and scRGB, in float frames). false = HDR games pass through untouched." };
 	gamescope::ConVar<int> cv_kfg_policy{ "kfg_policy", 0, "Policy revision of the controller that set the kfg convars, echoed in the status file." };
-
+	gamescope::ConVar<int> cv_kfg_continuum{ "kfg_continuum", 1, "Permit signal-timed correction within confirmed turns." };
+    gamescope::ConVar<int> cv_kfg_visibility{ "kfg_visibility", 1, "Use disputed-edge coverage on wide SDR turns." };
     // Current native, previous native and one rotating slot. Outputs never seed motion.
     static constexpr uint32_t k_uRing = 3;
 	static constexpr uint32_t k_uTimingSlots = 16;
-	static constexpr uint32_t k_uTimingQueries = 2;  // generation start and end
+	static constexpr uint32_t k_uTimingQueries = 6;  // start, FG, pre-post, SR, Focus, Blade
 	static constexpr uint32_t k_uAnalysisSlots = 8;  // analysis submissions timed in flight (start, end each)
 
 	static constexpr int kDirectSampler=6;
     static_assert(KFG_STATS_WIDTH==262 && KFG_MAX_SLOTS>kDirectSampler);
     struct Frame_t
 	{
+        bool filtered=false;
 		uint64_t ulID = 0;
 		uint64_t ulLatchNs = 0;
 		uint64_t ulIntervalNs = 0;
@@ -173,14 +204,31 @@ namespace kfg
 		uint64_t ulOverBudget = 0, ulSources = 0, ulLastSourceNs = 0;
 
         uint64_t reassessed=0;
+        std::vector<double> nativeFrameMs;
         KfgNativeCadence nativeCadence;
         uint64_t observedRefreshNs = 0;
 		bool bSteamUI = false;  // the Steam client is the base plane (its menus, not the game)
 		bool bVRRHeld = false;  // adaptive sync was asked for and is held off for generation
 		uint32_t uAnalysisPixels = 0;  // kfg_analysis_pixels the images were made for
+		uint32_t srWidth = 0, srHeight = 0, srOutputWidth = 0, srOutputHeight = 0;
+		bool srSelected = false;
+        bool srCascadeActive = false;
         uint64_t analysisFrameID = 0;
         uint64_t analysisSerial = 0;
         bool analysisHasPair = false;
+        uint32_t srHistoryFrames = 0;
+        uint64_t srCascadeFrames = 0;
+        gamescope::OwningRc<CVulkanTexture> pSrInverseOutput;
+        uint64_t srCacheBuilds=0;
+        uint32_t srModelApp=0;
+        uint64_t srModelEpoch=0, srQueryEpoch[k_uTimingSlots]={};
+        uint64_t srReconstructionFrames=0;
+        const char *srPathReason="off";
+        bool srGpuOverBudget=false;
+        uint8_t spatialQueryMask[k_uTimingSlots]={}; // SR, Focus after SR, Blade, Focus before SR
+        double srUs=-1, focusUs=-1, bladeUs=-1;
+		uint32_t srManagedApp = 0;
+		int srVirtualWidth = 0, srVirtualHeight = 0;
 		uint32_t uPaintAppID = 0;  // app id of the base plane at the last paint (diagnostics)
 		int nLayer0Format = 0, nLayer0Colorspace = 0;  // last layer 0 that generation could not take
 		const char *pszLastProblem = "none";
@@ -209,7 +257,39 @@ namespace kfg
 		double flAnalysisUsLast = 0, flAnalysisUsSum = 0;
 		uint64_t ulAnalysisPairs = 0;
 
+		// Post-generation filters (kfg_post).
+		kfg_post_cfg post = {};
+		std::string sPostSpec, sPostError;
+		bool bPostPending = false, bPostApplied = false;
         bool cutRepeat = false, unverified = false, checkChange=false;
+        bool bladePending = false;
+        bool bladeRequested = false;
+        bool bladeRecorded = false, bladePresented = false;
+        bool bladePhase = false, bladeWithFocus = false;
+        uint64_t bladePresentedFrames=0;
+        const char *bladePathReason="off";
+        int64_t filteredAt = -2;
+        uint64_t filteredReuse = 0;
+        gamescope::Rc<CVulkanTexture> cachedSurface;
+        CVulkanTexture *cachedInput = nullptr; // held by pLastShown while eligible
+        bool cachedBlade = false, cachedFocus = false;
+        std::string cachedPost;
+        uint64_t bladeFrames = 0, lastBladeNs = 0, lastSrNs = 0, lastFocusNs = 0;
+        uint32_t lastBladeApp = 0, lastSrApp = 0, lastFocusApp = 0;
+        gamescope::OwningRc<CVulkanTexture> bladeOutput;
+		bool lastFiltered=false, bShownFiltered = false;  // this composite shows a ring frame or an output: filtered already
+		gamescope::OwningRc<CVulkanTexture> pPost[ 2 ];
+		gamescope::OwningRc<CVulkanTexture> pSmaaEdges, pSmaaWeights;
+		gamescope::OwningRc<CVulkanTexture> pSmaaArea, pSmaaSearch;  // constant, uploaded once
+		bool bSmaaUploaded = false;
+		uint32_t uPostWidth = 0, uPostHeight = 0;
+		int nPostTransfer = KFG_TRANSFER_SDR;  // of the post images
+		bool bPostLimited = false;  // HDR frame: colour looks left out (last filtered frame)
+		uint64_t ulPostFrames = 0, ulPostSkipped = 0;
+		uint64_t ulFocusFrames = 0;
+		const char *pszFocusStatus = "off";
+		double flPostUsLast = 0, flPostUsSum = 0;
+		uint64_t ulPostSamples = 0;
         gamescope::OwningRc<CVulkanTexture> pWitness;
         VkDeviceSize witnessOffset=0;
         KfgPad pad;
@@ -228,12 +308,18 @@ namespace kfg
     // Access only under g_TraceMutex, including the status snapshot.
     static KfgDisplay g_Display;
     static uint64_t g_onTime=0;
+	static std::vector<TraceRow_t> g_Flipped;
+	// The trace file belongs to its own writer thread (TraceWriterMain): opening, writing,
+	// flushing and closing it never run on the compositor or the KMS thread, so a slow disk
+	// cannot hold a composite, and stopping a trace does no work in either of them.
+	static std::condition_variable g_TraceWake;
+	static std::atomic<bool> g_bTraceOn{ false };  // a trace file is open: record rows
+	static std::string g_sTraceOpen;                // its path (under g_TraceMutex), for status
 	// Every KMS page flip of the output (KMS thread), for the displayed frame rate.
 	struct VectorFlips { uint64_t real,project,between,hold,fallback,retimed,intent,miss; };
     static VectorFlips vectorFlips{};
     static std::atomic<uint64_t> flipReal{}, flipGen{}, flipRepeat{}, flipUnknown{}, flipMissed{}, flipUneven{}, flipCut{};
 	static std::atomic<uint64_t> g_ulFlips{ 0 };
-
 	// ---------------------------------------------------------------- on-screen HUD
 	//
 	// The Decky plugin renders the HUD (rings with the displayed and the game's frame
@@ -242,20 +328,24 @@ namespace kfg
 	// generated frames included. File: 8 x u32 header {magic 'KFGH', version 1, width,
 	// height, corner 0-3 (TL, TR, BL, BR), margin px, sequence, 0}, then w*h*4 bytes.
 
+	gamescope::ConVar<std::string> cv_kfg_hud{ "kfg_hud", "/dev/shm/kedavra-hud.raw", "KEDAVRA HUD bitmap written by the Decky plugin; empty = no HUD.", CopyTo( g_sHudPath ) };
 
 	struct Hud_t
 	{
 		gamescope::OwningRc<CVulkanTexture> pTex;
 		std::vector<uint8_t> pixels;
-		uint32_t uWidth = 0, uHeight = 0, uCorner = 0, uMargin = 12;
+		uint32_t uWidth = 0, uHeight = 0, uCorner = 0, uMargin = 12, uInputMode = 0;
 		uint32_t uOutputHeight = 0;  // of the last composite (a TV can be 2160 with a 1080p game)
 		uint64_t ulLastPollNs = 0;
-		KfgHudFile file{nullptr, &std::fclose};
+		int64_t nMtimeNs = -1;
+        std::string sPath;
+        KfgHudFile file{nullptr, &std::fclose};
         struct stat identity{};
 		bool bVisible = false;
 		bool bUpload = false;  // pixels changed, copy them in the next composite
 	};
 	static Hud_t g_Hud;
+	static constexpr uint32_t k_uAnalysisSplit = KFG_LEVELS + 3;  // reduce x4, motion level 4, global, motion level 3
 	static constexpr uint32_t k_uHudMagic = 0x4847464b;  // "KFGH"
 	static constexpr uint32_t k_uHudMaxBytes = 1024u * 1024u;
 	static constexpr int k_nHudZpos = 4;  // with the cursor, above the game and overlays
@@ -263,46 +353,63 @@ namespace kfg
 	static void HudPoll( uint64_t ulNow )
 	{
 		Hud_t &h = g_Hud;
-		if ( ulNow - h.ulLastPollNs < 1'000'000'000ull )
+		if ( ulNow - h.ulLastPollNs < 200'000'000ull )
 			return;
 		h.ulLastPollNs = ulNow;
-        constexpr const char *sPath = "/dev/shm/gfg-lite-hud.raw";
-        const auto hide = [&h] {
-            h.bVisible = h.bUpload = false;
+		const std::string sPath = CvarCopy( g_sHudPath );
+        if (sPath != h.sPath) {
             h.file.reset();
+            h.sPath = sPath;
+            h.nMtimeNs = -1;
+            h.bVisible = h.bUpload = false;
+        }
+        if (sPath.empty()) {
             h.pTex = nullptr;
             h.pixels.clear();
             h.uWidth = h.uHeight = 0;
-        };
-        struct stat st{};
-        if (stat(sPath, &st) != 0) {
-            hide();
             return;
         }
-        struct timespec now{};
-        clock_gettime(CLOCK_REALTIME, &now);
-        const int64_t nNow = int64_t(now.tv_sec) * 1'000'000'000ll + now.tv_nsec;
-        const auto fresh = [nNow](const struct stat &v) {
-            const int64_t stamp = int64_t(v.st_mtim.tv_sec) * 1'000'000'000ll + v.st_mtim.tv_nsec;
-            return S_ISREG(v.st_mode) && nNow - stamp <= 5'000'000'000ll;
-        };
-        if (!fresh(st)) {
-            hide();
-            return;
-        }
-        // Heartbeat of a previously decoded immutable image: no open, read,
-        // heap allocation, memcmp or GPU upload. Holding the fd prevents ABA.
-        if (h.bVisible && h.file && KfgHudSameFile(st, h.identity))
-            return;
-        KfgHudFile f{fopen(sPath, "rb"), &std::fclose};
-        if (!f || fstat(fileno(f.get()), &st) != 0 || !fresh(st))
-            return;
+		struct stat st;
+		if ( stat( sPath.c_str(), &st ) != 0 )
+		{
+			h.bVisible = false;
+            h.nMtimeNs = -1;
+            h.file.reset();
+			return;
+		}
+		const int64_t nMtime = int64_t( st.st_mtim.tv_sec ) * 1'000'000'000ll + st.st_mtim.tv_nsec;
+		struct timespec now;
+		clock_gettime( CLOCK_REALTIME, &now );
+		const int64_t nNow = int64_t( now.tv_sec ) * 1'000'000'000ll + now.tv_nsec;
+		if ( nNow - nMtime > 5'000'000'000ll )
+		{
+			h.bVisible = false;  // the plugin stopped refreshing it
+            h.nMtimeNs = -1;
+            h.file.reset();
+			return;
+		}
+		// The Pro producer atomically replaces changed images and touches
+		// unchanged ones. Custom kfg_hud paths retain mtime-based reads.
+		const bool immutable = sPath == "/dev/shm/gfg-extreme-hud.raw";
+		if ( immutable && h.bVisible && h.file && KfgHudSameFile(st, h.identity) )
+			return;
+		if ( !immutable && nMtime == h.nMtimeNs )
+			return;
+
+		KfgHudFile f{fopen( sPath.c_str(), "rb" ), &std::fclose};
+		if ( !f || fstat(fileno(f.get()), &st) != 0 )
+			return;
 		uint32_t hdr[ 8 ] = {};
 		bool bOk = fread( hdr, sizeof( hdr ), 1, f.get() ) == 1 && hdr[ 0 ] == k_uHudMagic && hdr[ 1 ] == 1;
 		const uint64_t ulBytes = uint64_t( hdr[ 2 ] ) * hdr[ 3 ] * 4u;
 		if ( bOk && ( hdr[ 2 ] == 0 || hdr[ 3 ] == 0 ) )
 		{
-            hide();
+			h.file.reset();
+			h.nMtimeNs = nMtime;
+			h.bVisible = h.bUpload = false;
+            h.pTex = nullptr;
+            h.pixels.clear();
+            h.uWidth = h.uHeight = 0;
 			return;
 		}
 		bOk = bOk && ulBytes <= k_uHudMaxBytes && hdr[ 2 ] <= 2048 && hdr[ 3 ] <= 2048;
@@ -330,13 +437,14 @@ namespace kfg
 			h.uWidth = hdr[ 2 ];
 			h.uHeight = hdr[ 3 ];
 		}
-        h.identity = st;
-        h.file = std::move(f);
+		h.nMtimeNs = nMtime;
         // Python touches the file to keep an unchanged HUD alive. An identical
         // bitmap needs no GPU transfer, even if its geometry or input mode changed.
+        if (immutable) { h.identity = st; h.file = std::move(f); }
         const bool changed = newTexture || px != h.pixels;
         h.bUpload = KfgHudNeedsUpload(h.bUpload, newTexture, changed);
         if (changed) h.pixels = std::move(px);
+		h.uInputMode = hdr[7] <= 3 ? hdr[7] : 0;
 		h.uCorner = hdr[ 4 ] <= 4u ? hdr[ 4 ] : 0u;
 		h.uMargin = std::min( hdr[ 5 ], 200u );
 		h.bVisible = true;
@@ -347,6 +455,7 @@ namespace kfg
 		Hud_t &h = g_Hud;
 		if ( g_State.bSteamUI || !pFrameInfo->layers.count() )
 		{
+			hud_input::geometry( 0, 0, 0, 0, 0 );
 			return;
 		}
 		// Placed in output pixels, from the size of the composite target.
@@ -355,11 +464,11 @@ namespace kfg
 		const float flOutH = base.tex ? float( base.tex->height() ) / base.scale.y : 800.0f;
 		h.uOutputHeight = uint32_t( std::lround( flOutH ) );  // the HUD's size follows the screen
 		if ( !h.bVisible || !h.pTex || pFrameInfo->layers.count() >= k_nMaxLayers ) {
-
-			return;
+			hud_input::geometry(0,0,0,0,0); return;
 		}
 		const float flX = h.uCorner == 4u ? ( flOutW - h.uWidth ) * 0.5f : ( h.uCorner & 1u ) ? flOutW - float( h.uWidth + h.uMargin ) : float( h.uMargin );
 		const float flY = h.uCorner == 4u ? ( flOutH - h.uHeight ) * 0.5f : ( h.uCorner & 2u ) ? flOutH - float( h.uHeight + h.uMargin ) : float( h.uMargin );
+		hud_input::geometry(flX, flY, h.uWidth, h.uHeight, g_State.uPaintAppID ? h.uInputMode : 0);
 
 		FrameInfo_t::Layer_t *layer = pFrameInfo->layers.push();
 		if ( !layer )
@@ -392,7 +501,6 @@ namespace kfg
 		pCmd->copyBufferToImage( g_device.uploadBuffer(), uOffset, 0, h.pTex.get() );
 	}
 
-
 	static ShaderType ShaderFor( kfg_shader eShader )
 	{
 		switch ( eShader )
@@ -401,6 +509,13 @@ namespace kfg
 			case KFG_SHADER_ME:     return SHADER_TYPE_KFG_ME;
 			case KFG_SHADER_STATS:  return SHADER_TYPE_KFG_STATS;
 			case KFG_SHADER_SELECT: return SHADER_TYPE_KFG_SELECT;
+			case KFG_SHADER_POST:        return SHADER_TYPE_KFG_POST;
+            case KFG_SHADER_SR_INVERSE: return SHADER_TYPE_KFG_SR_INVERSE;
+            case KFG_SHADER_SR_MERGE: return SHADER_TYPE_KFG_SR_MERGE;
+            case KFG_SHADER_SEP6: return SHADER_TYPE_KFG_SEP6;
+			case KFG_SHADER_SMAA_EDGE:   return SHADER_TYPE_KFG_SMAA_EDGE;
+			case KFG_SHADER_SMAA_WEIGHT: return SHADER_TYPE_KFG_SMAA_WEIGHT;
+			case KFG_SHADER_SMAA_BLEND:  return SHADER_TYPE_KFG_SMAA_BLEND;
 			case KFG_SHADER_WARP:
 			default:                return SHADER_TYPE_KFG_WARP;
 		}
@@ -470,6 +585,14 @@ namespace kfg
 
 	static void ReleaseImages( State_t &s )
 	{
+
+        s.filteredAt=-2;
+        s.lastFiltered=false;
+        s.cachedSurface=nullptr;
+        s.cachedInput=nullptr;
+        s.srHistoryFrames=0;
+        s.srCascadeActive=false;
+        s.pSrInverseOutput=nullptr;
 		for ( Frame_t &f : s.frames )
 			f = Frame_t{};
 		s.pOutput[ 0 ] = s.pOutput[ 1 ] = nullptr;
@@ -657,7 +780,7 @@ namespace kfg
 		while ( !s.pendingQueries.empty() )
 		{
 			const auto [uSlot,prediction,current] = s.pendingQueries.front();
-			// {value, available} for generation start and end.
+			// {value, available} for six ordered spatial/FG boundaries.
 			uint64_t ulResults[ 2 * k_uTimingQueries ] = {};
 			VkResult res = g_device.vk.GetQueryPoolResults( g_device.device(), s.queryPool, uSlot * k_uTimingQueries, k_uTimingQueries,
 				sizeof( ulResults ), ulResults, 2 * sizeof( uint64_t ), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT );
@@ -671,17 +794,40 @@ namespace kfg
             for (uint32_t i=0; i<k_uTimingQueries; ++i)
                 if (!ulResults[2*i+1]) return;
 			s.pendingQueries.pop_front();
-			const uint64_t ulTicks = ( ulResults[ 2 ] - ulResults[ 0 ] ) & s.ulValidMask;
+			const uint64_t ulTicks = ( ulResults[ 10 ] - ulResults[ 0 ] ) & s.ulValidMask;
 			const double flUs = double( ulTicks ) * s.flPeriodNs / 1000.0;
-			if (prediction) {
-                ++s.predictedSamples;
-                s.predictedUsSum += flUs;
-                s.predictedUsLast = flUs;
-                s.forecast.cost(current,flUs,s.ulGridPeriod);
-                if(!current)s.warpBudget.sample(flUs);
-                s.forecast.warpSample(flUs,s.ulGridPeriod);
+			const double flPostUs = double( ( ulResults[ 10 ] - ulResults[ 2 ] ) & s.ulValidMask ) * s.flPeriodNs / 1000.0;
+			if ( flPostUs > 0.5 )
+			{
+				s.flPostUsLast = flPostUs;
+				s.flPostUsSum += flPostUs;
+				s.ulPostSamples++;
+			}
+            // Timing is observational. Never substitute a different SR model
+            // because the user-selected model exceeded the GPU budget.
+            if (s.srQueryEpoch[uSlot]==s.srModelEpoch) {
+                auto elapsed=[&](unsigned a,unsigned b) {
+                    return double((ulResults[2*b]-ulResults[2*a]) & s.ulValidMask)*s.flPeriodNs/1000.0;
+                };
+                auto mask=s.spatialQueryMask[uSlot];
+                if(mask&1) s.srUs=elapsed(2,3);
+                if(mask&2) s.focusUs=elapsed(3,4);
+                if(mask&8) s.focusUs=elapsed(1,2);
+                if(mask&4) s.bladeUs=elapsed(4,5);
+                s.srGpuOverBudget=flUs>double(cv_kfg_budget_us.Get()) || flPostUs>900.0;
             }
-            s.flGpuUsLast = flUs;
+            s.spatialQueryMask[uSlot]=0;
+			if (prediction) {
+                // Adapt the warp using only generation time. Spatial costs have their own counters.
+                const double generationUs=double((ulResults[2]-ulResults[0])&s.ulValidMask)*s.flPeriodNs/1000.;
+                ++s.predictedSamples;
+                s.predictedUsSum += generationUs;
+                s.predictedUsLast = generationUs;
+                s.forecast.cost(current,generationUs,s.ulGridPeriod);
+                if(!current)s.warpBudget.sample(generationUs);
+                s.forecast.warpSample(generationUs,s.ulGridPeriod);
+            }
+			s.flGpuUsLast = flUs;
 			s.flGpuUsMax = std::max( s.flGpuUsMax, flUs );
 			s.flGpuUsSum += flUs;
 			s.ulGpuSamples++;
@@ -697,6 +843,7 @@ namespace kfg
 		State_t *s;
 		gamescope::Rc<CVulkanTexture> pSourceColor;  // KFG_ROLE_COLOR of the frame being copied
 		uint32_t uOutput;
+		CVulkanTexture *pPostIn = nullptr;  // KFG_ROLE_POST_IN: what this vblank shows before filters
 	};
 
 	static CVulkanTexture *ResolveRef( Resolve_t &r, kfg_image_ref ref )
@@ -711,6 +858,12 @@ namespace kfg
 			case KFG_ROLE_SELECT: return nullptr; // interpolation scratch is never allocated
 			case KFG_ROLE_PAIR_SELECT: return s.frames[ ref.ring ].pPairSelect.get();
 			case KFG_ROLE_OUTPUT: return s.pOutput[ r.uOutput ].get();
+			case KFG_ROLE_POST_IN:      return r.pPostIn;
+			case KFG_ROLE_POST:         return s.pPost[ ref.ring & 1 ].get();
+			case KFG_ROLE_SMAA_EDGES:   return s.pSmaaEdges.get();
+			case KFG_ROLE_SMAA_WEIGHTS: return s.pSmaaWeights.get();
+			case KFG_ROLE_SMAA_AREA:    return s.pSmaaArea.get();
+			case KFG_ROLE_SMAA_SEARCH:  return s.pSmaaSearch.get();
 			default:              return nullptr;
 		}
 	}
@@ -793,6 +946,348 @@ namespace kfg
 			0, 1, &barrier, 0, nullptr, 0, nullptr );
 	}
 
+	// ---------------------------------------------------------------- post filters
+
+	// Parses kfg_post when it changed. A bad string turns the filters off and is reported.
+	static void PostUpdateConfig( State_t &s )
+	{
+		const std::string sSpec = CvarCopy( g_sPost );
+		if ( sSpec == s.sPostSpec )
+			return;
+		const bool bWasAfter = kfg_post_after_generation( &s.post );
+        const bool bWasActive = kfg_post_active(&s.post);
+		s.sPostSpec = sSpec;
+        s.filteredAt = -2;
+        s.cachedSurface = nullptr;
+        s.cachedInput = nullptr;
+		char szErr[ 128 ];
+		if ( kfg_post_parse( sSpec.c_str(), &s.post, szErr, sizeof( szErr ) ) != 0 )
+		{
+			s.sPostError = szErr;
+			kfg_log.errorf( "kfg_post \"%s\": %s; filters off", sSpec.c_str(), szErr );
+		}
+		else
+		{
+			s.sPostError.clear();
+			kfg_log.infof( "filters: %s", sSpec.empty() ? "off" : sSpec.c_str() );
+		}
+        if (KfgPrefilterHistoryChanged(bWasActive, bWasAfter,
+                kfg_post_active(&s.post), kfg_post_after_generation(&s.post)))
+            ResetHistory(s, "post input configuration changed");
+        // No subsequent plan can reference these targets while SMAA is off.
+        // Submitted command buffers retain their own texture references.
+        if (s.post.aa != KFG_AA_SMAA)
+            s.pSmaaEdges = s.pSmaaWeights = nullptr;
+		s.pszFocusStatus = kfg_post_after_generation( &s.post ) ? "waiting" : "off";
+		if ( !kfg_post_active( &s.post ) )
+		{
+			// Off: free the images (the SMAA tables are small and stay).
+			s.pPost[ 0 ] = s.pPost[ 1 ] = nullptr;
+			s.pSmaaEdges = s.pSmaaWeights = nullptr;
+			s.uPostWidth = s.uPostHeight = 0;
+		}
+	}
+
+	static bool EnsurePostImages( State_t &s, uint32_t uWidth, uint32_t uHeight, bool bSmaa, bool secondTarget, int nTransfer )
+	{
+		if ( s.uPostWidth != uWidth || s.uPostHeight != uHeight || !s.pPost[ 0 ] || s.nPostTransfer != nTransfer )
+		{
+			s.pSmaaEdges = s.pSmaaWeights = nullptr;
+			s.nPostTransfer = nTransfer;
+			s.pPost[ 0 ] = CreateImage( uWidth, uHeight, kfg_color_format( nTransfer ) );
+			s.pPost[ 1 ] = nullptr;
+			if ( !s.pPost[ 0 ] )
+			{
+				s.pPost[ 0 ] = s.pPost[ 1 ] = nullptr;
+				s.uPostWidth = s.uPostHeight = 0;
+				return false;
+			}
+			s.uPostWidth = uWidth;
+			s.uPostHeight = uHeight;
+		}
+		if ( secondTarget && !s.pPost[ 1 ] )
+		{
+			s.pPost[ 1 ] = CreateImage( uWidth, uHeight, kfg_color_format( nTransfer ) );
+			if ( !s.pPost[ 1 ] )
+				return false;
+		}
+		else if ( !secondTarget )
+			s.pPost[ 1 ] = nullptr;
+		if ( !bSmaa )
+			return true;
+		if ( !s.pSmaaEdges || !s.pSmaaWeights )
+		{
+			s.pSmaaEdges = CreateImage( uWidth, uHeight, KFG_FORMAT_RGBA8 );
+			s.pSmaaWeights = CreateImage( uWidth, uHeight, KFG_FORMAT_RGBA8 );
+			if ( !s.pSmaaEdges || !s.pSmaaWeights ) {
+				s.pSmaaEdges = s.pSmaaWeights = nullptr;
+				return false;
+			}
+		}
+		if ( !s.pSmaaArea )
+		{
+			CVulkanTexture::createFlags flags;
+			flags.bSampled = true;
+			flags.bTransferDst = true;
+			gamescope::OwningRc<CVulkanTexture> pArea = new CVulkanTexture();
+			gamescope::OwningRc<CVulkanTexture> pSearch = new CVulkanTexture();
+			if ( pArea->BInit( KFG_SMAA_AREA_W, KFG_SMAA_AREA_H, 1u, DRM_FORMAT_ABGR8888, flags ) &&
+				pSearch->BInit( KFG_SMAA_SEARCH_W, KFG_SMAA_SEARCH_H, 1u, DRM_FORMAT_R8, flags ) )
+			{
+				s.pSmaaArea = std::move( pArea );
+				s.pSmaaSearch = std::move( pSearch );
+				s.bSmaaUploaded = false;
+			}
+		}
+		return s.pSmaaEdges && s.pSmaaWeights && s.pSmaaArea && s.pSmaaSearch;
+	}
+
+	static void RecordSmaaUpload( CVulkanCmdBuffer *pCmd, State_t &s )
+	{
+		if ( s.bSmaaUploaded )
+			return;
+		const uint32_t uAreaBytes = KFG_SMAA_AREA_W * KFG_SMAA_AREA_H * 4u;
+		auto [ pArea, uAreaOffset ] = g_device.uploadBufferData( uAreaBytes );
+		kfg_smaa_area_rgba8( static_cast<uint8_t *>( pArea ) );
+		pCmd->copyBufferToImage( g_device.uploadBuffer(), uAreaOffset, 0, s.pSmaaArea.get() );
+		const uint32_t uSearchBytes = KFG_SMAA_SEARCH_W * KFG_SMAA_SEARCH_H;
+		auto [ pSearch, uSearchOffset ] = g_device.uploadBufferData( uSearchBytes );
+		memcpy( pSearch, kfg_smaa_search_r8(), uSearchBytes );
+		pCmd->copyBufferToImage( g_device.uploadBuffer(), uSearchOffset, 0, s.pSmaaSearch.get() );
+		s.bSmaaUploaded = true;
+	}
+
+	// Filters layer 0 (the real or generated frame of this vblank) into the post images and
+	// shows the result instead. Runs after generation, so the HUD and overlays (other
+	// layers) and the motion analysis (ring frames) never see filtered pixels.
+	// What of the filters runs on a frame of this transfer. The filters work on code values in
+	// 0..1. HDR10 PQ code values are perceptual like sRGB ones, so sharpening, antialiasing and
+	// the finish effects (vignette, grain, chromatic aberration) work on them; the colour
+	// looks are SDR grades and would wreck HDR colour and brightness, so they are left out.
+	// scRGB is linear with values above 1.0: no filter is made for it, shown unfiltered.
+	static kfg_post_cfg PostFor( const kfg_post_cfg &cfg, int nTransfer )
+	{
+		return kfg_post_for_transfer( cfg, nTransfer );
+	}
+
+	// Filters on layer 0. With pInto the result is copied there (a ring frame: the game's own
+	// frame filtered once, before generation) instead of replacing layer 0; false when the
+	// filters are off for this frame.
+	static bool RecordPost( CVulkanCmdBuffer *pCmd, State_t &s, FrameInfo_t::Layer_t &layer0, CVulkanTexture *pInto = nullptr )
+	{
+		const uint32_t uWidth = layer0.tex->width(), uHeight = layer0.tex->height();
+		const int nTransfer = SourceTransfer( layer0 );
+		kfg_post_cfg post = PostFor( s.post, nTransfer );
+		s.bPostLimited = nTransfer != KFG_TRANSFER_SDR &&
+			( post.grade != s.post.grade || post.sharpen != s.post.sharpen || post.aa != s.post.aa || post.finish != s.post.finish );
+		if ( !kfg_post_active( &post ) )
+		{
+			s.ulPostSkipped++;
+			return false;
+		}
+		// Film grain moves with time, like SweetFX's Timer * 0.0022337 (Timer in ms).
+		const double flMs = double( get_time_in_nanos() ) / 1e6;
+		const float flPhase = float( std::fmod( flMs * 0.0022337, 1.0 ) );
+		kfg_plan plan;
+		const int nRing = kfg_plan_post( &plan, uWidth, uHeight, &post, flPhase );
+		if ( nRing < 0 )
+			return false;
+		if ( !EnsurePostImages( s, uWidth, uHeight, post.aa == KFG_AA_SMAA, kfg_post_uses_second_target( &plan ), nTransfer ) )
+		{
+			s.ulPostSkipped++;
+			s.pszLastProblem = "post_allocation_failed";
+			if ( kfg_post_after_generation( &post ) ) s.pszFocusStatus = "allocation_failed";
+			return false;
+		}
+		if ( post.aa == KFG_AA_SMAA )
+			RecordSmaaUpload( pCmd, s );
+		RecordHistoryBarrier( pCmd );  // the post images were last written by the previous composite
+		Resolve_t r = { &s, nullptr, s.uNextOutput, layer0.tex.get() };
+		RecordPlan( pCmd, plan, r );
+		if ( pInto )
+			RecordCopy( pCmd, s.pPost[ nRing ].get(), pInto );
+		else
+			layer0.tex = s.pPost[ nRing ].get();
+		s.ulPostFrames++;
+		if ( kfg_post_after_generation( &post ) ) {
+			s.ulFocusFrames++;
+            s.lastFocusNs = get_time_in_nanos();
+            s.lastFocusApp = s.uPaintAppID;
+			s.pszFocusStatus = "processing";
+		}
+		return true;
+	}
+
+
+    // Bind the SDR source for the spatial reconstruction and terminal texture pass.
+    static void SrBind( CVulkanCmdBuffer *cmd, uint32_t slot, gamescope::Rc<CVulkanTexture> tex, bool nearest=false )
+    {
+        cmd->bindTexture(slot,std::move(tex));
+        cmd->setTextureSrgb(slot,true);
+        cmd->setSamplerNearest(slot,nearest);
+        cmd->setSamplerUnnormalized(slot,false);
+    }
+
+    static bool RecordBlade(CVulkanCmdBuffer *cmd, State_t &s, FrameInfo_t::Layer_t &layer,
+                            bool phaseAligned, bool focused)
+    {
+        const uint32_t w=layer.tex->width(), h=layer.tex->height();
+        if (!s.bladeOutput || s.bladeOutput->width()!=w || s.bladeOutput->height()!=h)
+            s.bladeOutput=CreateImage(w,h,KFG_FORMAT_RGBA8);
+        if (!s.bladeOutput) { s.bladePathReason="allocation_failed"; return false; }
+        // Synchronize reads of the immediately preceding SR/Focus output, and
+        // previous writes to the reusable Blade target across submissions.
+        RecordHistoryBarrier(cmd);
+        kfg_params p={};
+        p.dst_size[0]=p.src_size[0]=w;
+        p.dst_size[1]=p.src_size[1]=h;
+        p.level=7;
+        p.flags=(phaseAligned ? 1 : 0) | (focused ? 2 : 0);
+        cmd->bindPipeline(g_device.pipeline(SHADER_TYPE_KFG_POST));
+        SrBind(cmd,0,layer.tex,true);
+        for(uint32_t slot=1;slot<KFG_MAX_SLOTS;slot++) cmd->bindTexture(slot,nullptr);
+        cmd->bindTarget(s.bladeOutput.get());
+        UploadParams(cmd,p);
+        cmd->dispatch(kfg_div_up(w,8),kfg_div_up(h,8));
+        layer.tex=s.bladeOutput.get();
+        ++s.bladeFrames;
+        s.bladePathReason="active";
+        s.lastBladeNs = get_time_in_nanos();
+        s.lastBladeApp = s.uPaintAppID;
+        s.bladeRecorded=true;
+        s.bladePhase=phaseAligned;
+        s.bladeWithFocus=focused;
+        return true;
+    }
+
+    static bool CanSrCascade(State_t &s, const FrameInfo_t::Layer_t &layer)
+    {
+        if(!s.srSelected) return false;
+        if(!layer.tex||layer.tex->width()!=1024||layer.tex->height()!=640||
+           layer.filter!=GamescopeUpscaleFilter::KEDAVRA||
+           std::abs(layer.offset.x)>0.0001f||std::abs(layer.offset.y)>0.0001f||
+           layer.opacity<0.999f||SourceTransfer(layer)!=KFG_TRANSFER_SDR) {
+            s.srPathReason="unsupported_layer";
+            return false;
+        }
+        // Unsupported timestamps are not a reason to disable reconstruction.
+        if(!s.pSrInverseOutput) s.pSrInverseOutput=CreateImage(1280,800,KFG_FORMAT_RGBA8);
+        if(!s.pSrInverseOutput) s.srPathReason="allocation_failed";
+        return bool(s.pSrInverseOutput);
+    }
+
+    static void RecordSrCascade(CVulkanCmdBuffer *pCmd, State_t &s, FrameInfo_t::Layer_t &layer)
+    {
+        RecordHistoryBarrier(pCmd);
+        kfg_params p={};
+        p.dst_size[0]=1280;p.dst_size[1]=800;
+        p.src_size[0]=1024;p.src_size[1]=640;
+        p.level=9;p.flags=3|(2<<8);
+        pCmd->bindPipeline(g_device.pipeline(SHADER_TYPE_KFG_SEP6));
+        SrBind(pCmd,0,layer.tex,true);
+        for(uint32_t k=1;k<KFG_MAX_SLOTS;k++) pCmd->bindTexture(k,nullptr);
+        pCmd->bindTarget(s.pSrInverseOutput.get());
+        UploadParams(pCmd,p);pCmd->dispatch(128,40);
+        layer.tex=s.pSrInverseOutput.get();
+        layer.scale={1.0f,1.0f};layer.filter=GamescopeUpscaleFilter::LINEAR;
+        s.srCascadeActive=true;s.srCascadeFrames++;
+        ++s.srReconstructionFrames;
+        s.srPathReason="active";
+        s.lastSrNs = get_time_in_nanos();
+        s.lastSrApp = s.uPaintAppID;
+        // PG.3 texture refinement is not Kedavra Focus; only RecordPost counts Focus.
+    }
+
+	// JSON string content: quotes, backslashes and control characters become '?'.
+	static std::string JsonSafe( const std::string &str )
+	{
+		std::string out = str;
+		for ( char &c : out )
+		{
+			if ( c == '"' || c == '\\' || static_cast<unsigned char>( c ) < 0x20 )
+				c = '?';
+		}
+		return out;
+	}
+
+	// ---------------------------------------------------------------- trace and status
+
+	static void WriteTraceRow( FILE *pFile, const TraceRow_t &row )
+	{
+		const kfg_decision &d = row.decision;
+		const char *pszKind = row.cutRepeat ? "repeat" : (row.bBypass || row.unverified) ? "unverified" : kfg_show_name( d.show );
+		const char *pszReason = row.bBypass ? "bypass" : row.cutRepeat ? "scene_cut" : row.unverified ? "unverified" : kfg_reason_name( d.reason );
+		fprintf( pFile, "%" PRId64 ",%" PRIu64 ",%s,%" PRIu64 ",%" PRIu64 ",%u,%u,%" PRId64 ",%" PRId64 ",%s,%s,%" PRIu64 ",%u,0,%d,%.3f\n",
+			row.nVBlank, row.ulFlipNs, pszKind, d.src_a, d.src_b, d.phase_num, d.phase_den, d.content, d.delay,
+			pszReason, kfg_state_name( d.state ), row.ulRefreshNs, row.uMultiplier, d.skipped ? 1 : 0,
+			double( d.pos ) / KFG_SCHED_SUB );
+	}
+
+	static void TraceWriterMain()
+	{
+		FILE *pFile = nullptr;
+		std::string sOpen;
+		std::vector<TraceRow_t> rows;
+		for ( ;; )
+		{
+			{
+				std::unique_lock lock( g_TraceMutex );
+				g_TraceWake.wait_for( lock, std::chrono::milliseconds( 100 ) );
+				rows.clear();
+				rows.swap( g_Flipped );
+			}
+
+			const std::string sPath = CvarCopy( g_sTracePath );
+			if ( sPath != sOpen )
+			{
+				// Stop recording first, so no rows for the old file arrive after it is closed.
+				g_bTraceOn.store( false, std::memory_order_relaxed );
+				if ( pFile )
+				{
+					for ( const TraceRow_t &row : rows )
+						WriteTraceRow( pFile, row );
+					rows.clear();
+					fclose( pFile );
+					kfg_log.infof( "trace: closed %s", sOpen.c_str() );
+				}
+				pFile = nullptr;
+				sOpen = sPath;
+				if ( !sPath.empty() )
+				{
+					pFile = fopen( sPath.c_str(), "w" );
+					if ( pFile )
+					{
+						fprintf( pFile, "vblank,flip_ns,kind,src_a,src_b,phase_num,phase_den,content,delay,reason,state,refresh_ns,mult,compose_late,skipped,pos\n" );
+						kfg_log.infof( "trace: %s", sPath.c_str() );
+					}
+					else
+						kfg_log.errorf( "trace: cannot open %s", sPath.c_str() );
+				}
+				{
+					std::scoped_lock lock( g_TraceMutex );
+					g_sTraceOpen = pFile ? sOpen : std::string();
+					g_Flipped.clear();
+				}
+				g_bTraceOn.store( pFile != nullptr, std::memory_order_relaxed );
+				continue;
+			}
+			if ( !pFile || rows.empty() )
+				continue;
+			for ( const TraceRow_t &row : rows )
+				WriteTraceRow( pFile, row );
+			fflush( pFile );
+		}
+	}
+
+	static void StartTraceWriter()
+	{
+		static std::once_flag s_once;
+		std::call_once( s_once, []
+		{
+			std::thread( TraceWriterMain ).detach();
+		} );
+	}
+
 	static void WriteStatus( State_t &s, uint64_t ulNow )
 	{
 		if ( ulNow - s.ulLastStatusNs < 1'000'000'000ull )
@@ -812,14 +1307,14 @@ namespace kfg
 		if ( !f )
 			return;
 		const kfg_sched &q = s.sched;
-
+		std::string sTrace;
         VectorFlips vf;
         uint64_t flips, realFlips, genFlips, repeatFlips, unknownFlips, missedFlips, unevenFlips, cutFlips, onTime, displayNs;
 		{
 			std::scoped_lock lock( g_TraceMutex );
-
+			sTrace = g_sTraceOpen;
+            vf = vectorFlips;
             flips = g_ulFlips.load(std::memory_order_relaxed);
-            vf=vectorFlips;
             realFlips=flipReal.load(); genFlips=flipGen.load(); repeatFlips=flipRepeat.load();
             unknownFlips=flipUnknown.load(); missedFlips=flipMissed.load();
             unevenFlips=flipUneven.load(); cutFlips=flipCut.load();
@@ -829,18 +1324,20 @@ namespace kfg
 		if ( s.uWidth )
 			kfg_analysis_size( s.uWidth, s.uHeight, asz );
 		fprintf( f,
-			" {\"lite_capable\":true,\"engine\":\"kedavra-gamescope\",\"version\":1,\"time_ns\":%" PRIu64 ",\"multiplier\":%u,\"state\":\"%s\","
+			" {\"sr_capable\":true,\"sr_managed_app\":%u,\"sr_virtual_width\":%d,\"sr_virtual_height\":%d,\"sr_selected\":%s,\"sr_cascade_active\":%s,\"sr_cascade_frames\":%" PRIu64 ",\"sr_history_frames\":%u,\"sr_gpu_limited\":%s,\"sr_cache_builds\":%" PRIu64 ",\"sr_width\":%u,\"sr_height\":%u,\"sr_output_width\":%u,\"sr_output_height\":%u,\"engine\":\"kedavra-gamescope\",\"version\":1,\"time_ns\":%" PRIu64 ",\"multiplier\":%u,\"state\":\"%s\","
 			"\"refresh_ns\":%" PRIu64 ",\"width\":%u,\"height\":%u,"
 			"\"paints\":%" PRIu64 ",\"applied\":%" PRIu64 ",\"bypass\":%" PRIu64 ",\"ring_miss\":%" PRIu64 ",\"unsupported\":%" PRIu64 ","
 			"\"sources\":%" PRIu64 ",\"real\":%" PRIu64 ",\"gen\":%" PRIu64 ",\"repeat\":%" PRIu64 ",\"skip\":%" PRIu64 ",\"resync\":%" PRIu64 ",\"degrade\":%" PRIu64 ",\"catchup\":%" PRIu64 ","
 			"\"gpu_us_last\":%.1f,\"gpu_us_max\":%.1f,\"gpu_us_avg\":%.1f,\"over_budget\":%" PRIu64 ",\"timestamps\":%s,"
 			"\"flips\":%" PRIu64 ",\"base_fps\":%d,\"unsupported_format\":%d,\"unsupported_colorspace\":%d,\"last_source_ns\":%" PRIu64 ",\"auto\":%s,\"auto_switches\":%" PRIu64 ",\"source_late\":%" PRIu64 ",\"cap_fps\":%d,\"steam_ui\":%s,\"app_id\":%u,"
-			"\"last_problem\":\"%s\","
+			"\"last_problem\":\"%s\",\"trace\":\"%s\","
 			"\"policy\":%d,\"req_multiplier\":%d,\"req_base_fps\":%d,\"req_auto_floor\":%d,\"auto_floor\":%u,"
-			"\"gpu_analysis_us_last\":%.1f,\"gpu_analysis_us_avg\":%.1f,\"analysis_pairs\":%" PRIu64 ","
+			"\"post\":\"%s\",\"post_active\":%s,\"post_error\":\"%s\",\"post_frames\":%" PRIu64 ",\"post_skipped\":%" PRIu64 ","
+			"\"gpu_post_us_last\":%.1f,\"gpu_post_us_avg\":%.1f,\"gpu_analysis_us_last\":%.1f,\"gpu_analysis_us_avg\":%.1f,\"analysis_pairs\":%" PRIu64 ","
 			"\"analysis_before_wait\":%" PRIu64 ",\"analysis_after_present\":%" PRIu64 ",\"analysis_head_start_us_avg\":%.1f,"
-			"\"hdr_enabled\":%s,\"transfer\":\"%s\","
-			"\"analysis_width\":%u,\"analysis_height\":%u,\"vrr_held\":%s,\"output_height\":%u",
+			"\"hdr_enabled\":%s,\"transfer\":\"%s\",\"post_hdr_limited\":%s,"
+			"\"analysis_width\":%u,\"analysis_height\":%u,\"vrr_held\":%s,\"output_height\":%u,\"focus_status\":\"%s\",\"focus_frames\":%" PRIu64 "}\n",
+			s.srManagedApp, s.srVirtualWidth, s.srVirtualHeight, s.srSelected ? "true" : "false", (s.srSelected && s.srCascadeActive) ? "true" : "false", s.srCascadeFrames, s.srHistoryFrames, "false", s.srCacheBuilds, s.srWidth, s.srHeight, s.srOutputWidth, s.srOutputHeight,
 			ulNow, s.uMultiplier, s.bInit ? kfg_state_name( q.state ) : "off",
 			s.observedRefreshNs, s.uWidth, s.uHeight,
 			s.ulPaints, s.ulApplied, s.ulBypass, s.ulRingMiss, s.ulUnsupported,
@@ -850,14 +1347,24 @@ namespace kfg
 			flips, ManualBaseFPS( RefreshHz() ), s.nLayer0Format, s.nLayer0Colorspace, s.ulLastSourceNs,
 			s.bAutoInit ? "true" : "false", s.autoc.n_switch, s.autoc.lates,
 			s.ulGridPeriod ? SourceCapFPS( int( std::llround( 1e9 / double( s.ulGridPeriod ) ) ) ) : 0,
-			s.bSteamUI ? "true" : "false", s.uPaintAppID, s.pszLastProblem,
+			s.bSteamUI ? "true" : "false", s.uPaintAppID, s.pszLastProblem, JsonSafe( sTrace ).c_str(),
 			cv_kfg_policy.Get(), cv_kfg_multiplier.Get(), cv_kfg_base_fps.Get(), cv_kfg_auto_floor.Get(),
 			s.bAutoInit ? s.autoc.levels[0] : 0u,
+			JsonSafe( s.sPostSpec ).c_str(), kfg_post_active( &s.post ) ? "true" : "false", JsonSafe( s.sPostError ).c_str(),
+			s.ulPostFrames, s.ulPostSkipped,
+			s.flPostUsLast, s.ulPostSamples ? s.flPostUsSum / double( s.ulPostSamples ) : 0.0,
 			s.flAnalysisUsLast, s.ulAnalysisPairs ? s.flAnalysisUsSum / double( s.ulAnalysisPairs ) : 0.0, s.ulAnalysisPairs,
 			s.analysisWindow.early, s.analysisWindow.fallback,
 			s.analysisWindow.early ? double( s.analysisWindow.elapsedNs ) / ( 1000.0 * s.analysisWindow.early ) : 0.0,
-			cv_kfg_hdr ? "true" : "false", kfg_transfer_names[ s.nTransfer ],
-			asz[ 0 ], asz[ 1 ], s.bVRRHeld ? "true" : "false", g_Hud.uOutputHeight );
+			cv_kfg_hdr ? "true" : "false", kfg_transfer_names[ s.nTransfer ], s.bPostLimited ? "true" : "false",
+			asz[ 0 ], asz[ 1 ], s.bVRRHeld ? "true" : "false", g_Hud.uOutputHeight, s.pszFocusStatus, s.ulFocusFrames );
+        // Extend the JSON object just written, replacing its final closing brace.
+        fseek(f, -2, SEEK_CUR);
+        uint64_t inputSeq; uint32_t inputAction;
+        hud_input::event(inputSeq, inputAction);
+        fprintf(f, ",\"hud_input_version\":1,\"hud_event_seq\":%" PRIu64 ",\"hud_event\":%u}\n", inputSeq, inputAction);
+        fseek(f, -2, SEEK_CUR);
+        fprintf(f, ",\"filtered_reuse\":%" PRIu64, s.filteredReuse);
         fprintf(f, ",\"flip_real\":%" PRIu64 ",\"flip_gen\":%" PRIu64 ",\"flip_repeat\":%" PRIu64 ",\"flip_unknown\":%" PRIu64 ",\"flip_missed\":%" PRIu64 ",\"flip_uneven\":%" PRIu64 ",\"flip_cut\":%" PRIu64,
             realFlips,genFlips,repeatFlips,unknownFlips,missedFlips,unevenFlips,cutFlips);
         fprintf(f,",\"flip_ontime\":%" PRIu64 ",\"flip_ns\":%" PRIu64,onTime,displayNs);
@@ -899,7 +1406,21 @@ namespace kfg
             "\"input_pairs\":%u,\"input_retimed\":%" PRIu64 ",\"input_braked\":%" PRIu64,
             s.intent.turns,KfgPad::label(s.pad.status),
             int(100*s.intent.use.confidence),s.intent.trained,s.intent.retimed,s.intent.braked);
-        fprintf(f, "}\n");
+        const bool srLive=s.srSelected && s.srCascadeActive && s.lastSrApp==s.uPaintAppID &&
+            s.lastSrNs && ulNow-s.lastSrNs<250000000;
+        fprintf(f, ",\"sr_active\":%s,\"focus_active\":%s",
+            srLive ? "true" : "false",
+            kfg_post_after_generation(&s.post) && s.lastFocusApp == s.uPaintAppID && s.lastFocusNs && ulNow - s.lastFocusNs < 250000000 ? "true" : "false");
+        fprintf(f, ",\"blade_active\":%s,\"blade_path_reason\":\"%s\",\"blade_applied\":%s", cv_kfg_blade.Get() && s.bladeRequested && s.bladePresented && s.lastBladeApp == s.uPaintAppID && s.lastBladeNs && ulNow - s.lastBladeNs < 250000000 ? "true" : "false", s.bladePathReason, s.bladeRequested?"true":"false");
+        fprintf(f, ",\"blade_presented_frames\":%" PRIu64 ",\"blade_phase\":%s,\"blade_with_focus\":%s", s.bladePresentedFrames,s.bladePhase?"true":"false",s.bladeWithFocus?"true":"false");
+        fprintf(f, ",\"sr_single_capable\":true,\"sr_model_active\":\"%s\",\"sr_path_reason\":\"%s\",\"sr_reconstruction_frames\":%" PRIu64 ",\"sr_gpu_over_budget\":%s",
+            srLive?"sep6":"none",s.srPathReason,s.srReconstructionFrames,s.srGpuOverBudget?"true":"false");
+        fprintf(f, ",\"gpu_sr_us_last\":%.3f,\"gpu_focus_chain_us_last\":%.3f,\"gpu_blade_us_last\":%.3f",
+            s.srUs,s.focusUs,s.bladeUs);
+        fprintf(f, ",\"blade_capable\":true,\"blade_enabled\":%s,\"blade_frames\":%" PRIu64 ",\"native_frame_ms\":[", cv_kfg_blade.Get()?"true":"false", s.bladeFrames);
+        for (size_t i=0; i<s.nativeFrameMs.size(); ++i) fprintf(f, "%s%.4f", i?",":"", s.nativeFrameMs[i]);
+        fprintf(f, "]}\n");
+        s.nativeFrameMs.clear();
 		fclose( f );
 		rename( sTmp.c_str(), sPath.c_str() );
 	}
@@ -958,21 +1479,54 @@ namespace kfg
 
 	bool WantsEveryVBlank()
 	{
-		return RequestedMultiplier() > 1 || (g_State.bInit && g_State.sched.state != KFG_STATE_OFF);
-	}
-	bool WantsComposite()
-	{
-		return WantsEveryVBlank() || (!g_State.bSteamUI && g_Hud.bVisible && g_Hud.bUpload);
+        const auto sr=SuperResolutionRequest();
+        // Force one repaint on a model/lease transition, including FG OFF.
+		return RequestedMultiplier() > 1 || ( g_State.bInit && g_State.sched.state != KFG_STATE_OFF ) ||
+            sr.app != g_State.srModelApp || cv_kfg_blade.Get() != g_State.bladeRequested;
 	}
 
-	void OnPaint( FrameInfo_t *pFrameInfo, uint64_t ulBaseCommitID, uint64_t ulBaseSignalNs, uint32_t uAppID, uint64_t ulTargetVBlankNs, uint64_t ulRefreshCycleNs )
+	bool WantsComposite()
+	{
+		return WantsEveryVBlank() || ( !g_State.bSteamUI &&
+			( g_State.srSelected || g_State.bladePending || kfg_post_active( &g_State.post ) || ( g_Hud.bVisible && g_Hud.bUpload ) ) );
+	}
+
+	void OnPaint( FrameInfo_t *pFrameInfo, uint64_t ulBaseCommitID, uint64_t ulBaseSignalNs, uint32_t uAppID, uint64_t ulTargetVBlankNs, uint64_t ulRefreshCycleNs, uint32_t outputWidth, uint32_t outputHeight, uint32_t managedApp, int virtualWidth, int virtualHeight )
 	{
 		State_t &s = g_State;
 		const uint64_t ulNow = get_time_in_nanos();
 		s.bPending = false;
 		s.bApplied = false;
 		s.bGenerateRecorded = false;
+		s.bPostPending = false;
         s.cutRepeat = s.unverified = s.checkChange = false;
+        s.bladePending=false;
+        s.bladeRecorded=false;
+        const bool blade=cv_kfg_blade.Get();
+        if (blade != s.bladeRequested) {
+            // A standalone Blade toggle must schedule a new composite even
+            // when FG and SR are off and the source is held.
+            s.bladeRequested=blade;
+            s.bladePresented=false;
+            s.lastBladeNs=0;
+            s.bladeUs=-1;
+            s.filteredAt=-2;
+            s.cachedSurface=nullptr;
+            s.cachedInput=nullptr;
+            ++s.srModelEpoch;
+        }
+        s.bladePathReason=blade?"waiting_surface":"off";
+        if(!blade) {
+            s.bladeOutput=nullptr;
+            if (s.cachedBlade) {
+                s.filteredAt = -2;
+                s.cachedSurface = nullptr;
+                s.cachedInput = nullptr;
+                s.cachedBlade = false;
+            }
+        }
+		s.bPostApplied = false;
+		PostUpdateConfig( s );
 
 		// Generation needs a fixed vblank grid. Adaptive sync stays off for as long as a
 		// generation mode is selected, not per game or menu: each switch is a modeset (a black
@@ -981,6 +1535,52 @@ namespace kfg
 		if ( s.bVRRHeld )
 			pFrameInfo->allowVRR = false;
 
+		StartTraceWriter();
+		s.srManagedApp = managedApp; s.srVirtualWidth = virtualWidth; s.srVirtualHeight = virtualHeight;
+		s.srSelected = false;
+		s.srWidth = s.srHeight = 0;
+		s.srOutputWidth = outputWidth;
+		s.srOutputHeight = outputHeight;
+        const auto sr = SuperResolutionRequest();
+        if (sr.app != s.srModelApp) {
+            s.filteredAt=-2;
+            s.cachedSurface=nullptr;
+            s.cachedInput=nullptr;
+            // Release the reconstruction surface when the owning lease changes.
+            s.pSrInverseOutput=nullptr;
+            s.srModelApp=sr.app;
+            s.srCascadeActive=false;
+            s.lastSrNs=0;
+            s.lastBladeNs=0;
+            s.lastFocusNs=0;
+            ++s.srModelEpoch;
+            s.srGpuOverBudget=false;
+            s.srUs=s.focusUs=s.bladeUs=-1;
+        }
+        if (!sr.app) s.srPathReason="off";
+        else if(sr.app!=uAppID) s.srPathReason="different_app";
+        else s.srPathReason="waiting_surface";
+		if (pFrameInfo->layers.count()) {
+			auto &base = pFrameInfo->layers.get(0);
+			if (base.tex) {
+				s.srWidth = base.tex->width();
+				s.srHeight = base.tex->height();
+				// Respect other sources, aspect ratios, HDR, video and overlays.
+				// Use the compositor's actual scale and offset for the game layer.
+				s.srSelected = sr.app && sr.app == uAppID && !pFrameInfo->blurLayer0 &&
+					!pFrameInfo->bFadingOut && SourceTransfer(base) == KFG_TRANSFER_SDR &&
+					!base.isYcbcr() && s.srWidth == 1024 && s.srHeight == 640 &&
+                    outputWidth == 1280 && outputHeight == 800 &&
+                    std::abs(base.scale.x - 0.8f) < 0.0001f && std::abs(base.scale.y - 0.8f) < 0.0001f;
+				if (s.srSelected) {
+                    s.srPathReason=s.srCascadeActive?"active":"waiting_dispatch";
+					base.filter = GamescopeUpscaleFilter::KEDAVRA;
+					pFrameInfo->useFSRLayer0 = pFrameInfo->useNISLayer0 = pFrameInfo->useSGSRLayer0 = false;
+				}
+			}
+		}
+        if(!s.srSelected) s.srCascadeActive=false;
+        if (s.srSelected) pFrameInfo->bRepeatFrame=false;
 		s.uPaintAppID = uAppID;
 
 		// The game's own frame rate is counted whether generation is on or not: the HUD and
@@ -996,11 +1596,12 @@ namespace kfg
 		if ( bSteamUI != s.bSteamUI )
 		{
 			s.bSteamUI = bSteamUI;
+            s.lastBladeNs = 0;
 			if ( bSteamUI )
 				ResetHistory( s, "steam ui" );
 		}
 		// Count native commits independently of generation history.
-        if (s.nativeCadence.observe(uAppID, ulBaseCommitID, ulNow, bSteamUI))
+        if (s.nativeCadence.observe(uAppID, ulBaseCommitID, ulNow, bSteamUI, s.nativeFrameMs))
             ++s.ulSources;
         s.ulLastSourceNs = s.nativeCadence.lastNs;
         s.signalNs=ulBaseSignalNs;
@@ -1015,7 +1616,54 @@ namespace kfg
                         s.forecast.slow || s.forecast.slowWarp || s.forecast.cooldown),s.uWidth,s.uHeight);
         s.pad.enable(padEnabled);
         if(!padEnabled)s.intent.clear();
-        if ( bSteamUI ) { s.beat.suspend(); return; }
+		if ( bSteamUI ) {
+            s.beat.suspend();
+            if(blade) s.bladePathReason="steam_ui";
+			if ( kfg_post_after_generation( &s.post ) ) s.pszFocusStatus = "steam_ui";
+			return;
+		}
+        if (blade) {
+            // Make the processed layer eligible for a real new composite even
+            // when the game presents a held source with frame generation off.
+            pFrameInfo->bRepeatFrame=false;
+            if (!uAppID || !pFrameInfo->layers.count()) s.bladePathReason="waiting_surface";
+            else if (pFrameInfo->blurLayer0 || pFrameInfo->bFadingOut) s.bladePathReason="transition";
+            else {
+                const auto &base=pFrameInfo->layers.get(0);
+                if (!base.tex || !SupportedSource(base)) s.bladePathReason="unsupported_source";
+                else if (SourceTransfer(base)!=KFG_TRANSFER_SDR) s.bladePathReason="hdr";
+                else if (base.opacity<.999f) s.bladePathReason="transition";
+                else if (!((base.tex->width()==1024 && base.tex->height()==640) ||
+                           (base.tex->width()==1280 && base.tex->height()==800)))
+                    s.bladePathReason="unsupported_geometry";
+                else {
+                    s.bladePending=true;
+                    s.bladePathReason="waiting_dispatch";
+                }
+            }
+        }
+		// Filters apply to the game's frames whether generation is on or not.
+		if ( kfg_post_active( &s.post ) )
+		{
+			const int nTransfer = pFrameInfo->layers.count() ? SourceTransfer( pFrameInfo->layers.get( 0 ) ) : -1;
+			const kfg_post_cfg post = PostFor( s.post, nTransfer );
+			s.bPostLimited = nTransfer != KFG_TRANSFER_SDR &&
+				( post.grade != s.post.grade || post.sharpen != s.post.sharpen || post.aa != s.post.aa || post.finish != s.post.finish );
+			s.bPostPending = nTransfer >= 0 && kfg_post_active( &post );
+			if ( kfg_post_after_generation( &s.post ) )
+			{
+				// SourceTransfer also returns -1 for HDR when kfg_hdr is off.
+				// Identify the bypass reason from our own layer metadata, not a
+				// generic post-limited flag (which includes unsupported SDR formats).
+				const bool bHdrSource = pFrameInfo->layers.count() &&
+					( pFrameInfo->layers.get( 0 ).colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ ||
+					  pFrameInfo->layers.get( 0 ).colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_SCRGB );
+				s.pszFocusStatus = bHdrSource ? "hdr_bypass" :
+					nTransfer < 0 ? "unsupported_source" : "waiting";
+			}
+			if ( !s.bPostPending )
+				s.ulPostSkipped++;  // scRGB, kfg_hdr off or an unusual format: shown unfiltered
+		}
         if(uMult==1&&!s.bInit&&s.uWidth) ReleaseImages(s);
 		if ( !s.bInit )
 		{
@@ -1327,7 +1975,11 @@ namespace kfg
             auto &cur=s.frames[s.uNextFrame];
             s.uNextFrame=(s.uNextFrame+1)%k_uRing;
             s.ulLastCommitID=s.ulPendingID;
-            RecordCopy(cmd,layer0.tex,cur.pColor.get());
+            // The ring owns the prefiltered surface. Keep post-generation Focus
+            // outside it, and never run a prefilter twice on an interpolated image.
+            cur.filtered=s.bPostPending && !kfg_post_after_generation(&s.post)
+                         && RecordPost(cmd,s,layer0,cur.pColor.get());
+            if(!cur.filtered) RecordCopy(cmd,layer0.tex,cur.pColor.get());
             cur.ulLatchNs=s.ulLastSourceNs;
             cur.ulIntervalNs=draw.analyze && cur.ulLatchNs>end->ulLatchNs?
                              cur.ulLatchNs-end->ulLatchNs:0;
@@ -1395,7 +2047,7 @@ namespace kfg
         }else if(b){
             d.show=KFG_SHOW_REAL;
             s.pLastShown=b->pColor.get();
-            if(!s.bNewSource || b->ulID!=s.ulPendingID)layer0.tex=s.pLastShown;
+            if(b->filtered || !s.bNewSource || b->ulID!=s.ulPendingID)layer0.tex=s.pLastShown;
             ++s.sched.n_real;
         }else{
             d.show=KFG_SHOW_REPEAT;
@@ -1405,6 +2057,8 @@ namespace kfg
             layer0.tex=s.pLastShown;
             ++s.sched.n_repeat;
         }
+        if(d.show!=KFG_SHOW_REPEAT) s.lastFiltered=b && b->filtered;
+        s.bShownFiltered=s.lastFiltered;
         s.bApplied=true;
         ++s.ulApplied;
     }
@@ -1412,28 +2066,121 @@ namespace kfg
 	void RecordComposite( CVulkanCmdBuffer *pCmd, FrameInfo_t *pFrameInfo )
 	{
 		State_t &s = g_State;
-		HudRecordUpload(pCmd);
-		if (!pFrameInfo->layers.count() || !s.bPending || s.bGenerateRecorded) return;
-		s.bGenerateRecorded=true;
-		auto &layer0=pFrameInfo->layers.get(0);
-		if (!SupportedSource(layer0) || layer0.tex->width()!=s.uWidth ||
-			layer0.tex->height()!=s.uHeight || SourceTransfer(layer0)!=s.nTransfer) return;
-		const bool timing=TimingInit(s);
-		if(timing) TimingDrain(s);
+		HudRecordUpload( pCmd );
+		if ( !pFrameInfo->layers.count() )
+			return;
+		const bool bGenerate = s.bPending && !s.bGenerateRecorded;
+		const bool bPost = s.bPostPending && !s.bPostApplied;
+        const bool bSr = s.srSelected && !s.bPostApplied;
+		const bool bBlade = s.bladePending && !s.bPostApplied;
+        if ( !bGenerate && !bPost && !bSr && !bBlade )
+			return;
+		s.bGenerateRecorded |= bGenerate;
+		s.bPostApplied |= bPost || bSr || bBlade;
+
+		FrameInfo_t::Layer_t &layer0 = pFrameInfo->layers.get( 0 );
+		if ( !SupportedSource( layer0 ) )
+			return;
+		const bool bSizeOk = layer0.tex->width() == s.uWidth && layer0.tex->height() == s.uHeight &&
+			SourceTransfer( layer0 ) == s.nTransfer;
+		if ( !bPost && !bSr && !bBlade && !bSizeOk )
+			return;
+
+		const bool bTiming = TimingInit( s );
+		if ( bTiming )
+			TimingDrain( s );
         if(s.analysisPool != VK_NULL_HANDLE && !s.analysisTimingFailed)
             AnalysisTimingDrain(s);
-		std::optional<uint32_t> query;
-		if(timing && !s.bQueryUnsupported && s.pendingQueries.size()<k_uTimingSlots) {
-			query=s.uNextQuery;
-			s.uNextQuery=(s.uNextQuery+1)%k_uTimingSlots;
-			g_device.vk.CmdResetQueryPool(pCmd->rawBuffer(),s.queryPool,*query*k_uTimingQueries,k_uTimingQueries);
-			g_device.vk.CmdWriteTimestamp(pCmd->rawBuffer(),VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,s.queryPool,*query*k_uTimingQueries);
-		}
         const auto count=s.reassessed;
-		RecordGenerate(pCmd,s,layer0);
-		if(query) {
-			g_device.vk.CmdWriteTimestamp(pCmd->rawBuffer(),VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,s.queryPool,*query*k_uTimingQueries+1);
-			s.pendingQueries.push_back({*query,s.bApplied && s.pending.show==KFG_SHOW_GEN,count!=s.reassessed});
+		std::optional<uint32_t> oQuery;
+		if ( bTiming && !s.bQueryUnsupported && s.pendingQueries.size() < k_uTimingSlots )
+		{
+			oQuery = s.uNextQuery;
+			s.uNextQuery = ( s.uNextQuery + 1 ) % k_uTimingSlots;
+			g_device.vk.CmdResetQueryPool( pCmd->rawBuffer(), s.queryPool, *oQuery * k_uTimingQueries, k_uTimingQueries );
+			g_device.vk.CmdWriteTimestamp( pCmd->rawBuffer(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.queryPool, *oQuery * k_uTimingQueries );
+		}
+
+		s.bShownFiltered = false;
+		if ( bGenerate && bSizeOk )
+			RecordGenerate( pCmd, s, layer0 );
+		if ( oQuery )
+			g_device.vk.CmdWriteTimestamp( pCmd->rawBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queryPool, *oQuery * k_uTimingQueries + 1 );
+		s.srCascadeActive=false;
+        const bool cascade=bSr && CanSrCascade(s,layer0);
+        // Keep the genuine Focus chain independent. Run it at output resolution
+        // after dedicated SR when requested; never silently replace it with PG.3.
+        // Other post chains keep their existing placement, and fallback keeps Focus.
+        const bool focusAfterSR = cascade && bPost && !s.bShownFiltered &&
+            kfg_post_after_generation(&s.post);
+        // A held source can reuse the previous composite for any stationary
+        // spatial stack. A warp output may be overwritten, so texture identity
+        // alone is insufficient: require an explicit hold or a known scene cut.
+        const bool cacheable = bGenerate && bSizeOk && cascade && s.pLastShown &&
+            (!bPost || focusAfterSR) && !s.post.finish;
+        auto *input = layer0.tex.get();
+        const bool held = s.pending.show == KFG_SHOW_REPEAT || s.cutRepeat;
+        const bool reuse = cacheable && !s.bNewSource && held && s.cachedInput == input &&
+            s.filteredAt == s.nPendingVBlank - 1 && s.cachedPost == s.sPostSpec &&
+            s.cachedFocus == focusAfterSR && s.cachedBlade == bBlade &&
+            s.cachedSurface;
+        s.filteredAt = -2;
+        uint8_t spatialMask=0;
+        auto spatialStamp=[&](uint32_t n) {
+            if(oQuery) g_device.vk.CmdWriteTimestamp(pCmd->rawBuffer(),VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,s.queryPool,*oQuery*k_uTimingQueries+n);
+        };
+        if (reuse) {
+            spatialStamp(2); spatialStamp(3); spatialStamp(4);
+            const uint64_t now = get_time_in_nanos();
+            s.lastSrNs = now;
+            if (bBlade) { s.lastBladeNs = now; s.lastBladeApp=s.uPaintAppID; s.bladePathReason="active"; s.bladeRecorded=true; s.bladePhase=true; s.bladeWithFocus=focusAfterSR; }
+            if (focusAfterSR) {
+                s.lastFocusNs = now;
+                s.pszFocusStatus = "processing";
+            }
+            layer0.tex = s.cachedSurface;
+            layer0.scale = {1.f,1.f};
+            layer0.filter = GamescopeUpscaleFilter::LINEAR;
+            s.srCascadeActive = true;
+            s.srPathReason="active";
+            s.filteredAt = s.nPendingVBlank;
+            ++s.filteredReuse;
+        } else {
+            // Blade must see the actual input, including native / SR fallback
+            // Focus. A configured filter may have failed to allocate a target.
+            bool focused = false;
+            if(bPost && !s.bShownFiltered && !focusAfterSR) {
+                focused = RecordPost(pCmd,s,layer0) && kfg_post_after_generation(&s.post);
+                if(focused) spatialMask|=8;
+            }
+            spatialStamp(2);
+            if(cascade) { RecordSrCascade(pCmd,s,layer0); spatialMask|=1; }
+            spatialStamp(3);
+            if(focusAfterSR) {
+                focused = RecordPost(pCmd,s,layer0);
+                if(focused) spatialMask|=2;
+            }
+            spatialStamp(4);
+            if(bBlade) {
+                if(RecordBlade(pCmd,s,layer0,cascade,focused)) spatialMask|=4;
+            }
+            if (cacheable && focused == focusAfterSR && (!bBlade || layer0.tex.get() == s.bladeOutput.get())) {
+                s.cachedInput = input;
+                s.cachedSurface = layer0.tex;
+                s.cachedFocus = focused;
+                s.cachedBlade = bBlade;
+                s.filteredAt = s.nPendingVBlank;
+                s.cachedPost = s.sPostSpec;
+            } else {
+                s.cachedSurface = nullptr;
+            }
+        }
+		if ( oQuery )
+		{
+            spatialStamp(5);
+            s.spatialQueryMask[*oQuery]=spatialMask;
+            s.srQueryEpoch[*oQuery]=s.srModelEpoch;
+			s.pendingQueries.push_back({*oQuery,bGenerate && s.bApplied && s.pending.show==KFG_SHOW_GEN,count!=s.reassessed});
 		}
 	}
 
@@ -1505,6 +2252,12 @@ namespace kfg
 	void OnPresented( bool bPresented )
 	{
 		State_t &s = g_State;
+        // A command recorded is not a displayed frame. Publish only after
+        // Present succeeds, including standalone/FG-off spatial composites.
+        s.bladePresented=bPresented && s.bladeRecorded && s.bladeRequested;
+        if (s.bladePresented) ++s.bladePresentedFrames;
+        else if(s.bladeRequested && s.bladePending && s.bladePathReason==std::string("active"))
+            s.bladePathReason="present_failed";
 		s.analysisWindow.afterPresent( [&] { return SubmitAnalysis( s ); },
 			[] { return get_time_in_nanos(); } );
 		WriteStatus( s, get_time_in_nanos() );
@@ -1605,5 +2358,7 @@ namespace kfg
         else if (row.decision.show == KFG_SHOW_REAL) ++flipReal;
         else ++flipUnknown;
 
+        if (g_bTraceOn.load() && g_Flipped.size() < 4096)
+			g_Flipped.push_back( row );
 	}
 }

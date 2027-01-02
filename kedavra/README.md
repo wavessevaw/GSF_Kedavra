@@ -1,3 +1,11 @@
+# GSF Kedavra · Extreme 5.0.0 Pro
+
+Based on [Eclipse 3.0.0](https://github.com/wavessevaw/GSF_Kedavra/tree/01dcf012c9e44dc9075c1075e68eadabb952ea34/kedavra) and Gamescope `aa289ea5977d8b21b92b0f246f0e8f0c225d180f`. Pro keeps the interpolation, Pulse and Direct paths and restores the Pro HUD, resolution path, Focus and Blade. Lite uses the linked Eclipse executable unchanged. Flux and its weights live in the [Decky plugin](https://github.com/wavessevaw/GFG-Extreme).
+
+Apply the overlay with [gamescope/apply.sh](gamescope/apply.sh) to a clean matching Gamescope checkout. The Pro benchmark now analyses the real pair before synthesising intermediate frames. Run the image fixtures at their reference size of 1280 × 800. For the opt-in game layer and packet checks see [direct](direct/README.md). Hardware power and latency still require a physical Deck.
+
+---
+
 > **Eclipse 3.0.0** · [Vulkan capture and pair validation](direct/README.md). Historical notes follow.
 
 > **GFG Eclipse 2.0.0 · Sonic** — Follow the [Gamescope guide for this branch](gamescope/SONIC.md) to build the runtime. The standalone plugin documentation follows.
